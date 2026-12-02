@@ -48,9 +48,9 @@ system-prompt bloat and reminders, and clean up the terminal UI.
   or on an upstream cache miss.
 - Publishes live keepalive state, touch count, and refresh timestamps into `StatusLineData` JSON
   in-process, and triggers a `15s` idle tick so `statusline.sh` is a pure display consumer showing
-  model, throughput, context usage, cache countdown, active Git worktree, and spend—deriving the
-  active `<app_data_dir>` zero-fork from `transcript_path` so custom `--app_data_dir` sessions work
-  without hardcoded paths.
+  model (with live Orchestrator planner/executor tracking), throughput, context usage, cache
+  countdown, active Git worktree, and spend—deriving the active `<app_data_dir>` zero-fork from
+  `transcript_path` so custom `--app_data_dir` sessions work without hardcoded paths.
 
 **Transcript, thoughts, and running line**
 - Streams thoughts live in the transcript and folds finished thoughts into `∴ Thought for 7s (<title>)`

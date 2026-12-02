@@ -65,30 +65,81 @@ jq -r '
 [[ "$MODEL_DISPLAY" == "-" ]] && MODEL_DISPLAY=""
 [[ "$EFFORT" == "-" ]]        && EFFORT=""
 
-# Derive active <app_data_dir> zero-fork from TRANSCRIPT_PATH (fallback to default when absent).
+# Derive active <app_data_dir> zero-fork from TRANSCRIPT_PATH.
+# Upstream BuildStatusLineData falls back to ~/.gemini/antigravity/brain/<id>/... when
+# --app_data_dir is unset; rewrite to ~/.gemini/antigravity-cli unless the Desktop path exists.
 local DEFAULT_APP_DATA_DIR="${HOME}/.gemini/antigravity-cli"
 local APP_DATA_DIR="$DEFAULT_APP_DATA_DIR"
+[[ "$TRANSCRIPT_PATH" == "-" ]] && TRANSCRIPT_PATH=""
 if [[ -n "${TRANSCRIPT_PATH:-}" ]]; then
-  local _TP="$TRANSCRIPT_PATH"
-  [[ "$_TP" == "~/"* ]] && _TP="${HOME}/${_TP#~/}"
-  if [[ "$_TP" == */brain/* ]]; then
-    local _CAND_APP_DIR="${_TP%/brain/*}"
-    [[ -n "$_CAND_APP_DIR" ]] && APP_DATA_DIR="$_CAND_APP_DIR"
+  [[ "$TRANSCRIPT_PATH" == "~/"* ]] && TRANSCRIPT_PATH="${HOME}/${TRANSCRIPT_PATH#~/}"
+  if [[ "$TRANSCRIPT_PATH" == */brain/* ]]; then
+    local _CAND_APP_DIR="${TRANSCRIPT_PATH%/brain/*}"
+    local _REL_BRAIN="${TRANSCRIPT_PATH#*/brain/}"
+    if [[ "$_CAND_APP_DIR" == "${HOME}/.gemini/antigravity" && ! -r "$TRANSCRIPT_PATH" && ! -d "${_CAND_APP_DIR}/brain/${SESSION_ID}" ]]; then
+      APP_DATA_DIR="$DEFAULT_APP_DATA_DIR"
+      TRANSCRIPT_PATH="${DEFAULT_APP_DATA_DIR}/brain/${_REL_BRAIN}"
+    elif [[ -r "$TRANSCRIPT_PATH" || -d "${_CAND_APP_DIR}/brain/${SESSION_ID}" || -r "${_CAND_APP_DIR}/settings.json" ]]; then
+      [[ -n "$_CAND_APP_DIR" ]] && APP_DATA_DIR="$_CAND_APP_DIR"
+    else
+      APP_DATA_DIR="$DEFAULT_APP_DATA_DIR"
+      TRANSCRIPT_PATH="${DEFAULT_APP_DATA_DIR}/brain/${_REL_BRAIN}"
+    fi
   fi
 fi
 
-# Upstream StatusLineData omits settings.toolPermission; read it in-process (0 forks).
-if [[ -z "$PERM_MODE" ]]; then
+# Upstream StatusLineData omits settings.toolPermission and orchestrator roles; read in-process (0 forks).
+local MODEL_PROBE="${MODEL_ID:l} ${MODEL_DISPLAY:l}"
+integer IS_ORCH=0
+[[ "$MODEL_PROBE" == *orchestrat* || "$MODEL_PROBE" == *coordinator* ]] && IS_ORCH=1
+local ORCH_PLANNER="" ORCH_EXECUTOR=""
+
+if [[ -z "$PERM_MODE" || "$IS_ORCH" -eq 1 ]]; then
   local SETTINGS_FILE="${APP_DATA_DIR}/settings.json"
   if [[ -r "$SETTINGS_FILE" ]]; then
-    local _SLINE=""
+    local _SLINE="" _ORCH_SEG=""
+    integer _IN_ORCH=0
     while IFS= read -r _SLINE || [[ -n "$_SLINE" ]]; do
-      if [[ "$_SLINE" == *'"toolPermission"'* && "$_SLINE" =~ '"toolPermission"[[:space:]]*:[[:space:]]*"([^"]+)"' ]]; then
+      if [[ -z "$PERM_MODE" && "$_SLINE" == *'"toolPermission"'* && "$_SLINE" =~ '"toolPermission"[[:space:]]*:[[:space:]]*"([^"]+)"' ]]; then
         PERM_MODE="${match[1]}"
+      fi
+      if (( IS_ORCH )); then
+        if (( ! _IN_ORCH )) && [[ "$_SLINE" == *'"orchestrator"'* && "$_SLINE" =~ '"orchestrator"[[:space:]]*:[[:space:]]*\{(.*)$' ]]; then
+          _IN_ORCH=1
+          _ORCH_SEG="${match[1]}"
+          if [[ "$_ORCH_SEG" == *"}"* ]]; then
+            _ORCH_SEG="${_ORCH_SEG%%\}*}"
+            _IN_ORCH=0
+          fi
+          [[ "$_ORCH_SEG" == *'"planner"'* && "$_ORCH_SEG" =~ '"planner"[[:space:]]*:[[:space:]]*"([^"]+)"' ]] && ORCH_PLANNER="${match[1]}"
+          [[ "$_ORCH_SEG" == *'"executor"'* && "$_ORCH_SEG" =~ '"executor"[[:space:]]*:[[:space:]]*"([^"]+)"' ]] && ORCH_EXECUTOR="${match[1]}"
+        elif (( _IN_ORCH )); then
+          _ORCH_SEG="$_SLINE"
+          if [[ "$_ORCH_SEG" == *"}"* ]]; then
+            _ORCH_SEG="${_ORCH_SEG%%\}*}"
+            _IN_ORCH=0
+          fi
+          [[ "$_ORCH_SEG" == *'"planner"'* && "$_ORCH_SEG" =~ '"planner"[[:space:]]*:[[:space:]]*"([^"]+)"' ]] && ORCH_PLANNER="${match[1]}"
+          [[ "$_ORCH_SEG" == *'"executor"'* && "$_ORCH_SEG" =~ '"executor"[[:space:]]*:[[:space:]]*"([^"]+)"' ]] && ORCH_EXECUTOR="${match[1]}"
+        fi
+      fi
+      if [[ -n "$PERM_MODE" ]] && { (( ! IS_ORCH )) || [[ -n "$ORCH_PLANNER" && -n "$ORCH_EXECUTOR" ]]; }; then
         break
       fi
     done < "$SETTINGS_FILE"
   fi
+fi
+
+if (( IS_ORCH )); then
+  local _DEF_PLANNER="orchestrator" _DEF_EXECUTOR="orchestrator"
+  case "$MODEL_PROBE" in
+    *hydrogen*) _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-hydrogen-high" ;;
+    *neon*)     _DEF_PLANNER="gemini-4-neon-high";   _DEF_EXECUTOR="gemini-4-neon-high" ;;
+    *carbon*)   _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-carbon-high" ;;
+    *argon*)    _DEF_PLANNER="gemini-4-argon-high";  _DEF_EXECUTOR="gemini-4-argon-high" ;;
+  esac
+  [[ -z "$ORCH_PLANNER" ]] && ORCH_PLANNER="$_DEF_PLANNER"
+  [[ -z "$ORCH_EXECUTOR" ]] && ORCH_EXECUTOR="$_DEF_EXECUTOR"
 fi
 
 # ─── 2. Stateful TPS & Cache TTL Engine ───────────────────────────────────────
@@ -249,6 +300,7 @@ local NF_EDIT=$'\uf040'       # nf-fa-pencil (Accept-edits)
 local NF_AUTO=$'\uf04b'       # nf-fa-play (Auto / proceed-in-sandbox)
 local NF_TURBO=$'\uf04e'      # nf-fa-forward (Always-proceed)
 local NF_FORK=$'\uf126'       # nf-fa-code_fork (Best-of-N)
+local NF_ORCH=$'\u2726'       # BMP 4-pointed star (✦, width=1 Orchestrator badge)
 local NF_BRANCH=$'\ue0a0'     # nf-pl-branch
 local NF_WORKTREE=$'\uf1bb'   # nf-fa-tree (Linked Git worktree)
 local NF_BOLT=$'\uf0e7'       # nf-fa-bolt (TPS)
@@ -304,59 +356,11 @@ fi
 SEG_BG+=("$MODE_BG")
 SEG_TXT+=("$MODE_GLYPH")
 
-# ─── 6. Atomic Block 2: Selected Model + Thinking Effort (Pastel Lavender) ────
-# Periodic-table shorthand for Gemini 4 families: Neon -> Ne, Carbon -> C, Argon -> Ar,
-# Hydrogen -> H, paired with low | med | high | xhigh (e.g. Ne-xhigh, C-med, Ar-high, H-xhigh).
-local MODEL_PROBE="${MODEL_ID:l} ${MODEL_DISPLAY:l}"
-local MODEL_ABBR=""
-case "$MODEL_PROBE" in
-  *neon*)     MODEL_ABBR="Ne" ;;
-  *carbon*)   MODEL_ABBR="C" ;;
-  *argon*)    MODEL_ABBR="Ar" ;;
-  *hydrogen*) MODEL_ABBR="H" ;;
-  *devin*6?2*astra*) MODEL_ABBR="dv:6.2-astra" ;;
-  *devin*6?2*sol*)   MODEL_ABBR="dv:6.2-sol" ;;
-  *6?2*astra*)       MODEL_ABBR="6.2-astra" ;;
-  *6?2*sol*)         MODEL_ABBR="6.2-sol" ;;
-  *)
-    local RAW_M="${MODEL_ID:-${MODEL_DISPLAY:-Model}}"
-    RAW_M="${${RAW_M%% · *}%% \(*\)}"
-    RAW_M="${${RAW_M:l}// /-}"
-    RAW_M="${RAW_M#models/}"
-    RAW_M="${RAW_M#gemini-}"
-    if [[ "$RAW_M" =~ '^(.*)-(max|xhigh|high|medium|med|low)$' ]]; then
-      RAW_M="${match[1]}"
-    fi
-    MODEL_ABBR="${RAW_M:-model}"
-    ;;
-esac
-
-local EFF_RAW="${EFFORT:l}"
-if [[ -z "$EFF_RAW" && "${MODEL_DISPLAY:l}" =~ '\((max|xhigh|high|medium|med|low)\)' ]]; then
-  EFF_RAW="${match[1]}"
-elif [[ -z "$EFF_RAW" && "${MODEL_ID:l}" =~ '-(max|xhigh|high|medium|med|low)$' ]]; then
-  EFF_RAW="${match[1]}"
-fi
-
-local EFF_ABBR=""
-case "$EFF_RAW" in
-  max)        EFF_ABBR="max" ;;
-  xhigh)      EFF_ABBR="xhigh" ;;
-  high)       EFF_ABBR="high" ;;
-  medium|med) EFF_ABBR="med" ;;
-  low)        EFF_ABBR="low" ;;
-esac
-
-local MODEL_LABEL="$MODEL_ABBR"
-[[ -n "$EFF_ABBR" ]] && MODEL_LABEL+="-${EFF_ABBR}"
-SEG_BG+=("$P_LAVENDER")
-SEG_TXT+=("${B}${MODEL_LABEL}${NB}")
-
-# ─── 8. Optional Block: VCS Branch & Dynamic Worktree Tracking ────────────────
+# ─── 6. Cached Transcript Scan (Active Orchestrator Role & Git Worktree) ──────
 # Upstream agy's store.detectVCSOnDisk (0x102ec4c20) only sets .vcs.type="git"
-# and pins .cwd to the startup directory. Resolve HEAD & linked worktrees in-process
-# (0 forks in steady state), and follow active linked worktrees via transcript_path
-# whenever its (mtime, size) advances.
+# and pins .cwd to the startup directory, and BuildStatusLineData only exposes
+# the outer Orchestrator label. Resolve HEAD, linked worktrees, and active
+# Orchestrator worker in one (mtime, size)-cached pass (0 forks in steady state).
 local BASE_CWD="${CWD:-}"
 local _GIT_ROOT="" _GIT_HEAD="" _GIT_COMMON="" _GIT_IS_WT="false"
 
@@ -429,6 +433,7 @@ if [[ -n "$BASE_CWD" && -d "$BASE_CWD" ]] && _agy_resolve_git "$BASE_CWD"; then
 fi
 
 local ACTIVE_ROOT="$BASE_ROOT" ACTIVE_HEAD="$BASE_HEAD" IS_WORKTREE="$BASE_IS_WT"
+local ACTIVE_ORCH_MODEL=""
 integer TRANSCRIPT_UPDATED=0
 [[ -z "${TRANSCRIPT_PATH:-}" ]] && TRANSCRIPT_PATH="${APP_DATA_DIR}/brain/${SESSION_ID}/.system_generated/logs/transcript.jsonl"
 
@@ -436,9 +441,11 @@ if [[ -r "$TRANSCRIPT_PATH" ]]; then
   local -A T_STAT=()
   if zstat -H T_STAT "$TRANSCRIPT_PATH" 2>/dev/null && [[ "${T_STAT[mtime]:-}" == <-> && "${T_STAT[size]:-}" == <-> ]]; then
     local WT_CACHE="/tmp/agy_wt_${SESSION_ID//[^a-zA-Z0-9_-]/_}.dat"
-    local WT_MTIME=0 WT_SIZE=0 WT_CACHED_DIR=""
+    local WT_MTIME=0 WT_SIZE=0 WT_CACHED_DIR="" WT_CACHED_MODEL_RAW="" WT_CACHED_MODEL=""
     if [[ -f "$WT_CACHE" ]]; then
-      IFS=$'\t' read -r WT_MTIME WT_SIZE WT_CACHED_DIR < "$WT_CACHE" 2>/dev/null || true
+      IFS=$'\t' read -r WT_MTIME WT_SIZE WT_CACHED_DIR WT_CACHED_MODEL_RAW < "$WT_CACHE" 2>/dev/null || true
+      [[ "$WT_CACHED_DIR" == "-" ]] && WT_CACHED_DIR=""
+      [[ "$WT_CACHED_MODEL_RAW" != "-" ]] && WT_CACHED_MODEL="$WT_CACHED_MODEL_RAW"
     fi
 
     local SCAN_ACTIVE="$BASE_ROOT"
@@ -447,15 +454,18 @@ if [[ -r "$TRANSCRIPT_PATH" ]]; then
         SCAN_ACTIVE="$_GIT_ROOT"
       fi
     fi
+    local SCAN_MODEL="$WT_CACHED_MODEL"
 
-    if [[ "$WT_MTIME" != "${T_STAT[mtime]}" || "$WT_SIZE" != "${T_STAT[size]}" ]]; then
+    if [[ "$WT_MTIME" != "${T_STAT[mtime]}" || "$WT_SIZE" != "${T_STAT[size]}" ]] || { (( IS_ORCH && T_STAT[size] > 0 )) && [[ -z "$WT_CACHED_MODEL_RAW" ]]; }; then
       TRANSCRIPT_UPDATED=1
       integer TAIL_BYTES=65536
       [[ "$WT_SIZE" == "0" || "$WT_SIZE" != <-> ]] && TAIL_BYTES=131072
       local EV_KIND="" EV_PAYLOAD=""
       while IFS=$'\t' read -r EV_KIND EV_PAYLOAD; do
         [[ -z "$EV_KIND" || -z "$EV_PAYLOAD" ]] && continue
-        if [[ "$EV_KIND" == "CMD" ]]; then
+        if [[ "$EV_KIND" == "MODEL" ]]; then
+          SCAN_MODEL="$EV_PAYLOAD"
+        elif [[ "$EV_KIND" == "CMD" ]]; then
           local -a CMD_PATHS=("${(@ps:\x1f:)EV_PAYLOAD}")
           local CP="" CMD_LAST="" CMD_WT=""
           for CP in "${CMD_PATHS[@]}"; do
@@ -534,23 +544,43 @@ if [[ -r "$TRANSCRIPT_PATH" ]]; then
             ) | .out) as $cands |
             if ($cands | length) > 0 then "CMD\t" + ($cands | join("\u001f")) else empty end;
 
-          fromjson? | select((.tool_calls | type) == "array") |
-          .tool_calls[] | .name as $n | (.args // {}) as $a |
-          if ($n == "run_command") then
-            ($a.CommandLine | unstr) as $cmd |
-            if ($cmd | type) == "string" then parse_cmd($cmd) else empty end
-          elif ($n == "edit_file" or $n == "write_file" or $n == "replace_file_content" or $n == "write_to_file" or $n == "run_workflow") then
-            (($a.Path // $a.TargetFile // $a.Cwd) | unstr) as $p |
-            if ($p | type) == "string" and ($p | length) > 0 then "STRONG\t" + $p else empty end
-          else
-            (($a.Path // $a.TargetFile // $a.AbsolutePath // $a.SearchPath // $a.SearchDirectory // $a.DirectoryPath) | unstr) as $p |
-            if ($p | type) == "string" and ($p | length) > 0 then "SOFT\t" + $p else empty end
-          end
+          fromjson? | objects |
+          (
+            if (.model | type) == "string" and (.model | length) > 0 then
+              "MODEL\t" + .model
+            elif .type == "USER_INPUT" and .source == "USER_EXPLICIT" then
+              "MODEL\t__PLANNER__"
+            elif .type == "SYSTEM_MESSAGE" and (.content | type) == "string" then
+              if (.content | contains("Plan mode is off")) then "MODEL\t__EXECUTOR__"
+              elif ((.content | contains("[plan review]")) or (.content | contains("Plan mode is on."))) then "MODEL\t__PLANNER__"
+              else empty end
+            else empty end
+          ),
+          (
+            if (.tool_calls | type) == "array" then
+              .tool_calls[] | objects | .name as $n | (.args // {}) as $a |
+              if ($n == "exit_plan_mode") then
+                "MODEL\t__EXECUTOR__"
+              elif ($n == "enter_plan_mode") then
+                "MODEL\t__PLANNER__"
+              elif ($n == "run_command") then
+                ($a.CommandLine | unstr) as $cmd |
+                if ($cmd | type) == "string" then parse_cmd($cmd) else empty end
+              elif ($n == "edit_file" or $n == "write_file" or $n == "replace_file_content" or $n == "write_to_file" or $n == "run_workflow") then
+                (($a.Path // $a.TargetFile // $a.Cwd) | unstr) as $p |
+                if ($p | type) == "string" and ($p | length) > 0 then "STRONG\t" + $p else empty end
+              else
+                (($a.Path // $a.TargetFile // $a.AbsolutePath // $a.SearchPath // $a.SearchDirectory // $a.DirectoryPath) | unstr) as $p |
+                if ($p | type) == "string" and ($p | length) > 0 then "SOFT\t" + $p else empty end
+              end
+            else empty end
+          )
         ' 2>/dev/null
       )
-      print -r -- "${T_STAT[mtime]}"$'\t'"${T_STAT[size]}"$'\t'"${SCAN_ACTIVE}" >| "$WT_CACHE" 2>/dev/null || true
+      print -r -- "${T_STAT[mtime]}"$'\t'"${T_STAT[size]}"$'\t'"${SCAN_ACTIVE:--}"$'\t'"${SCAN_MODEL:--}" >| "$WT_CACHE" 2>/dev/null || true
     fi
 
+    ACTIVE_ORCH_MODEL="$SCAN_MODEL"
     if [[ -n "$SCAN_ACTIVE" ]] && _agy_resolve_git "$SCAN_ACTIVE"; then
       ACTIVE_ROOT="$_GIT_ROOT"
       ACTIVE_HEAD="$_GIT_HEAD"
@@ -558,6 +588,79 @@ if [[ -r "$TRANSCRIPT_PATH" ]]; then
     fi
   fi
 fi
+
+# ─── 7. Atomic Block 2: Selected Model + Thinking Effort (Pastel Lavender) ────
+# Periodic-table shorthand for Gemini 4 families: Neon -> Ne, Carbon -> C, Argon -> Ar,
+# Hydrogen -> H, paired with low | med | high | xhigh (e.g. Ne-xhigh, C-med, Ar-high, H-xhigh).
+# Under Orchestrator, displays the active worker (planner or executor) prefixed with `✦`.
+_agy_format_model_label() {
+  local m_id="${1:-}" m_disp="${2:-}" m_eff="${3:-}"
+  local m_probe="${m_id:l} ${m_disp:l}"
+  local m_abbr=""
+  local -a match=() mbegin=() mend=()
+  case "$m_probe" in
+    *neon*)                     m_abbr="Ne" ;;
+    *carbon*)                   m_abbr="C" ;;
+    *argon*)                    m_abbr="Ar" ;;
+    *hydrogen*)                 m_abbr="H" ;;
+    *devin*6?2*astra*)          m_abbr="dv:6.2-astra" ;;
+    *devin*6?2*sol*)            m_abbr="dv:6.2-sol" ;;
+    *6?2*astra*)                m_abbr="6.2-astra" ;;
+    *6?2*sol*)                  m_abbr="6.2-sol" ;;
+    *orchestrat*|*coordinator*) m_abbr="Orch" ;;
+    *)
+      local raw_m="${m_id:-${m_disp:-Model}}"
+      raw_m="${${raw_m%% · *}%% \(*\)}"
+      raw_m="${${raw_m:l}// /-}"
+      raw_m="${raw_m#models/}"
+      raw_m="${raw_m#gemini-}"
+      if [[ "$raw_m" =~ '^(.*)-(max|xhigh|high|medium|med|low)$' ]]; then
+        raw_m="${match[1]}"
+      fi
+      m_abbr="${raw_m:-model}"
+      ;;
+  esac
+
+  local eff_raw="${m_eff:l}"
+  if [[ -z "$eff_raw" && "${m_disp:l}" =~ '\((max|xhigh|high|medium|med|low)\)' ]]; then
+    eff_raw="${match[1]}"
+  elif [[ -z "$eff_raw" && "${m_id:l}" =~ '-(max|xhigh|high|medium|med|low)$' ]]; then
+    eff_raw="${match[1]}"
+  fi
+
+  local eff_abbr=""
+  case "$eff_raw" in
+    max)        eff_abbr="max" ;;
+    xhigh)      eff_abbr="xhigh" ;;
+    high)       eff_abbr="high" ;;
+    medium|med) eff_abbr="med" ;;
+    low)        eff_abbr="low" ;;
+  esac
+
+  _MODEL_FMT="$m_abbr"
+  [[ -n "$eff_abbr" ]] && _MODEL_FMT+="-${eff_abbr}"
+}
+
+local MODEL_LABEL="" _MODEL_FMT=""
+if (( IS_ORCH )); then
+  local ACTIVE_SPEC=""
+  if [[ -z "$ACTIVE_ORCH_MODEL" || "$ACTIVE_ORCH_MODEL" == "__PLANNER__" ]]; then
+    ACTIVE_SPEC="$ORCH_PLANNER"
+  elif [[ "$ACTIVE_ORCH_MODEL" == "__EXECUTOR__" ]]; then
+    ACTIVE_SPEC="$ORCH_EXECUTOR"
+  else
+    ACTIVE_SPEC="$ACTIVE_ORCH_MODEL"
+  fi
+  _agy_format_model_label "$ACTIVE_SPEC" "$ACTIVE_SPEC" ""
+  MODEL_LABEL="${NF_ORCH} ${_MODEL_FMT}"
+else
+  _agy_format_model_label "$MODEL_ID" "$MODEL_DISPLAY" "$EFFORT"
+  MODEL_LABEL="$_MODEL_FMT"
+fi
+SEG_BG+=("$P_LAVENDER")
+SEG_TXT+=("${B}${MODEL_LABEL}${NB}")
+
+# ─── 8. Optional Block: VCS Branch & Dynamic Worktree Tracking ────────────────
 
 local VCS_DIR="${ACTIVE_ROOT:-${BASE_CWD}}"
 local HEAD_FILE="$ACTIVE_HEAD"
