@@ -22,6 +22,10 @@ system-prompt bloat and reminders, and clean up the terminal UI.
 - Disables silent background auto-updates directly inside `updater.triggerUpdateShared` (`auto-update`
   group) while keeping manual `agy update` working natively (updating `~/.local/bin/agy-bin` in
   place via `os.Executable()` without touching the `~/.local/bin/agy` wrapper).
+- Disables silent cross-process restart auto-resume inside
+  `jetbox_summaries_store.(*Store).InterruptedConversationIDs` (`auto-resume` group) so newly
+  started `agy` processes (`agy`, `agy -p`, `agy models`) never hijack live conversations running
+  in sibling processes sharing `~/.gemini/antigravity-cli/conversation_summaries.db`.
 - Unlocks explicit dropdown model IDs (e.g. `Gemini 4 Neon (XHigh)` / `gemini-4-neon-xhigh`) for
   `invoke_subagent`, `agent.md`, and `run_workflow` under Google OAuth by bypassing the
   `"enable-subagent-dropdown-models"` gate in `cortex.(*CascadeManager).populatePlatformModels`
@@ -132,8 +136,8 @@ Requires macOS on Apple silicon, Python 3.12+, `jq`, and Xcode Command Line Tool
    `AGY_LOCAL_GATEWAY=on agy` or `agy --settings '{"modelProvider":"gemini"}'` routes through the
    local gateway via `modelapiccpa` for every interactive and non-interactive caller (including
    daemons and scripts).
-5. Verify with `python3 patch_agy.py --status -v`: `~/.local/bin/agy-bin` reports `patched` (`163`
-   sites across `20` groups) and `~/.local/bin/agy` reports `wrapper`.
+5. Verify with `python3 patch_agy.py --status -v`: `~/.local/bin/agy-bin` reports `patched` (`164`
+   sites across `21` groups) and `~/.local/bin/agy` reports `wrapper`.
 
 ## Upgrading to a new `agy` release
 

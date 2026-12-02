@@ -42,6 +42,9 @@
  "halloween.paint -> the breathing star's frames, the Gemini band, the long-turn colors, the pending line's verbs, and the tool marks": [
   "28119556bb8e78ec"
  ],
+ "jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice (disable cross-process restart auto-resume)": [
+  "b4201b5ad27f77f8"
+ ],
  "mixins.(*WorkEfficientlySection).ShouldInclude -> false (omit <work_efficiently> in all auth modes)": [
   "dbf1e48e8906b2c7"
  ],

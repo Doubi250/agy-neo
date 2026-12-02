@@ -6,6 +6,7 @@ from typing import Callable, NamedTuple
 
 from .asm import PatchSite
 from .cortex import (
+    _resolve_auto_resume_sites,
     _resolve_auto_update_sites,
     _resolve_context_window_sites,
     _resolve_monitor_sites,
@@ -66,6 +67,13 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_auto_update_sites(data, funcs),
+    ),
+    GroupSpec(
+        name="auto-resume",
+        required=("interruptedConversationIDs",),
+        any_of=(),
+        needs=None,
+        resolve=lambda data, funcs, out, ver, strict: _resolve_auto_resume_sites(data, funcs),
     ),
     GroupSpec(
         name="palette-typography",
@@ -287,6 +295,7 @@ def resolve_patch_sites(data: bytes | bytearray, version: str, strict: bool = Fa
     return (
         *out["context-window"],
         *out["auto-update"],
+        *out["auto-resume"],
         *cot_step_sites,
         *pal_pre,
         out["statusline-refresh"],

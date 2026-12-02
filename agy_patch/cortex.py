@@ -1,4 +1,4 @@
-"""Cortex engine resolvers: context-window clamps, tool monitors, work-efficiently, subagent models, and prompt templates."""
+"""Cortex & language-server resolvers: context-window clamps, auto-update, auto-resume, tool monitors, work-efficiently, subagent models, and prompt templates."""
 
 from __future__ import annotations
 
@@ -202,6 +202,58 @@ def _resolve_auto_update_sites(
             offset=patch_off,
             original=_recoverable(data, patch_off, patched),
             patched=patched,
+        ),
+    )
+
+
+def _resolve_auto_resume_sites(
+    data: bytes | bytearray, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Disable silent restart auto-resume to prevent concurrent `agy` processes from hijacking each other.
+
+    Since `v1.5.20`, `language_server.(*Server).postAuthInit` checks `"enable-resume-conversations-from-restart"`
+    and runs `postAuthInit.func4`, the sole caller of `jetbox_summaries_store.(*Store).InterruptedConversationIDs`.
+    Because every CLI invocation (`agy`, `agy -p`, `agy models`) launches its own embedded Language Server over the
+    shared `~/.gemini/antigravity-cli/conversation_summaries.db` and `conversationlease` is nil on local disk, any
+    newly started process misclassifies live conversations in other processes as crashed and revives them in
+    parallel—corrupting SQLite `step_index` state and canceling them on exit.
+
+    `InterruptedConversationIDs` has Go ABI signature `func(*Store) []string`, returning `(x0=ptr, x1=len, x2=cap)`,
+    and `postAuthInit.func4` exits immediately on `cbz x1`. Returning a nil slice (`mov x0, xzr; mov x1, xzr;
+    mov x2, xzr; ret`, 16B) at entry is a zero-frame leaf with no unmapped call PCs (§5.5).
+    """
+    word = lambda o: struct.unpack_from("<I", data, o)[0]
+    fn_start, fn_end = funcs["interruptedConversationIDs"]
+    if fn_end - fn_start < 16:
+        raise RuntimeError("jetbox_summaries_store.(*Store).InterruptedConversationIDs is smaller than 16 bytes")
+    nil_slice = bytes.fromhex("e0031faae1031faae2031faac0035fd6")  # mov x0,xzr; mov x1,xzr; mov x2,xzr; ret
+    head = bytes(data[fn_start : fn_start + 16])
+    if head != nil_slice:
+        w0, w1, w2, w3 = word(fn_start), word(fn_start + 4), word(fn_start + 8), word(fn_start + 12)
+        large_frame = (
+            w0 == 0xF9400B90  # ldr x16, [x28, #0x10]
+            and (w1 & 0xFF8003FF) == 0xD10003F1  # sub x17, sp, #imm
+            and w2 == 0xEB10023F  # cmp x17, x16
+            and (w3 & 0xFF00001F) == 0x54000009  # b.ls morestack
+        )
+        small_frame = (
+            w0 == 0xF9400B90  # ldr x16, [x28, #0x10]
+            and w1 == 0xEB3063FF  # cmp sp, x16
+            and (w2 & 0xFF00001F) == 0x54000009  # b.ls morestack
+            and (w3 & 0xFFE00FFF) == 0xF8000FFE  # str x30, [sp, #-frame]!
+        )
+        if not (large_frame or small_frame):
+            raise RuntimeError(
+                f"jetbox_summaries_store.(*Store).InterruptedConversationIDs unexpected prologue: {head.hex()}"
+            )
+    return (
+        PatchSite(
+            domain="auto-resume",
+            name="jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice (disable cross-process restart auto-resume)",
+            va=VM_BASE + fn_start,
+            offset=fn_start,
+            original=_recoverable(data, fn_start, nil_slice),
+            patched=nil_slice,
         ),
     )
 

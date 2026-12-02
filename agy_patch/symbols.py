@@ -32,6 +32,7 @@ TARGET_SYMBOLS: dict[str, str] = {
     "stepToMessage": "google3/third_party/oneharness/internal/core/serializers/serializers.DefaultSerializer.stepToMessage",
     "autoCompactOverrideSpec": "google3/third_party/jetski/cli/store/store.AutoCompactOverrideSpec",
     "triggerUpdateShared": "google3/third_party/jetski/cli/updater/updater.triggerUpdateShared",
+    "interruptedConversationIDs": "google3/third_party/jetski/language_server/jetbox_summaries_store/jetbox_summaries_store.(*Store).InterruptedConversationIDs",
     "rendererStart": "google3/third_party/golang/charm_land/bubbletea/v/v2/tea.(*cursedRenderer).start",
     "rendererClose": "google3/third_party/golang/charm_land/bubbletea/v/v2/tea.(*cursedRenderer).close",
     "rendererFlush": "google3/third_party/golang/charm_land/bubbletea/v/v2/tea.(*cursedRenderer).flush",
