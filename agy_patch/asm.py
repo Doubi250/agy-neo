@@ -119,12 +119,47 @@ def decode_branch_target(data: bytes | bytearray, off: int, expected_opcode: int
     return (VM_BASE + off) + (imm26 << 2)
 
 
+def lipgloss_copy_loop_orig(src_reg: int, dst_reg: int) -> bytes:
+    """36B stock 2x-unrolled 648B `lipgloss.Style` NEON copy loop (`x<src_reg> -> x<dst_reg>`)."""
+    src_bits = (src_reg & 0x1F) << 5
+    dst_bits = (dst_reg & 0x1F) << 5
+    ldp = 0xACC14410 | src_bits
+    stp = 0xAC814410 | dst_bits
+    return struct.pack(
+        "<IIIIIIIII",
+        0xD2800158,  # mov x24, #0xa
+        ldp,
+        stp,
+        ldp,
+        stp,
+        0xD1000718,  # sub x24, x24, #0x1
+        0xB5FFFF78,  # cbnz x24, .-0x14
+        0xF9400019 | src_bits,  # ldr x25, [x<src>]
+        0xF9000019 | dst_bits,  # str x25, [x<dst>]
+    )
+
+
+def fold_lipgloss_copy(src_reg: int, dst_reg: int, attr_mask: int) -> bytes:
+    """Fold a 36B 2x-unrolled `Styles` NEON copy loop (`x<src_reg> -> x<dst_reg>`) to set lipgloss `s.props`/`s.attrs` (`attr_mask`)."""
+    src_bits = (src_reg & 0x1F) << 5
+    dst_bits = (dst_reg & 0x1F) << 5
+    return struct.pack(
+        "<IIIIIIIII",
+        0xD2800018 | ((attr_mask & 0xFFFF) << 5),  # mov x24, #attr_mask
+        0xF9000018 | src_bits,  # str x24, [x<src>]
+        0xF9001C18 | src_bits,  # str x24, [x<src>, #0x38]
+        0xD2800298,  # mov x24, #0x14
+        0xACC14410 | src_bits,  # ldp q16, q17, [x<src>], #0x20
+        0xAC814410 | dst_bits,  # stp q16, q17, [x<dst>], #0x20
+        0xD1000718,  # sub x24, x24, #0x1
+        0xB5FFFFB8,  # cbnz x24, .-0x8
+        0xF900001F | dst_bits,  # str xzr, [x<dst>]
+    )
+
+
 def fold_lipgloss_copy_x5_x4(attr_mask: int) -> bytes:
     """Fold a 36B 2x-unrolled `Styles` NEON copy loop (`x5 -> x4`) to set lipgloss `s.props`/`s.attrs` (`attr_mask`)."""
-    mov_x24_attr = struct.pack("<I", 0xD2800018 | ((attr_mask & 0xFFFF) << 5))
-    return mov_x24_attr + bytes.fromhex(
-        "b80000f9b81c00f9980280d2b044c1ac904481ac180700d1b8ffffb59f0000f9"
-    )
+    return fold_lipgloss_copy(5, 4, attr_mask)
 
 
 def find_unique_anchor(data: bytes | bytearray, func_bounds: tuple[int, int], anchor_pre: bytes, label: str) -> int:

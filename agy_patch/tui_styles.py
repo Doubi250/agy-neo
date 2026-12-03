@@ -33,9 +33,11 @@ from .asm import (
     encode_bl,
     find_unique_anchor,
     find_unique_words,
+    fold_lipgloss_copy,
     fold_lipgloss_copy_x5_x4,
     go_type_descriptor,
     ldr_x,
+    lipgloss_copy_loop_orig,
 )
 from .caves import CODE_THEME_LEAF_ROOM, _code_theme_leaf_base, _halloween_logo_slices
 
@@ -231,9 +233,10 @@ def _resolve_palette_and_typography_sites(
     # 14. render.resolveStyles ("terminal" scheme) -> mouse selection highlight uses native Reverse (\x1b[7m)
     rs_start, rs_end = funcs["resolveStyles"]
     copy_styles = _copy_styles_insn(data, funcs["resolveStyles"])
-    s14_matches: list[int] = []
+    s14_matches: list[tuple[int, int, int]] = []
     pos = rs_start
     pat_len2 = bytes.fromhex("e1037fb2")
+    s14_patched_head = 0xD2800018 | (0x08 << 5)
     while True:
         idx = data.find(pat_len2, pos, rs_end)
         if idx == -1:
@@ -243,13 +246,24 @@ def _resolve_palette_and_typography_sites(
             and data[idx - 0x98 : idx - 0x94] == bytes.fromhex("e10340b2")
             and data[idx - 0x44 : idx - 0x40] == bytes.fromhex("e10375b2")
             and data[idx + 0x54 : idx + 0x58] == bytes.fromhex("e10376b2")
-            and any(word(o) == copy_styles for o in range(idx + 0x9C, min(idx + 0xE0, rs_end), 4))
+            and any(word(o) == copy_styles for o in range(idx + 0x9C, min(idx + 0x160, rs_end), 4))
         ):
-            s14_matches.append(idx + 0x6C)
+            for co in range(idx + 0x5C, min(idx + 0x80, rs_end - 36), 4):
+                w0 = word(co)
+                if w0 == COPY_STYLE:
+                    sr, dr = (word(co + 4) >> 5) & 0x1F, (word(co + 8) >> 5) & 0x1F
+                    if bytes(data[co : co + 36]) == lipgloss_copy_loop_orig(sr, dr):
+                        s14_matches.append((co, sr, dr))
+                        break
+                elif w0 == s14_patched_head:
+                    sr, dr = (word(co + 16) >> 5) & 0x1F, (word(co + 20) >> 5) & 0x1F
+                    if bytes(data[co : co + 36]) == fold_lipgloss_copy(sr, dr, 0x08):
+                        s14_matches.append((co, sr, dr))
+                        break
         pos = idx + 1
     if len(s14_matches) != 1:
         raise RuntimeError(f"Expected 1 match for Site 14 (resolveStyles Selection), got {len(s14_matches)}")
-    s14_off = s14_matches[0]
+    s14_off, s14_src_reg, s14_dst_reg = s14_matches[0]
     s14_va = VM_BASE + s14_off
 
     # 16, 19, 20, 21. render.resolveStyles -> locate the SchemeColors frame slot from the `mov x24, #5`
@@ -626,8 +640,8 @@ def _resolve_palette_and_typography_sites(
             name="render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)",
             va=s14_va,
             offset=s14_off,
-            original=LIPGLOSS_COPY_LOOP_X5_X4_ORIG,
-            patched=fold_lipgloss_copy_x5_x4(0x08),
+            original=lipgloss_copy_loop_orig(s14_src_reg, s14_dst_reg),
+            patched=fold_lipgloss_copy(s14_src_reg, s14_dst_reg, 0x08),
         ),
     )
     post_sites = (
