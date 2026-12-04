@@ -357,12 +357,48 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
     }
 
 
-def inspect_binary(binary: pathlib.Path, state: dict[str, Any], *, apply: bool = False) -> dict[str, Any]:
+def check_upstream_first_gate(
+    version: str,
+    state: dict[str, Any],
+    templates_root: pathlib.Path = TEMPLATES_ROOT,
+    *,
+    allow_ahead_of_upstream: bool = False,
+) -> dict[str, Any] | None:
+    """Block adapting newer official binaries until upstream ships them when `sync_mode == 'upstream_first'`."""
+    if allow_ahead_of_upstream or state.get("sync_mode", "upstream_first") != "upstream_first":
+        return None
+    if (templates_root / f"v{version}").is_dir():
+        return None
+    latest_supported, _ = _find_latest_template_dir(templates_root)
+    if parse_semver(version) > parse_semver(latest_supported):
+        return {
+            "status": "waiting_for_upstream",
+            "version": version,
+            "latest_supported_version": latest_supported,
+            "sync_mode": "upstream_first",
+            "needs_human": False,
+        }
+    return None
+
+
+def inspect_binary(
+    binary: pathlib.Path,
+    state: dict[str, Any],
+    *,
+    apply: bool = False,
+    allow_ahead_of_upstream: bool = False,
+) -> dict[str, Any]:
     """Check binary compatibility, auto-promote identical prompt templates, and verify x64 resolution."""
     if not binary.is_file():
         return {"status": "missing", "binary": str(binary), "needs_human": True, "error": f"Binary not found: {binary}"}
 
     version = detect_binary_version(binary)
+    gated = check_upstream_first_gate(
+        version, state, TEMPLATES_ROOT, allow_ahead_of_upstream=allow_ahead_of_upstream
+    )
+    if gated is not None:
+        return {**gated, "binary": str(binary)}
+
     raw = binary.read_bytes()
     pe = parse_pe(raw)
     promo = auto_promote_templates(raw, pe, version, TEMPLATES_ROOT, README_PATH, apply=apply)
@@ -424,7 +460,7 @@ def inspect_binary(binary: pathlib.Path, state: dict[str, Any], *, apply: bool =
 
 def render_markdown_report(result: dict[str, Any]) -> str:
     """Format a concise Markdown report for GitHub Actions PRs/Issues or local review."""
-    lines = ["# agy-neo-win Sync & Auto-Adaptation Report", ""]
+    lines = ["# agy-neo (Windows x64) Sync & Auto-Adaptation Report", ""]
     lines.append(f"- **Needs human / AI porting**: `{result['needs_human']}`")
     up = result.get("upstream")
     if up:
@@ -448,6 +484,10 @@ def render_markdown_report(result: dict[str, Any]) -> str:
         lines.append("## Official Windows Binary")
         lines.append(f"- **Version**: `v{bi.get('version', 'unknown')}`")
         lines.append(f"- **Status**: `{bi['status']}`")
+        if bi["status"] == "waiting_for_upstream":
+            lines.append(
+                f"- **Policy**: `upstream_first` — official binary `v{bi['version']}` is ahead of latest upstream-tracked `v{bi['latest_supported_version']}`; waiting for `appautomaton/agy-neo` update."
+            )
         promo = bi.get("promotion")
         if promo:
             lines.append(f"- **Templates**: `{promo['status']}`")
@@ -563,7 +603,13 @@ GROUP_SPECS = (
         assert res_mismatch["status"] == "template_changed", res_mismatch
         assert res_mismatch["mismatches"][0]["template"] == "artifacts.tmpl"
 
-    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates)")
+        # Verify upstream_first gate blocks adapting versions ahead of upstream templates
+        gate_hit = check_upstream_first_gate("1.6.1", {"sync_mode": "upstream_first"}, t_root)
+        assert gate_hit is not None and gate_hit["status"] == "waiting_for_upstream" and not gate_hit["needs_human"]
+        assert check_upstream_first_gate("1.5.99", {"sync_mode": "upstream_first"}, t_root) is None
+        assert check_upstream_first_gate("1.6.1", {"sync_mode": "upstream_first"}, t_root, allow_ahead_of_upstream=True) is None
+
+    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first)")
     return 0
 
 
@@ -573,6 +619,11 @@ def main() -> int:
     ap.add_argument("--binary", type=pathlib.Path, help="Path to Windows antigravity-cli.exe to inspect/verify.")
     ap.add_argument("--skip-upstream", action="store_true", help="Skip GitHub upstream inspection.")
     ap.add_argument("--skip-binary", action="store_true", help="Skip Windows binary inspection/promotion.")
+    ap.add_argument(
+        "--allow-ahead-of-upstream",
+        action="store_true",
+        help="Override upstream_first policy and test/promote a newer official agy binary before upstream tracks it.",
+    )
     ap.add_argument("--report", type=pathlib.Path, help="Write Markdown summary report to this path.")
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
@@ -593,7 +644,12 @@ def main() -> int:
 
     if not args.skip_binary:
         binary = args.binary or resolve_default_binary()
-        bi = inspect_binary(binary, state, apply=args.apply)
+        bi = inspect_binary(
+            binary,
+            state,
+            apply=args.apply,
+            allow_ahead_of_upstream=args.allow_ahead_of_upstream,
+        )
         result["binary"] = bi
         if bi["needs_human"]:
             result["needs_human"] = True

@@ -47,12 +47,31 @@ jobs:
           print("[OK] consult_gemini MCP stdio smoke test passed")
           '@
 
+      - name: Check official Windows x64 manifest vs upstream_first policy
+        id: manifest
+        shell: pwsh
+        run: |
+          $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
+          $ver = $info.latest_version
+          $state = Get-Content upstream_state.json -Raw | ConvertFrom-Json
+          $syncMode = if ($state.sync_mode) { $state.sync_mode } else { "upstream_first" }
+          $hasTemplates = Test-Path "templates\v$ver"
+          $shouldProbe = ($hasTemplates -or $syncMode -ne "upstream_first")
+          "latest_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sync_mode=$syncMode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_probe=$($shouldProbe.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if (-not $shouldProbe) {
+            Write-Host "::notice::Official agy v$ver is ahead of upstream-synced templates; waiting for appautomaton/agy-neo update (sync_mode=$syncMode). Skipping ahead-of-upstream binary probe."
+          }
+
       - name: Download & verify latest official Windows x64 antigravity-cli.exe
+        if: steps.manifest.outputs.should_probe == 'true'
         shell: pwsh
         run: |
           python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
 
       - name: Probe 168/168 PE32+ x86-64 patches & runtime checks
+        if: steps.manifest.outputs.should_probe == 'true'
         shell: pwsh
         run: |
           python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place

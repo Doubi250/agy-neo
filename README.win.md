@@ -52,11 +52,13 @@ python -X utf8 sync_upstream.py --binary D:\ProgramData\Scoop\apps\agy-neo\curre
 
 ## Upstream Tracking & Zero-AI Auto-Adaptation
 
-[`sync_upstream.py`](./sync_upstream.py) and [`upstream_state.json`](./upstream_state.json) track [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo) (`main`) and official Windows releases without any AI dependencies:
+[`sync_upstream.py`](./sync_upstream.py), [`upstream_state.json`](./upstream_state.json), and [`AGENTS.md`](./AGENTS.md) track [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo) (`main`) using **`sync_mode: "upstream_first"`**:
 
+- **Wait-for-upstream policy (`upstream_first`)**:
+  - When Google ships a newer `antigravity-cli` release before `appautomaton/agy-neo` supports it, both automated workflows and agents **wait for upstream to update first** and merge `upstream/main` rather than rushing ahead. Pass `--allow-ahead-of-upstream` to `sync_upstream.py` only if you intentionally want to adapt ahead of upstream.
 - **Auto-adapted without AI (`--apply`)**:
-  - **Shared cross-platform configs & newer prompt overrides** (`agy-neo.conf`, `agy-gateway.env.example`, `gateway_models.example.json`, `mcp_config.example.json`, `templates/v1.5.21+/`).
-  - **New official `agy` binary releases**: promotes the previous `templates/v<prev>/` overrides to `templates/v<new>/` iff every overridden template's `stock_sha256` matches and fits its `.rdata` slot, then verifies all 22 groups via `probe_agy_win.py`. Dynamic x64 pattern/reflection resolvers (`statusline_refresh.py`, `cortex.py`, `keepalive.py`, `pending.py`, `thoughts.py`, `tui_styles.py`) tolerate benign Go struct/stack-offset drift across builds.
+  - **Shared cross-platform configs & upstream-synced prompt overrides** (`agy-neo.conf`, `agy-gateway.env.example`, `gateway_models.example.json`, `mcp_config.example.json`, `templates/v1.5.21+/`).
+  - **Tracked `agy` releases**: verifies all 22 groups via `probe_agy_win.py`. Dynamic x64 pattern/reflection resolvers (`statusline_refresh.py`, `cortex.py`, `keepalive.py`, `pending.py`, `thoughts.py`, `tui_styles.py`) tolerate benign Go struct/stack-offset drift across builds.
 - **Flagged for manual / AI x64 porting (exit code `2`)**:
   - Changes to upstream `agy_patch/{cortex,keepalive,pending,caves,thoughts,tui_styles,registry,symbols,ops}.py`, newly added patch groups, `skills/` / `hooks/` / `consult_gemini` updates, or official binaries whose stock prompt SHA-256 or x64 instruction shapes broke resolver checks.
 - **Automation** (`.github/workflows/sync-upstream.yml`): runs every 12h on `windows-latest`, merges clean `upstream/main` updates and opens/updates PR `auto/sync-upstream`, or opens/updates an `[Upstream Sync] Manual x64 adaptation needed` Issue when exit code `2` or a merge conflict occurs.

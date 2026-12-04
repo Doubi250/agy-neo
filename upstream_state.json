@@ -1,6 +1,7 @@
 {
   "upstream_repo": "appautomaton/agy-neo",
   "upstream_branch": "main",
+  "sync_mode": "upstream_first",
   "synced_commit": "21bf4adb485eef711ac2e8c9ef23243f794df4c2",
   "latest_verified_agy_version": "1.5.23",
   "tracked_groups": [
