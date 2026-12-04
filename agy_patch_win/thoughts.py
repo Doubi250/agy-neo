@@ -21,7 +21,7 @@ from .x64 import (
     recoverable,
 )
 
-THOUGHT_MARK = "∴ ".encode()
+from agy_patch.thoughts import THOUGHT_MARK
 
 
 def _find_step_content_s8(data: bytes | bytearray, pe: PEInfo, sc: tuple[int, int]) -> tuple[int, int, int]:

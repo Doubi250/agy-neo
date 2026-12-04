@@ -12,6 +12,6 @@
    - 确认 `upstream/main` 已包含新版本适配（如新的 `templates/v<new>/`、`agy_patch/*.py` 或功能补丁组）后，先合并 `upstream/main`，再按上游语义移植到 `agy_patch_win/`。
 3. **最小冲突分层约定**：
    - 不要修改上游 macOS 原文件（`agy_patch/*`、`skills/*`、`templates/v1.5.11..v1.5.22`、`probe_agy.py`、`prompt_templates.py`、`check_agy_update.py`），确保后续 `git merge upstream/main` 尽量零冲突。
-   - Windows x86-64 实现保持在 `agy_patch_win/` 与 `*_win.py` 中；根入口 `patch_agy.py` 与 `consult_gemini/` 保持按平台分发。
+   - Windows x86-64 实现保持在 `agy_patch_win/` 与 `*_win.py` 中；纯数据常量（符号表、动词表、呼吸帧、配色、符号标记等）直接从 `agy_patch/` 导入，不复制副本；根入口 `patch_agy.py` 与 `consult_gemini/` 保持按平台分发。
 4. **验证与安全约束**：
    - 不原地改写正在运行中的 `antigravity-cli.exe`；使用 `probe_agy_win.py --binary <.orig 备份>`、`sync_upstream.py --self-test`、`python -X utf8 -m compileall -q .` 验证。

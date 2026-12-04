@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import struct
 
+from agy_patch.cortex import DEFAULT_AUTO_COMPACT_SPEC
+
 from . import prompt_templates
 
 from .pe import PEInfo
@@ -21,8 +23,30 @@ from .x64 import (
     encode_jmp_rel32,
 )
 
-DEFAULT_AUTO_COMPACT_SPEC = b"512K"
 AUTO_COMPACT_LEAF_ROOM = 0x30
+
+
+def _encode_auto_compact_leaf(leaf_va: int) -> bytes:
+    """Encode the 23B `AutoCompactOverrideSpec` default-'512K' leaf (`call`-free, tail-`ret`)."""
+    #   test rbx, rbx ; 48 85 db
+    #   jnz  done     ; 75 0c
+    #   lea  rax, [rip+disp -> "512K"] ; 48 8d 05 <disp32>
+    #   mov  ebx, 4   ; bb 04 00 00 00
+    # done:
+    #   leave         ; c9
+    #   ret           ; c3
+    str_va = leaf_va + 19
+    disp_str = str_va - (leaf_va + 12)
+    leaf_bytes = (
+        bytes.fromhex("4885db750c488d05")
+        + struct.pack("<i", disp_str)
+        + bytes.fromhex("bb")
+        + struct.pack("<I", len(DEFAULT_AUTO_COMPACT_SPEC))
+        + bytes.fromhex("c9c3")
+        + DEFAULT_AUTO_COMPACT_SPEC
+    )
+    assert len(leaf_bytes) == 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
+    return leaf_bytes
 
 
 def _resolve_context_window_sites(
@@ -180,36 +204,37 @@ def _resolve_context_window_sites(
         relay_off = pad_start
         relay_va = pe.off_to_va(relay_off)
 
+    leaf_len = 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
     text_sec = pe.section(".text")
     text_end = text_sec.raw_ptr + text_sec.raw_size
-    leaf_off = (text_end - AUTO_COMPACT_LEAF_ROOM) & ~0xF
-    leaf_va = pe.off_to_va(leaf_off)
-
-    # Leaf contract after strings.TrimSpace returns (rax=ptr, rbx=len):
-    #   test rbx, rbx ; 48 85 db
-    #   jnz  done     ; 75 0c
-    #   lea  rax, [rip+disp -> "512K"] ; 48 8d 05 <disp32>
-    #   mov  ebx, 4   ; bb 04 00 00 00
-    # done:
-    #   leave         ; c9
-    #   ret           ; c3
-    # str: "512K"     ; at leaf_off + 19
-    str_va = leaf_va + 19
-    disp_str = str_va - (leaf_va + 12)
-    leaf_bytes = (
-        bytes.fromhex("4885db750c488d05")
-        + struct.pack("<i", disp_str)
-        + bytes.fromhex("bb")
-        + struct.pack("<I", len(DEFAULT_AUTO_COMPACT_SPEC))
-        + bytes.fromhex("c9c3")
-        + DEFAULT_AUTO_COMPACT_SPEC
-    )
-    assert len(leaf_bytes) == 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
     cave_start, cave_end = pe.text_tail_cave(data)
-    if bytes(data[leaf_off : leaf_off + len(leaf_bytes)]) != leaf_bytes and not (
-        cave_start <= leaf_off and leaf_off + len(leaf_bytes) <= cave_end
-    ):
-        raise RuntimeError(f".text tail cave too small ({cave_end - cave_start}B) for AutoCompactOverrideSpec leaf")
+
+    candidates: list[int] = []
+    if epi_bytes[0] == 0xEB and data[relay_off] == 0xE9:
+        existing_va = decode_rel32(data, relay_off, relay_va, 0xE9)
+        if existing_va is not None:
+            existing_off = pe.try_va_to_off(existing_va)
+            if existing_off is not None and bytes(data[existing_off : existing_off + leaf_len]) == _encode_auto_compact_leaf(existing_va):
+                candidates.append(existing_off)
+
+    # Prefer legacy 0x30-aligned tail slot (v1.5.22/v1.5.23), then aligned/tight tail slot, then dead `halloween.paint` cave.
+    for cand in ((text_end - AUTO_COMPACT_LEAF_ROOM) & ~0xF, (cave_start + 15) & ~0xF, cave_end - leaf_len):
+        if cave_start <= cand and cand + leaf_len <= cave_end and cand not in candidates:
+            candidates.append(cand)
+    if "halloweenPaint" in funcs:
+        from .pending import _gemini_fill
+
+        paint_leaf = _gemini_fill(pe, funcs)[3]["auto_compact_leaf"]
+        if paint_leaf not in candidates:
+            candidates.append(paint_leaf)
+
+    if not candidates:
+        raise RuntimeError(
+            f".text tail cave too small ({cave_end - cave_start}B) for AutoCompactOverrideSpec leaf and no halloween.paint cave available"
+        )
+    leaf_off = candidates[0]
+    leaf_va = pe.off_to_va(leaf_off)
+    leaf_bytes = _encode_auto_compact_leaf(leaf_va)
     relay_bytes = encode_jmp_rel32(relay_va, leaf_va)
     epi_patched = encode_jmp_rel8(pe.off_to_va(epi_off), relay_va)
 
@@ -236,11 +261,7 @@ def _resolve_context_window_sites(
                 '.text tail -> AutoCompactOverrideSpec leaf ("512K" default)',
                 leaf_va,
                 leaf_off,
-                (
-                    bytes(data[leaf_off : leaf_off + len(leaf_bytes)])
-                    if all(b in (0x00, 0xCC) for b in data[leaf_off : leaf_off + len(leaf_bytes)])
-                    else None
-                ),
+                recoverable(data, leaf_off, leaf_bytes),
                 leaf_bytes,
             ),
         )

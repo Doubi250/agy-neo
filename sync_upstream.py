@@ -104,6 +104,105 @@ def classify_path(path: str, policy: dict[str, Any]) -> str:
     return "unknown"
 
 
+SHARED_UPSTREAM_CONSTANTS: dict[str, set[str]] = {
+    "agy_patch/symbols.py": {"TARGET_SYMBOLS", "OPTIONAL_SYMBOLS"},
+    "agy_patch/pending.py": {
+        "EFFORT_PHRASE",
+        "EFFORT_WORDS",
+        "ELAPSED_EMPTY_FORMAT",
+        "ELAPSED_FORMAT",
+        "ELAPSED_LONG_THOUGHT",
+        "ELAPSED_STATES",
+        "ELLIPSIS",
+        "GEMINI_BAND_DARK",
+        "GEMINI_BAND_LIGHT",
+        "GEMINI_BLUE",
+        "GEMINI_PURPLE",
+        "GEMINI_ROSE",
+        "LABEL_RESERVE",
+        "LONG_TURN",
+        "PENDING_LIGHT_STEP",
+        "PENDING_VERBS",
+        "SPINNER_BREATH",
+        "SPINNER_STOCK",
+        "STAGE_SECONDS",
+        "STATUS_RESERVE",
+        "SWARM_MARK",
+        "TOOL_MARK_FUNCS",
+        "TOOL_MARKS",
+        "TURN_STAGES",
+    },
+    "agy_patch/tui_styles.py": {
+        "CODE_COMMENT_GRAY",
+        "COLOR_SCHEME_MODE",
+        "COMMAND_ELBOW",
+        "FOCUS_MODE",
+        "STYLES_ELBOW",
+    },
+    "agy_patch/thoughts.py": {"THOUGHT_MARK"},
+    "agy_patch/cortex.py": {"DEFAULT_AUTO_COMPACT_SPEC"},
+}
+
+
+def _target_names(node: ast.AST) -> list[str] | None:
+    if isinstance(node, ast.Name):
+        return [node.id]
+    if isinstance(node, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in node.elts:
+            names = _target_names(elt)
+            if names is None:
+                return None
+            out.extend(names)
+        return out
+    return None
+
+
+def _is_shared_constant_stmt(stmt: ast.stmt, shared_names: set[str]) -> bool:
+    if not shared_names:
+        return False
+    if isinstance(stmt, ast.Assign):
+        names: list[str] = []
+        for tgt in stmt.targets:
+            t_names = _target_names(tgt)
+            if t_names is None:
+                return False
+            names.extend(t_names)
+        return bool(names) and all(n in shared_names for n in names)
+    if isinstance(stmt, ast.AnnAssign):
+        t_names = _target_names(stmt.target)
+        return bool(t_names) and all(n in shared_names for n in t_names)
+    return False
+
+
+def _strip_docstrings_and_shared(src: str, shared_names: set[str]) -> list[str]:
+    tree = ast.parse(src)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                node.body = node.body[1:]
+    kept = [stmt for stmt in tree.body if not _is_shared_constant_stmt(stmt, shared_names)]
+    return [ast.dump(stmt, include_attributes=False) for stmt in kept]
+
+
+def is_arch_port_change_inherited(path: str, old_src: str, new_src: str) -> tuple[bool, str]:
+    """Return `(True, reason)` if upstream edits only affect comments/docstrings or directly imported constants."""
+    shared_names = SHARED_UPSTREAM_CONSTANTS.get(path, set())
+    try:
+        old_stmts = _strip_docstrings_and_shared(old_src, shared_names)
+        new_stmts = _strip_docstrings_and_shared(new_src, shared_names)
+    except SyntaxError:
+        return False, "syntax error during AST comparison"
+    if old_stmts == new_stmts:
+        return True, "comments/docstrings or shared constants only (inherited directly by agy_patch_win)"
+    return False, "logic or non-shared definitions changed"
+
+
 def parse_upstream_groups(registry_py_text: str) -> list[str]:
     """Extract GroupSpec names from upstream `agy_patch/registry.py`."""
     names: list[str] = []
@@ -281,7 +380,14 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
             "head_commit": head_sha,
             "head_message": head_msg,
             "commits_ahead": 0,
-            "buckets": {"direct_sync": [], "manual_review": [], "arch_port_needed": [], "ignored": [], "unknown": []},
+            "buckets": {
+                "direct_sync": [],
+                "auto_inherited": [],
+                "manual_review": [],
+                "arch_port_needed": [],
+                "ignored": [],
+                "unknown": [],
+            },
             "applied_files": [],
             "new_upstream_groups": [],
             "needs_human": False,
@@ -292,6 +398,7 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
     commits = compare.get("commits", [])
     buckets: dict[str, list[dict[str, str]]] = {
         "direct_sync": [],
+        "auto_inherited": [],
         "manual_review": [],
         "arch_port_needed": [],
         "ignored": [],
@@ -307,6 +414,16 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
         entry = {"path": fname, "status": status}
         if f.get("previous_filename"):
             entry["previous_filename"] = f["previous_filename"]
+        if cat == "arch_port_needed" and status == "modified" and fname in SHARED_UPSTREAM_CONSTANTS:
+            try:
+                old_src = http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{synced}/{fname}").decode("utf-8", "replace")
+                new_src = http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{head_sha}/{fname}").decode("utf-8", "replace")
+                inherited, reason = is_arch_port_change_inherited(fname, old_src, new_src)
+                if inherited:
+                    cat = "auto_inherited"
+                    entry["reason"] = reason
+            except Exception:
+                pass
         buckets[cat].append(entry)
 
     new_groups: list[str] = []
@@ -473,7 +590,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
             lines.append(f"- **Auto-synced files**: {', '.join(f'`{p}`' for p in up['applied_files'])}")
         if up.get("new_upstream_groups"):
             lines.append(f"- **New upstream PatchGroups**: {', '.join(f'`{g}`' for g in up['new_upstream_groups'])}")
-        for bucket in ("arch_port_needed", "manual_review", "unknown"):
+        for bucket in ("auto_inherited", "arch_port_needed", "manual_review", "unknown"):
             items = up.get("buckets", {}).get(bucket, [])
             if items:
                 lines.append(f"- **{bucket}**: " + ", ".join(f"`{i['path']}` ({i['status']})" for i in items))
@@ -609,7 +726,21 @@ GROUP_SPECS = (
         assert check_upstream_first_gate("1.5.99", {"sync_mode": "upstream_first"}, t_root) is None
         assert check_upstream_first_gate("1.6.1", {"sync_mode": "upstream_first"}, t_root, allow_ahead_of_upstream=True) is None
 
-    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first)")
+    # Verify AST inheritance classifier for shared constants vs non-shared/logic changes
+    old_p = '"""Old doc."""\nGEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 1, 2, 3\nGAP_LEAF_ROOM = 16\ndef helper():\n    """Doc"""\n    return 1\n'
+    new_shared = '"""New doc."""\nGEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 4, 5, 6\nGAP_LEAF_ROOM = 16\ndef helper():\n    # comment\n    return 1\n'
+    ok_shared, _ = is_arch_port_change_inherited("agy_patch/pending.py", old_p, new_shared)
+    assert ok_shared, "shared constant + comment/docstring change should auto-inherit"
+
+    new_logic = '"""Old doc."""\nGEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 1, 2, 3\nGAP_LEAF_ROOM = 16\ndef helper():\n    return 2\n'
+    ok_logic, _ = is_arch_port_change_inherited("agy_patch/pending.py", old_p, new_logic)
+    assert not ok_logic, "function body change must require manual port"
+
+    new_non_shared = '"""Old doc."""\nGEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 1, 2, 3\nGAP_LEAF_ROOM = 32\ndef helper():\n    return 1\n'
+    ok_ns, _ = is_arch_port_change_inherited("agy_patch/pending.py", old_p, new_non_shared)
+    assert not ok_ns, "non-shared constant change must require manual port"
+
+    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first, ast_inherited)")
     return 0
 
 

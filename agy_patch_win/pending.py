@@ -34,40 +34,31 @@ from .x64 import (
     recoverable,
 )
 
-SPINNER_STOCK = "⣾ ⣷ ⣯ ⣟ ⡿ ⢿ ⣻ ⣽ ".encode()
-GEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 0x4796E3, 0x9177C7, 0xCA6673
-LONG_TURN, STAGE_SECONDS, TURN_STAGES = 60, 12, 16
-SPINNER_BREATH = (
-    ("∙", .20, 0), ("∙", .30, 0), ("⋅", .40, .1), ("⋅", .50, .2), ("✦", .60, .4), ("✦", .80, .7),
-    ("✦", 1.0, 1.0), ("✦", .85, .8), ("✦", .70, .5), ("✦", .60, .2), *(("✦", .50, 0),) * 10,
-    ("✦", .40, 0), ("⋅", .35, 0), ("∙", .25, 0), ("∙", .20, 0),
-)
-GEMINI_BAND_DARK = ("#8CBDF0", "#B4C4F4", "#D9CDF5", "#C2AEEA", "#A48FD6")
-GEMINI_BAND_LIGHT = ("#2F6FBF", "#4A62C2", "#6553BD", "#7A4DB5", "#8A5CB8")
-PENDING_LIGHT_STEP = (80, 100)
-
-ELLIPSIS = "…"
-ELAPSED_FORMAT = b" \x1b[38;2;153;153;153m(%[2]s)%-[1]*.0[2]s\x1b[39m"
-ELAPSED_EMPTY_FORMAT = b"%-[1]*.0[2]s"
-ELAPSED_STATES = {3: " ⋅ thinking", 4: " ⋅ running"}
-ELAPSED_LONG_THOUGHT = " ⋅ deep in thought"
-EFFORT_WORDS = (("(Low)", "low"), ("(Medium)", "medium"), ("(High)", "high"), ("(XHigh)", "xhigh"), ("(Max)", "max"))
-EFFORT_PHRASE = " with {} effort"
-STATUS_RESERVE = 36
-LABEL_RESERVE = 10
-
-PENDING_VERBS = (
-    "Stargazing", "Starhopping", "Constellating", "Twinkling", "Glimmering", "Scintillating",
-    "Shimmering", "Gleaming", "Radiating", "Kindling", "Dawning", "Starweaving",
-    "Eclipsing", "Transiting", "Culminating", "Precessing", "Gravitating", "Accreting",
-    "Spiraling", "Drifting", "Wayfinding", "Charting", "Triangulating", "Luminescing",
-)
-
-TOOL_MARKS = {"●": "⋆", "○": "⊹"}
-SWARM_MARK = "✦"
-TOOL_MARK_FUNCS = (
-    "markTool", "markStatus", "markRunningDot", "markTask", "markSubagent", "markBackground",
-    "markMilestone", "markWorkflowAgent", "markWorkflowCall", "markWorkflow", "markStepRow",
+from agy_patch.pending import (
+    EFFORT_PHRASE,
+    EFFORT_WORDS,
+    ELAPSED_EMPTY_FORMAT,
+    ELAPSED_FORMAT,
+    ELAPSED_LONG_THOUGHT,
+    ELAPSED_STATES,
+    ELLIPSIS,
+    GEMINI_BAND_DARK,
+    GEMINI_BAND_LIGHT,
+    GEMINI_BLUE,
+    GEMINI_PURPLE,
+    GEMINI_ROSE,
+    LABEL_RESERVE,
+    LONG_TURN,
+    PENDING_LIGHT_STEP,
+    PENDING_VERBS,
+    SPINNER_BREATH,
+    SPINNER_STOCK,
+    STAGE_SECONDS,
+    STATUS_RESERVE,
+    SWARM_MARK,
+    TOOL_MARK_FUNCS,
+    TOOL_MARKS,
+    TURN_STAGES,
 )
 
 UNIX_TO_INT = 0xE7791F700

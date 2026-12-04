@@ -22,13 +22,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Download latest official Windows x64 antigravity-cli.exe
-        shell: pwsh
-        run: |
-          python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
-
-      - name: Fetch upstream and run zero-AI sync + binary auto-adaptation
-        id: sync
+      - name: Fetch upstream and classify changes (zero-AI)
+        id: classify
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -39,7 +34,7 @@ jobs:
           git fetch upstream main
 
           $reportPath = "$env:RUNNER_TEMP\sync-report.md"
-          python -X utf8 sync_upstream.py --apply --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --report $reportPath
+          python -X utf8 sync_upstream.py --skip-binary --report $reportPath
           $rc = $LASTEXITCODE
           if ($rc -ne 0 -and $rc -ne 2) {
             throw "sync_upstream.py failed unexpectedly with exit code $rc"
@@ -66,18 +61,55 @@ jobs:
 
           "sync_exit=$rc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "merge_conflict=$mergeConflict" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check official Windows binary & apply metadata state
+        id: sync
+        if: steps.classify.outputs.sync_exit == '0'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
+          $ver = $info.latest_version
+          $hasTemplates = Test-Path "templates\v$ver"
+          $probedBinary = "false"
+
+          if ($hasTemplates) {
+            python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
+            python -X utf8 sync_upstream.py --apply --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --report $reportPath
+            $rc = $LASTEXITCODE
+            $probedBinary = "true"
+          } else {
+            python -X utf8 sync_upstream.py --apply --skip-binary --report $reportPath
+            $rc = $LASTEXITCODE
+            Add-Content -Path $reportPath -Value "`n## Official Windows Binary`n- Latest official ``v$ver`` is ahead of upstream-tracked templates (``upstream_first``); waiting for ``appautomaton/agy-neo``."
+          }
+
+          if ($rc -ne 0 -and $rc -ne 2) {
+            throw "sync_upstream.py --apply failed with exit code $rc"
+          }
+
           $dirty = if (git status --porcelain) { "true" } else { "false" }
           $branchAhead = if ((git branch --show-current) -eq 'auto/sync-upstream' -and [int](git rev-list --count main..auto/sync-upstream) -gt 0) { "true" } else { "false" }
           $hasChanges = if ($dirty -eq "true" -or $branchAhead -eq "true") { "true" } else { "false" }
+          "sync_exit=$rc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "probed_binary=$probedBinary" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "has_changes=$hasChanges" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Verify and open/update PR on clean auto-adaptation
-        if: steps.sync.outputs.sync_exit == '0' && steps.sync.outputs.has_changes == 'true'
+      - name: Verify, push PR, and auto-merge on clean adaptation
+        if: steps.classify.outputs.sync_exit == '0' && steps.sync.outputs.sync_exit == '0' && steps.sync.outputs.has_changes == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place
+          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py
+          python -X utf8 sync_upstream.py --self-test
+          python -X utf8 probe_agy_win.py --guards-only
+          if ('${{ steps.sync.outputs.probed_binary }}' -eq 'true') {
+            python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place
+          }
+
           if ((git branch --show-current) -ne 'auto/sync-upstream') {
             git checkout -B auto/sync-upstream
           }
@@ -91,10 +123,17 @@ jobs:
             gh pr edit $prNum --body-file "$env:RUNNER_TEMP\sync-report.md"
           } else {
             gh pr create --base main --head auto/sync-upstream --title "chore(sync): auto-sync upstream & agy update" --body-file "$env:RUNNER_TEMP\sync-report.md"
+            $prNum = gh pr list --head auto/sync-upstream --state open --json number --jq '.[0].number'
+          }
+          if ($prNum) {
+            gh pr merge $prNum --merge --delete-branch 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "PR #$prNum created/updated, but automatic merge was skipped or blocked by repository settings."
+            }
           }
 
       - name: Open or update Issue when manual x64 adaptation is required
-        if: steps.sync.outputs.sync_exit == '2'
+        if: steps.classify.outputs.sync_exit == '2' || steps.sync.outputs.sync_exit == '2'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

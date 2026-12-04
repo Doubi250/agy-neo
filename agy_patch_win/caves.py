@@ -13,7 +13,8 @@ VERB_LEAF_ROOM = 0x60
 ELAPSED_CODE_ROOM = 0x260
 STB_LEAF_ROOM = 0x40
 COLOR_SCHEME_LEAF_ROOM = 0x60
-CODE_THEME_LEAF_ROOM = 0x160
+CODE_THEME_LEAF_ROOM = 0x120
+AUTO_COMPACT_LEAF_ROOM = 0x20
 
 
 def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dict[str, int]:
@@ -27,7 +28,8 @@ def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dic
     stb_leaf = (elapsed_code + ELAPSED_CODE_ROOM + 15) & ~0xF
     color_scheme_leaf = (stb_leaf + STB_LEAF_ROOM + 15) & ~0xF
     code_theme_leaf = (color_scheme_leaf + COLOR_SCHEME_LEAF_ROOM + 15) & ~0xF
-    end = code_theme_leaf + CODE_THEME_LEAF_ROOM
+    auto_compact_leaf = (code_theme_leaf + CODE_THEME_LEAF_ROOM + 15) & ~0xF
+    end = auto_compact_leaf + AUTO_COMPACT_LEAF_ROOM
     if end > paint_end:
         raise RuntimeError(
             f"halloween.paint has {paint_end - paint_start}B; layout needs {end - paint_start}B"
@@ -43,6 +45,7 @@ def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dic
         "stb_leaf": stb_leaf,
         "color_scheme_leaf": color_scheme_leaf,
         "code_theme_leaf": code_theme_leaf,
+        "auto_compact_leaf": auto_compact_leaf,
     }
 
 

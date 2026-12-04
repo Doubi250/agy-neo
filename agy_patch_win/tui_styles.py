@@ -26,18 +26,16 @@ from .x64 import (
     recoverable,
 )
 
-COMMAND_ELBOW = "  ⎿  ".encode()
-STYLES_ELBOW = 0x510
+from agy_patch.tui_styles import (
+    CODE_COMMENT_GRAY,
+    COLOR_SCHEME_MODE,
+    COMMAND_ELBOW,
+    FOCUS_MODE,
+    STYLES_ELBOW,
+)
 
 CHEV_TEXT = b"\x1b[2m> \x1b[22m"
 CHEV_BYTES = CHEV_TEXT + b"\x00"  # 12B C-string/Go-backing bytes
-
-FOCUS_MODE, COLOR_SCHEME_MODE = b"1004", b"2031"
-
-CODE_COMMENT_GRAY = (
-    b'<entry type="Comment" style="italic #999999"/>',
-    b'<entry type="Comment" style="italic #979797"/>',
-)
 
 # Register indices (0..15) supported in Go x86-64 lipgloss.Style copy loops (excluding rsp=4, rbp=5, r12=12, r13=13)
 _REG_MODRM = {
