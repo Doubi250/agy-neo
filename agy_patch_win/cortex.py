@@ -1,0 +1,481 @@
+"""Windows x86-64 resolvers for Cortex, updater, resume, monitors, prompts, and subagent models."""
+
+from __future__ import annotations
+
+import struct
+
+from . import prompt_templates
+
+from .pe import PEInfo
+from .x64 import (
+    NOP,
+    PatchSite,
+    decode_jcc_target,
+    decode_rel32,
+    find_all,
+    find_calls_to,
+    find_unique_anchor,
+    nops,
+    recoverable,
+    encode_jmp_rel8,
+    encode_jmp_rel32,
+)
+
+DEFAULT_AUTO_COMPACT_SPEC = b"512K"
+AUTO_COMPACT_LEAF_ROOM = 0x30
+
+
+def _resolve_context_window_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Sites #7a-#7e: remove 256K/64K clamps and default AutoCompactOverrideSpec to '512K'."""
+    sites: list[PatchSite] = []
+
+    # #7a. utils.GetCheckpointConfig -> bypass min(threshold, 0x3e800) ceiling
+    #   cmp edx, 0x3e800 (81 fa 00 e8 03 00) ; mov esi, 0x3e800 (be 00 e8 03 00) ; cmovb esi, edx (0f 42 f2)
+    gc_bounds = funcs["GetCheckpointConfig"]
+    s7a_stock = bytes.fromhex("81fa00e80300be00e803000f42f2")
+    s7a_patched = bytes.fromhex("89d6") + nops(len(s7a_stock) - 2)
+    stock_hits = find_all(data, s7a_stock, gc_bounds)
+    if len(stock_hits) == 1:
+        s7a_off = stock_hits[0]
+    else:
+        patched_hits = [
+            o for o in find_all(data, s7a_patched, gc_bounds) if data[o + len(s7a_patched) : o + len(s7a_patched) + 3] == b"\x89\x74\x24"
+        ]
+        if len(patched_hits) != 1:
+            raise RuntimeError(f"GetCheckpointConfig: expected 1 256K clamp site, found stock={len(stock_hits)} patched={len(patched_hits)}")
+        s7a_off = patched_hits[0]
+    sites.append(
+        PatchSite(
+            "context-window",
+            "utils.GetCheckpointConfig -> remove 256K (0x3e800) ceiling",
+            pe.off_to_va(s7a_off),
+            s7a_off,
+            s7a_stock,
+            s7a_patched,
+        )
+    )
+
+    # #7b. config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit ([rax+0xc]) before MergeConfigsDedup
+    #   Locate `call getConfigFromFeatureProvider` then `[26B err check / ReportError]`, followed by `mov rbx, [rsp+0x40]; mov rcx, rax`
+    af_bounds = funcs["applyFeatureProviderCheckpointOverrideConfig"]
+    tail_hits = [
+        o
+        for o in range(af_bounds[0], af_bounds[1] - 8)
+        if data[o : o + 4] == b"\x48\x8b\x5c\x24" and data[o + 5 : o + 8] == b"\x48\x89\xc1"
+    ]
+    if len(tail_hits) != 1:
+        raise RuntimeError(f"Site 7b (MergeConfigsDedup prep): expected 1 anchor, found {len(tail_hits)}")
+    tail_off = tail_hits[0]
+    # Before tail_off sits either stock `test rbx, rbx; je +0x15 ...` or our 26B patch ending with NOPs.
+    # Search backward 36 bytes for `e8 <rel32>` (`call getConfigFromFeatureProvider`).
+    call_off = None
+    for cand in range(tail_off - 32, tail_off - 20):
+        if data[cand] == 0xE8 and cand + 5 <= tail_off:
+            after = data[cand + 5 : tail_off]
+            if after[:3] == b"\x48\x85\xdb" or after[:5] == b"\x48\x85\xc0\x74\x07":
+                call_off = cand
+                break
+    if call_off is None:
+        raise RuntimeError("Site 7b: could not locate getConfigFromFeatureProvider call before MergeConfigsDedup")
+    s7b_off = call_off + 5
+    slot_len = tail_off - s7b_off
+    s7b_core = bytes.fromhex("4885c07407c7400c00000000")  # test rax,rax; je +7; mov dword ptr [rax+0xc], 0
+    if slot_len < len(s7b_core):
+        raise RuntimeError(f"Site 7b slot ({slot_len}B) too small")
+    s7b_patched = s7b_core + nops(slot_len - len(s7b_core))
+    s7b_cur = bytes(data[s7b_off : tail_off])
+    sites.append(
+        PatchSite(
+            "context-window",
+            "config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit",
+            pe.off_to_va(s7b_off),
+            s7b_off,
+            None if s7b_cur == s7b_patched else s7b_cur,
+            s7b_patched,
+        )
+    )
+
+    # #7c. TrajectoryChatConverter.getMaxTokensForStep -> bypass 0x8 / 0x13 64K clamp
+    gm_bounds = funcs["getMaxTokensForStep"]
+    s7c_stock_prefix = bytes.fromhex("83f808740583f81375")
+    gm_hits = find_all(data, s7c_stock_prefix, gm_bounds)
+    if len(gm_hits) == 1:
+        s7c_off = gm_hits[0]
+        rel = struct.unpack_from("<b", data, s7c_off + 9)[0]
+        target_off = s7c_off + 10 + rel
+        s7c_orig = bytes(data[s7c_off : s7c_off + 10])
+        s7c_patched = encode_jmp_rel8(pe.off_to_va(s7c_off), pe.off_to_va(target_off)) + nops(8)
+    else:
+        # Idempotent detection: `eb <rel8> + 8*NOP` right after `nop` (`90`) before `mov rcx, [rsp+...]`
+        id_hits = [
+            o
+            for o in range(gm_bounds[0], gm_bounds[1] - 10)
+            if data[o] == 0xEB and data[o + 2 : o + 10] == nops(8) and data[o - 1] == 0x90
+        ]
+        if len(id_hits) != 1:
+            raise RuntimeError(f"Site 7c: expected 1 match, found stock={len(gm_hits)} patched={len(id_hits)}")
+        s7c_off = id_hits[0]
+        s7c_patched = bytes(data[s7c_off : s7c_off + 10])
+        s7c_orig = None
+    sites.append(
+        PatchSite(
+            "context-window",
+            "TrajectoryChatConverter.getMaxTokensForStep -> disable 64K USER_INPUT clamp",
+            pe.off_to_va(s7c_off),
+            s7c_off,
+            s7c_orig,
+            s7c_patched,
+        )
+    )
+
+    # #7d. serializers.DefaultSerializer.stepToMessage -> zero limit for STEP_TYPE_USER_INPUT (0xe)
+    sm_bounds = funcs["stepToMessage"]
+    s7d_anchor = find_unique_anchor(
+        data,
+        sm_bounds,
+        bytes.fromhex("83fa0e750a"),  # cmp edx, 0xe; jne +0xa
+        "Site 7d (stepToMessage cmp edx, 0xe)",
+    )
+    s7d_off = s7d_anchor + 5
+    if data[s7d_off + 8] != 0xEB:
+        raise RuntimeError("Site 7d: unexpected control flow after cmp edx, 0xe")
+    s7d_patched = bytes.fromhex("31ff") + nops(6)  # xor edi, edi; nop * 6
+    sites.append(
+        PatchSite(
+            "context-window",
+            "DefaultSerializer.stepToMessage -> disable 64K USER_INPUT clamp",
+            pe.off_to_va(s7d_off),
+            s7d_off,
+            None if bytes(data[s7d_off : s7d_off + 8]) == s7d_patched else bytes(data[s7d_off : s7d_off + 8]),
+            s7d_patched,
+        )
+    )
+
+    # #7e. store.AutoCompactOverrideSpec -> default to "512K" when AGY_CLI_AUTO_COMPACT_OVERRIDE is unset
+    # Put 5B `jmp leaf_va` inside trailing `int3` padding of AutoCompactOverrideSpec, and jump to it from epilogue `c9 c3`.
+    ac_start, ac_end = funcs["autoCompactOverrideSpec"]
+    getenv_va = pe.off_to_va(funcs["osGetenv"][0])
+    trim_va = pe.off_to_va(funcs["stringsTrimSpace"][0])
+    g_calls = find_calls_to(data, pe, (ac_start, ac_end), getenv_va)
+    t_calls = find_calls_to(data, pe, (ac_start, ac_end), trim_va)
+    if len(g_calls) != 1 or len(t_calls) != 1 or t_calls[0] < g_calls[0]:
+        raise RuntimeError("AutoCompactOverrideSpec: unexpected os.Getenv / strings.TrimSpace layout")
+    epi_off = t_calls[0] + 5
+    epi_bytes = bytes(data[epi_off : epi_off + 2])
+    if epi_bytes not in (b"\xc9\xc3",) and epi_bytes[0] != 0xEB:
+        raise RuntimeError(f"AutoCompactOverrideSpec: unexpected epilogue bytes {epi_bytes.hex()}")
+
+    # Place 5B `jmp leaf_va` inside trailing `int3` padding of AutoCompactOverrideSpec, and jump to it from epilogue `c9 c3`.
+    if epi_bytes[0] == 0xEB:
+        relay_off = epi_off + 2 + struct.unpack_from("<b", data, epi_off + 1)[0]
+        relay_va = pe.off_to_va(relay_off)
+    else:
+        pad_start = ac_end
+        while pad_start > ac_start and data[pad_start - 1] == 0xCC:
+            pad_start -= 1
+        if ac_end - pad_start < 5:
+            raise RuntimeError(f"AutoCompactOverrideSpec: insufficient int3 tail ({ac_end - pad_start}B) for relay")
+        relay_off = pad_start
+        relay_va = pe.off_to_va(relay_off)
+
+    text_sec = pe.section(".text")
+    text_end = text_sec.raw_ptr + text_sec.raw_size
+    leaf_off = (text_end - AUTO_COMPACT_LEAF_ROOM) & ~0xF
+    leaf_va = pe.off_to_va(leaf_off)
+
+    # Leaf contract after strings.TrimSpace returns (rax=ptr, rbx=len):
+    #   test rbx, rbx ; 48 85 db
+    #   jnz  done     ; 75 0c
+    #   lea  rax, [rip+disp -> "512K"] ; 48 8d 05 <disp32>
+    #   mov  ebx, 4   ; bb 04 00 00 00
+    # done:
+    #   leave         ; c9
+    #   ret           ; c3
+    # str: "512K"     ; at leaf_off + 19
+    str_va = leaf_va + 19
+    disp_str = str_va - (leaf_va + 12)
+    leaf_bytes = (
+        bytes.fromhex("4885db750c488d05")
+        + struct.pack("<i", disp_str)
+        + bytes.fromhex("bb")
+        + struct.pack("<I", len(DEFAULT_AUTO_COMPACT_SPEC))
+        + bytes.fromhex("c9c3")
+        + DEFAULT_AUTO_COMPACT_SPEC
+    )
+    assert len(leaf_bytes) == 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
+    cave_start, cave_end = pe.text_tail_cave(data)
+    if bytes(data[leaf_off : leaf_off + len(leaf_bytes)]) != leaf_bytes and not (
+        cave_start <= leaf_off and leaf_off + len(leaf_bytes) <= cave_end
+    ):
+        raise RuntimeError(f".text tail cave too small ({cave_end - cave_start}B) for AutoCompactOverrideSpec leaf")
+    relay_bytes = encode_jmp_rel32(relay_va, leaf_va)
+    epi_patched = encode_jmp_rel8(pe.off_to_va(epi_off), relay_va)
+
+    sites.extend(
+        (
+            PatchSite(
+                "context-window",
+                'store.AutoCompactOverrideSpec -> branch epilogue to default-"512K" relay',
+                pe.off_to_va(epi_off),
+                epi_off,
+                b"\xc9\xc3",
+                epi_patched,
+            ),
+            PatchSite(
+                "context-window",
+                "store.AutoCompactOverrideSpec -> relay jump to .text tail leaf",
+                relay_va,
+                relay_off,
+                b"\xCC" * 5,
+                relay_bytes,
+            ),
+            PatchSite(
+                "context-window",
+                '.text tail -> AutoCompactOverrideSpec leaf ("512K" default)',
+                leaf_va,
+                leaf_off,
+                (
+                    bytes(data[leaf_off : leaf_off + len(leaf_bytes)])
+                    if all(b in (0x00, 0xCC) for b in data[leaf_off : leaf_off + len(leaf_bytes)])
+                    else None
+                ),
+                leaf_bytes,
+            ),
+        )
+    )
+    return tuple(sites)
+
+
+def _resolve_auto_update_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Disable silent background updates in updater.triggerUpdateShared while keeping manual `agy update`."""
+    tu_bounds = funcs["triggerUpdateShared"]
+    getenv_va = pe.off_to_va(funcs["osGetenv"][0])
+    calls = find_calls_to(data, pe, tu_bounds, getenv_va)
+    if len(calls) != 1:
+        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 os.Getenv call, found {len(calls)}")
+    ge_call = calls[0]
+
+    # Stock pattern before ge_call: `lea rax, [rip+disp]` (7B), `mov ebx, 0x1b` (5B), optional nop (3B), `call os.Getenv`
+    # Check env string is AGY_CLI_DISABLE_AUTO_UPDATE (len 27 = 0x1b)
+    if data[ge_call - 8 : ge_call - 3] == b"\xbb\x1b\x00\x00\x00":
+        lea_off = ge_call - 15
+    elif data[ge_call - 5 : ge_call] == b"\xbb\x1b\x00\x00\x00":
+        lea_off = ge_call - 12
+    else:
+        raise RuntimeError("updater.triggerUpdateShared: unexpected mov ebx, 0x1b before os.Getenv")
+    # Decode disabled target VA from `test dl, dl; jne disabled_va` after `cmp [rax], "true"`
+    disabled_va = None
+    for off in range(ge_call + 5, min(tu_bounds[1], ge_call + 0x40)):
+        if data[off : off + 2] == b"\x84\xd2":
+            res = decode_jcc_target(data, off + 2, pe.off_to_va(off + 2))
+            if res is not None and res[0] == 5:
+                disabled_va = res[2]
+                break
+    if disabled_va is None:
+        raise RuntimeError("updater.triggerUpdateShared: failed to locate disabled target")
+    patched = encode_jmp_rel32(pe.off_to_va(lea_off), disabled_va) + nops(2)
+    cur = bytes(data[lea_off : lea_off + 7])
+    if cur != patched:
+        if data[lea_off : lea_off + 3] != b"\x48\x8d\x05":
+            raise RuntimeError("updater.triggerUpdateShared: expected lea rax, [rip+disp] at !force entry")
+        env_va = pe.off_to_va(lea_off) + 7 + struct.unpack_from("<i", data, lea_off + 3)[0]
+        env_off = pe.va_to_off(env_va)
+        if bytes(data[env_off : env_off + 27]) != b"AGY_CLI_DISABLE_AUTO_UPDATE":
+            raise RuntimeError("updater.triggerUpdateShared: os.Getenv key is not AGY_CLI_DISABLE_AUTO_UPDATE")
+    return (
+        PatchSite(
+            "auto-update",
+            "updater.triggerUpdateShared -> disable silent background auto-updates",
+            pe.off_to_va(lea_off),
+            lea_off,
+            None if cur == patched else cur,
+            patched,
+        ),
+    )
+
+
+def _resolve_auto_resume_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Return nil slice `(0, 0, 0)` at `InterruptedConversationIDs` entry."""
+    fn_start, fn_end = funcs["interruptedConversationIDs"]
+    if fn_end - fn_start < 7:
+        raise RuntimeError("InterruptedConversationIDs smaller than 7 bytes")
+    nil_slice = bytes.fromhex("31c031db31c9c3")  # xor eax,eax; xor ebx,ebx; xor ecx,ecx; ret
+    return (
+        PatchSite(
+            "auto-resume",
+            "jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice",
+            pe.off_to_va(fn_start),
+            fn_start,
+            recoverable(data, fn_start, nil_slice),
+            nil_slice,
+        ),
+    )
+
+
+def _resolve_monitor_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Disable synchronous pre-tool monitors by returning false at `isMonitorEnabled` entry."""
+    fn_start, fn_end = funcs["isMonitorEnabled"]
+    if fn_end - fn_start < 3:
+        raise RuntimeError("isMonitorEnabled smaller than 3 bytes")
+    ret_false = bytes.fromhex("31c0c3")  # xor eax, eax; ret
+    head = bytes(data[fn_start : fn_start + 4])
+    if bytes(data[fn_start : fn_start + 3]) != ret_false and head != bytes.fromhex("493b6610"):
+        raise RuntimeError(f"isMonitorEnabled unexpected prologue: {head.hex()}")
+    return (
+        PatchSite(
+            "tool-monitors",
+            "agent_monitoring.isMonitorEnabled -> false (disable pre-tool monitors)",
+            pe.off_to_va(fn_start),
+            fn_start,
+            recoverable(data, fn_start, ret_false),
+            ret_false,
+        ),
+    )
+
+
+def _resolve_work_efficiently_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Suppress `<work_efficiently>` prompt section and single-tool-turn reminder hook."""
+    si_start, si_end = funcs["workEfficientlyShouldInclude"]
+    if si_end - si_start < 6:
+        raise RuntimeError("WorkEfficientlySection.ShouldInclude smaller than 6 bytes")
+    si_stock = bytes.fromhex("b801000000c3")  # mov eax, 1; ret
+    si_patched = bytes.fromhex("b800000000c3")  # mov eax, 0; ret
+    if bytes(data[si_start : si_start + 6]) not in (si_stock, si_patched):
+        raise RuntimeError("WorkEfficientlySection.ShouldInclude unexpected entry bytes")
+
+    hk_start, hk_end = funcs["workEfficientlyReminderHook"]
+    if hk_end - hk_start < 7:
+        raise RuntimeError("newWorkEfficientlyReminderHook.func1 smaller than 7 bytes")
+    hk_patched = bytes.fromhex("31c031db31c9c3")  # xor eax,eax; xor ebx,ebx; xor ecx,ecx; ret
+    return (
+        PatchSite(
+            "work-efficiently",
+            "mixins.(*WorkEfficientlySection).ShouldInclude -> false",
+            pe.off_to_va(si_start),
+            si_start,
+            si_stock,
+            si_patched,
+        ),
+        PatchSite(
+            "work-efficiently",
+            "prehooks.newWorkEfficientlyReminderHook.func1 -> return (nil, nil)",
+            pe.off_to_va(hk_start),
+            hk_start,
+            recoverable(data, hk_start, hk_patched),
+            hk_patched,
+        ),
+    )
+
+
+def _resolve_subagent_model_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Bypass 'enable-subagent-dropdown-models' gate in populatePlatformModels."""
+    pm = funcs["populatePlatformModels"]
+    map_va = pe.off_to_va(funcs["mapaccess2Faststr"][0])
+    sub_va = pe.off_to_va(funcs["subagentModelsFromAvailable"][0])
+    flag = b"enable-subagent-dropdown-models"
+
+    flag_calls: list[int] = []
+    for call_off in find_calls_to(data, pe, pm, map_va):
+        # Preceding instructions: lea rax,[rip+..]; lea rcx,[rip+disp -> flag]; mov edi, 0x1f (bf 1f 00 00 00)
+        if call_off < pm[0] + 15:
+            continue
+        if data[call_off - 5 : call_off] == bytes.fromhex("bf1f000000") and data[call_off - 12 : call_off - 9] == bytes.fromhex("488d0d"):
+            rcx_va = pe.off_to_va(call_off - 12) + 7 + struct.unpack_from("<i", data, call_off - 9)[0]
+            rcx_off = pe.try_va_to_off(rcx_va)
+            if rcx_off is not None and bytes(data[rcx_off : rcx_off + len(flag)]) == flag:
+                flag_calls.append(call_off)
+    if len(flag_calls) != 1:
+        raise RuntimeError(f"populatePlatformModels: expected 1 dropdown flag lookup, found {len(flag_calls)}")
+
+    gate_off = flag_calls[0] + 5  # test bl, bl; je false_branch -> 4B or 8B
+    sub_calls = [c for c in find_calls_to(data, pe, pm, sub_va) if c > gate_off]
+    if len(sub_calls) != 2:
+        raise RuntimeError(f"populatePlatformModels: expected 2 SubagentModelsFromAvailableModels calls, found {len(sub_calls)}")
+
+    # True branch sits immediately before sub_calls[0]: `mov rax, [rsp+0x40]; call SubagentModelsFromAvailableModels`
+    true_target_off = sub_calls[0] - 5
+    if data[true_target_off : true_target_off + 4] != b"\x48\x8b\x44\x24":
+        raise RuntimeError("populatePlatformModels: unexpected instruction before first SubagentModels call")
+
+    patched = encode_jmp_rel8(pe.off_to_va(gate_off), pe.off_to_va(true_target_off)) + nops(2)
+    cur = bytes(data[gate_off : gate_off + 4])
+    if cur != patched and cur[:3] != bytes.fromhex("84db74"):
+        raise RuntimeError(f"populatePlatformModels: unexpected gate bytes {cur.hex()}")
+    return (
+        PatchSite(
+            "subagent-models",
+            'cortex.(*CascadeManager).populatePlatformModels -> bypass "enable-subagent-dropdown-models" gate',
+            pe.off_to_va(gate_off),
+            gate_off,
+            None if cur == patched else cur,
+            patched,
+        ),
+    )
+
+
+def _resolve_tui_brand_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Update the TUI banner & UI brand title from `"Antigravity CLI"` to `"Antigravity Neo"`."""
+    fn_start, fn_end = funcs["BannerWithInfo"]
+    rdata = pe.section(".rdata")
+    r_lo = rdata.va
+    r_hi = rdata.va + rdata.raw_size
+    stock_str = b"Antigravity CLI"
+    patched_str = b"Antigravity Neo"
+
+    hits: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for off in range(fn_start, fn_end - 7):
+        if data[off] in (0x48, 0x4C) and data[off + 1] == 0x8D and (data[off + 2] & 0xC7) == 0x05:
+            target_va = pe.off_to_va(off + 7) + struct.unpack_from("<i", data, off + 3)[0]
+            if r_lo <= target_va <= r_hi - len(stock_str):
+                str_off = pe.va_to_off(target_va)
+                chunk = bytes(data[str_off : str_off + len(stock_str)])
+                if chunk in (stock_str, patched_str) and str_off not in seen:
+                    seen.add(str_off)
+                    hits.append((target_va, str_off))
+
+    if len(hits) != 1:
+        raise RuntimeError(f'BannerWithInfo: expected 1 `"Antigravity CLI"` string ref, found {len(hits)}')
+
+    target_va, str_off = hits[0]
+    return (
+        PatchSite(
+            "tui-brand",
+            'render.BannerWithInfo -> display "Antigravity Neo" in TUI banner & UI',
+            target_va,
+            str_off,
+            stock_str,
+            patched_str,
+        ),
+    )
+
+
+def _resolve_prompt_template_sites(
+    data: bytes | bytearray, pe: PEInfo, version: str, strict: bool
+) -> tuple[PatchSite, ...]:
+    """System prompt template overrides from `templates/v<version>/system_prompts/`."""
+    return tuple(
+        PatchSite(
+            "prompt",
+            f"{o.action} system_prompts/{o.name}",
+            o.slot.va,
+            o.slot.offset,
+            o.original,
+            o.patched,
+        )
+        for o in prompt_templates.resolve_overrides(data, pe, version, strict)
+    )

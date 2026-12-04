@@ -1,0 +1,108 @@
+name: Sync Upstream & Auto-Adapt
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '15 */12 * * *'
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync-upstream:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download latest official Windows x64 antigravity-cli.exe
+        shell: pwsh
+        run: |
+          python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
+
+      - name: Fetch upstream and run zero-AI sync + binary auto-adaptation
+        id: sync
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if (-not (git remote | Where-Object { $_ -eq 'upstream' })) {
+            git remote add upstream https://github.com/appautomaton/agy-neo.git
+          }
+          git fetch upstream main
+
+          $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          python -X utf8 sync_upstream.py --apply --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --report $reportPath
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0 -and $rc -ne 2) {
+            throw "sync_upstream.py failed unexpectedly with exit code $rc"
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          $mergeConflict = "false"
+          if ($rc -eq 0) {
+            $ahead = [int](git rev-list --count HEAD..upstream/main)
+            if ($ahead -gt 0) {
+              git checkout -B auto/sync-upstream
+              git merge --no-edit upstream/main
+              if ($LASTEXITCODE -ne 0) {
+                git merge --abort
+                git checkout main
+                $mergeConflict = "true"
+                $rc = 2
+                Add-Content -Path $reportPath -Value "`n## Merge Conflict`nAutomatic merge from ``upstream/main`` produced conflicts and needs manual resolution."
+              }
+            }
+          }
+
+          "sync_exit=$rc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "merge_conflict=$mergeConflict" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $dirty = if (git status --porcelain) { "true" } else { "false" }
+          $branchAhead = if ((git branch --show-current) -eq 'auto/sync-upstream' -and [int](git rev-list --count main..auto/sync-upstream) -gt 0) { "true" } else { "false" }
+          $hasChanges = if ($dirty -eq "true" -or $branchAhead -eq "true") { "true" } else { "false" }
+          "has_changes=$hasChanges" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify and open/update PR on clean auto-adaptation
+        if: steps.sync.outputs.sync_exit == '0' && steps.sync.outputs.has_changes == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place
+          if ((git branch --show-current) -ne 'auto/sync-upstream') {
+            git checkout -B auto/sync-upstream
+          }
+          if (git status --porcelain) {
+            git add -A
+            git commit -m "chore(sync): auto-sync upstream and Windows binary support"
+          }
+          git push --force-with-lease origin auto/sync-upstream
+          $prNum = gh pr list --head auto/sync-upstream --state open --json number --jq '.[0].number'
+          if ($prNum) {
+            gh pr edit $prNum --body-file "$env:RUNNER_TEMP\sync-report.md"
+          } else {
+            gh pr create --base main --head auto/sync-upstream --title "chore(sync): auto-sync upstream & agy update" --body-file "$env:RUNNER_TEMP\sync-report.md"
+          }
+
+      - name: Open or update Issue when manual x64 adaptation is required
+        if: steps.sync.outputs.sync_exit == '2'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh label create upstream-sync --description "Upstream sync needs manual x64 porting" --color d93f0b 2>$null | Out-Null
+          $issueNum = gh issue list --label upstream-sync --state open --json number --jq '.[0].number'
+          if ($issueNum) {
+            gh issue edit $issueNum --body-file "$env:RUNNER_TEMP\sync-report.md"
+          } else {
+            gh issue create --title "[Upstream Sync] Manual x64 adaptation needed" --label upstream-sync --body-file "$env:RUNNER_TEMP\sync-report.md"
+          }

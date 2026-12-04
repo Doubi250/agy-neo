@@ -1,17 +1,23 @@
-"""Shared Unix-domain-socket Hub daemon so N Claude Code MCP instances share ONE `agy acp` process."""
+"""Shared local Hub daemon so N coding-agent MCP instances share ONE `agy acp` process."""
 
 from __future__ import annotations
 
 import asyncio
-import fcntl
+import contextlib
 import json
 import os
 import pathlib
+import secrets
 import signal
 import subprocess
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from .service import (
     ACP_APP_DATA_SUBDIR,
@@ -21,17 +27,100 @@ from .service import (
     normalize_cwd,
 )
 
+IS_WINDOWS = sys.platform == "win32"
 HUB_IDLE_SHUTDOWN_SEC = float(os.environ.get("AGY_CONSULT_HUB_IDLE_SEC", "1800"))
 
 
 def hub_paths(gemini_dir: pathlib.Path = DEFAULT_GEMINI_DIR) -> tuple[pathlib.Path, pathlib.Path]:
+    """Return `(endpoint_path, lock_path)` (`hub.json` on Windows, `hub.sock` on POSIX)."""
     acp_dir = gemini_dir / ACP_APP_DATA_SUBDIR
     acp_dir.mkdir(parents=True, exist_ok=True)
-    return acp_dir / "hub.sock", acp_dir / "hub.lock"
+    endpoint_name = "hub.json" if IS_WINDOWS else "hub.sock"
+    return acp_dir / endpoint_name, acp_dir / "hub.lock"
+
+
+@contextlib.contextmanager
+def _hub_file_lock(lock_path: pathlib.Path, timeout: float = 15.0) -> Iterator[None]:
+    """Acquire an exclusive inter-process file lock on Windows or POSIX."""
+    if IS_WINDOWS:
+        f = open(lock_path, "a+b")
+        try:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"\x00")
+                f.flush()
+            deadline = time.monotonic() + timeout
+            while True:
+                f.seek(0)
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for lock: {lock_path}")
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        finally:
+            f.close()
+    else:
+        f = open(lock_path, "w")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(f, fcntl.LOCK_UN)
+        finally:
+            f.close()
+
+
+def _read_win_endpoint(endpoint_path: pathlib.Path) -> tuple[str, int, str] | None:
+    if not endpoint_path.is_file():
+        return None
+    try:
+        info = json.loads(endpoint_path.read_text(encoding="utf-8"))
+        host = str(info.get("host") or "127.0.0.1")
+        port = int(info["port"])
+        token = str(info["token"])
+        if port <= 0 or not token:
+            return None
+        return host, port, token
+    except Exception:
+        return None
+
+
+async def _open_hub_connection(
+    endpoint_path: pathlib.Path,
+    *,
+    limit: int = 64 * 1024,
+    timeout: float = 5.0,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str | None]:
+    if IS_WINDOWS:
+        ep = _read_win_endpoint(endpoint_path)
+        if ep is None:
+            raise FileNotFoundError(f"Missing hub endpoint descriptor: {endpoint_path}")
+        host, port, token = ep
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, limit=limit),
+            timeout=timeout,
+        )
+        return reader, writer, token
+    reader, writer = await asyncio.wait_for(
+        asyncio.open_unix_connection(str(endpoint_path), limit=limit),
+        timeout=timeout,
+    )
+    return reader, writer, None
 
 
 class ConsultHubDaemon:
-    """Single-instance local Unix socket server multiplexing `consult_gemini` requests onto one `agy acp`."""
+    """Single-instance local IPC server multiplexing `consult_gemini` requests onto one `agy acp`."""
 
     def __init__(self) -> None:
         self.sock_path, _ = hub_paths()
@@ -39,6 +128,7 @@ class ConsultHubDaemon:
         self.active_clients = 0
         self.last_activity = time.monotonic()
         self._server: asyncio.AbstractServer | None = None
+        self._auth_token: str | None = None
         self._stop_event = asyncio.Event()
         self._handlers: set[asyncio.Task[Any]] = set()
 
@@ -62,9 +152,16 @@ class ConsultHubDaemon:
             if not line:
                 return
             req = json.loads(line.decode("utf-8", "replace"))
+            if self._auth_token is not None and req.get("token") != self._auth_token:
+                await send_event({"event": "result", "ok": False, "error": "unauthorized hub client"})
+                return
             op = req.get("op")
             if op == "ping":
                 await send_event({"event": "pong", "pid": os.getpid()})
+                return
+            if op == "shutdown":
+                await send_event({"event": "stopping", "pid": os.getpid()})
+                self._stop_event.set()
                 return
             if op == "client_exit":
                 cid = str(req.get("client_id") or "")
@@ -156,15 +253,35 @@ class ConsultHubDaemon:
                 self.sock_path.unlink()
             except OSError:
                 pass
-        self._server = await asyncio.start_unix_server(
-            self.handle_client,
-            path=str(self.sock_path),
-            limit=64 * 1024 * 1024,
-        )
-        os.chmod(self.sock_path, 0o600)
+        if IS_WINDOWS:
+            self._auth_token = secrets.token_hex(16)
+            self._server = await asyncio.start_server(
+                self.handle_client,
+                host="127.0.0.1",
+                port=0,
+                limit=64 * 1024 * 1024,
+            )
+            port = self._server.sockets[0].getsockname()[1]
+            tmp_path = self.sock_path.with_suffix(".tmp")
+            tmp_path.write_text(
+                json.dumps({"host": "127.0.0.1", "port": port, "token": self._auth_token, "pid": os.getpid()}),
+                encoding="utf-8",
+            )
+            tmp_path.replace(self.sock_path)
+        else:
+            self._auth_token = None
+            self._server = await asyncio.start_unix_server(
+                self.handle_client,
+                path=str(self.sock_path),
+                limit=64 * 1024 * 1024,
+            )
+            os.chmod(self.sock_path, 0o600)
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, self._stop_event.set)
+            try:
+                loop.add_signal_handler(sig, self._stop_event.set)
+            except (NotImplementedError, AttributeError, RuntimeError):
+                pass
         reaper = asyncio.create_task(self._reaper_loop())
         try:
             await self._stop_event.wait()
@@ -172,7 +289,8 @@ class ConsultHubDaemon:
             reaper.cancel()
             self._server.close()
             # Dropping each connection cancels its consult, as a caller hanging up would.
-            self._server.close_clients()
+            if hasattr(self._server, "close_clients"):
+                self._server.close_clients()
             await self._server.wait_closed()
             # Let those consults send their `session/cancel` while `agy acp` is still there to take it.
             if self._handlers:
@@ -189,8 +307,11 @@ async def _can_connect(sock_path: pathlib.Path) -> bool:
     if not sock_path.exists():
         return False
     try:
-        reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock_path)), timeout=1.5)
-        writer.write(b'{"op":"ping"}\n')
+        reader, writer, token = await _open_hub_connection(sock_path, timeout=1.5)
+        payload: dict[str, Any] = {"op": "ping"}
+        if token is not None:
+            payload["token"] = token
+        writer.write((json.dumps(payload) + "\n").encode("utf-8"))
         await writer.drain()
         line = await asyncio.wait_for(reader.readline(), timeout=1.5)
         writer.close()
@@ -201,38 +322,42 @@ async def _can_connect(sock_path: pathlib.Path) -> bool:
 
 
 async def ensure_hub_running() -> pathlib.Path:
-    """Connect to the singleton Hub socket, spawning the Hub daemon if needed."""
+    """Connect to the singleton Hub IPC endpoint, spawning the Hub daemon if needed."""
     sock_path, lock_path = hub_paths()
     if await _can_connect(sock_path):
         return sock_path
 
-    lock_fd = open(lock_path, "w")
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    with _hub_file_lock(lock_path):
         if await _can_connect(sock_path):
             return sock_path
 
         pkg_root = str(pathlib.Path(__file__).resolve().parent.parent)
         env = dict(os.environ)
-        env["PYTHONPATH"] = f"{pkg_root}:{env.get('PYTHONPATH', '')}".rstrip(":")
-        subprocess.Popen(
-            [sys.executable, "-m", "consult_gemini.hub"],
-            cwd=pkg_root,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{existing_pp}".rstrip(os.pathsep)
+        popen_kwargs: dict[str, Any] = {
+            "cwd": pkg_root,
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if IS_WINDOWS:
+            popen_kwargs["creationflags"] = (
+                subprocess.CREATE_NEW_PROCESS_GROUP
+                | subprocess.DETACHED_PROCESS
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            popen_kwargs["close_fds"] = True
+        else:
+            popen_kwargs["start_new_session"] = True
+        subprocess.Popen([sys.executable, "-m", "consult_gemini.hub"], **popen_kwargs)
         deadline = time.monotonic() + 10.0
         while time.monotonic() < deadline:
             if await _can_connect(sock_path):
                 return sock_path
             await asyncio.sleep(0.05)
         raise RuntimeError(f"Failed to start consult_gemini Hub daemon at {sock_path}")
-    finally:
-        fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        lock_fd.close()
 
 
 async def call_hub_consult(
@@ -243,10 +368,12 @@ async def call_hub_consult(
 ) -> dict[str, Any]:
     """Send one `consult` request to the shared Hub daemon and stream progress events."""
     sock_path = await ensure_hub_running()
-    reader, writer = await asyncio.open_unix_connection(str(sock_path), limit=64 * 1024 * 1024)
+    reader, writer, token = await _open_hub_connection(sock_path, limit=64 * 1024 * 1024, timeout=5.0)
     try:
         resolved_cwd = normalize_cwd(arguments.get("cwd"), fallback_cwd=os.getcwd())
-        payload = {"op": "consult", "client_id": str(os.getpid()), **arguments, "cwd": resolved_cwd}
+        payload: dict[str, Any] = {"op": "consult", "client_id": str(os.getpid()), **arguments, "cwd": resolved_cwd}
+        if token is not None:
+            payload["token"] = token
         writer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         await writer.drain()
 
@@ -277,8 +404,10 @@ async def notify_hub_client_exit() -> None:
     if not sock_path.exists():
         return
     try:
-        _, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(sock_path)), timeout=1.0)
-        payload = {"op": "client_exit", "client_id": str(os.getpid())}
+        _, writer, token = await _open_hub_connection(sock_path, timeout=1.0)
+        payload: dict[str, Any] = {"op": "client_exit", "client_id": str(os.getpid())}
+        if token is not None:
+            payload["token"] = token
         writer.write((json.dumps(payload) + "\n").encode("utf-8"))
         await writer.drain()
         writer.close()

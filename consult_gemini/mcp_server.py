@@ -242,14 +242,18 @@ class McpStdioServer:
             )
 
     async def run(self) -> None:
-        loop = asyncio.get_running_loop()
-        reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
-        protocol = asyncio.StreamReaderProtocol(reader)
-        await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+        if sys.platform == "win32":
+            read_line = lambda: asyncio.to_thread(sys.stdin.buffer.readline)
+        else:
+            loop = asyncio.get_running_loop()
+            reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
+            protocol = asyncio.StreamReaderProtocol(reader)
+            await loop.connect_read_pipe(lambda: protocol, sys.stdin.buffer)
+            read_line = reader.readline
         tasks: set[asyncio.Task[None]] = set()
         try:
             while True:
-                line = await reader.readline()
+                line = await read_line()
                 if not line:
                     break
                 text = line.decode("utf-8", "replace").strip()

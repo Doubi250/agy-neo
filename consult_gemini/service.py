@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import os
 import pathlib
+import shutil
+import sys
 import time
 import urllib.parse
 from dataclasses import dataclass, field
@@ -14,7 +17,53 @@ from typing import Callable
 from .acp_client import AcpClient, AcpError, TurnCollector, detect_soft_error
 from .usage_db import TurnUsage, get_max_gen_idx, read_turn_usage_since
 
-DEFAULT_AGY_BIN = os.environ.get("AGY_BIN", str(pathlib.Path.home() / ".local/bin/agy"))
+
+def _resolve_default_agy_bin() -> str:
+    env_bin = os.environ.get("AGY_BIN")
+    if env_bin:
+        return env_bin
+    if sys.platform == "win32":
+        scoop_root = pathlib.Path(os.environ.get("SCOOP", "D:/ProgramData/Scoop"))
+        candidates = [
+            scoop_root / "apps" / "agy-neo" / "current" / "antigravity-cli.exe",
+            pathlib.Path.home() / "scoop" / "apps" / "agy-neo" / "current" / "antigravity-cli.exe",
+            scoop_root / "apps" / "antigravity-cli" / "current" / "antigravity-cli.exe",
+        ]
+        for cand in candidates:
+            if cand.is_file():
+                return str(cand)
+        for cmd in ("agy-neo", "antigravity-cli", "agy"):
+            found = shutil.which(cmd)
+            if found:
+                return found
+    return shutil.which("agy") or str(pathlib.Path.home() / ".local/bin/agy")
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_uint32(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+DEFAULT_AGY_BIN = _resolve_default_agy_bin()
 DEFAULT_GEMINI_DIR = pathlib.Path(os.environ.get("AGY_GEMINI_DIR", pathlib.Path.home() / ".gemini"))
 ACP_APP_DATA_SUBDIR = "antigravity-acp"
 # A consult asks Gemini 4 Carbon unless the caller asks for Flash, at high effort unless it
@@ -128,11 +177,21 @@ def prepare_acp_app_data_dir(gemini_dir: pathlib.Path = DEFAULT_GEMINI_DIR) -> p
 
     src_token = cli_dir / "antigravity-oauth-token"
     dst_token = acp_dir / "antigravity-oauth-token"
-    if src_token.exists() and not dst_token.exists():
-        try:
-            dst_token.symlink_to(src_token)
-        except OSError:
-            pass
+    if src_token.exists():
+        if not dst_token.exists():
+            try:
+                dst_token.symlink_to(src_token)
+            except OSError:
+                try:
+                    shutil.copy2(src_token, dst_token)
+                except OSError:
+                    pass
+        elif not dst_token.is_symlink():
+            try:
+                if src_token.stat().st_mtime > dst_token.stat().st_mtime:
+                    shutil.copy2(src_token, dst_token)
+            except OSError:
+                pass
 
     settings_path = acp_dir / "settings.json"
     desired = {
@@ -252,14 +311,7 @@ class ConsultService:
         idle = [s for s in self.sessions.values() if s.inflight == 0]
         to_close: list[str] = []
         for s in idle:
-            dead_owner = False
-            if s.client_id.isdigit():
-                try:
-                    os.kill(int(s.client_id), 0)
-                except ProcessLookupError:
-                    dead_owner = True
-                except PermissionError:
-                    pass
+            dead_owner = s.client_id.isdigit() and not _pid_alive(int(s.client_id))
             if dead_owner or (now - s.last_used) >= IDLE_SESSION_TTL_SEC:
                 to_close.append(s.session_id)
 

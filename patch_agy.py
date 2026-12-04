@@ -16,7 +16,10 @@ from __future__ import annotations
 
 import sys
 
-from agy_patch import (
+if sys.platform == "win32":
+    from agy_patch_win.ops import main as _win_main
+else:
+    from agy_patch import (
     AGY_NEO_CONF_SOURCE,
     AGY_NEO_CONF_TARGET,
     CACHE_DIR,
@@ -73,30 +76,32 @@ from agy_patch import (
     encode_b_ne,
     encode_bl,
     find_unique_anchor,
-    find_unique_words,
-    fold_lipgloss_copy_x5_x4,
-    go_type_descriptor,
-    inspect_binary,
-    ldr_x,
-    locate_symbols,
-    locate_target_functions,
-    print_status,
-    rendered_wrapper,
-    require_symbols,
-    resolve_patch_sites,
-    resolve_site_groups,
-    revert_patch,
-    set_context_window,
-    sha256_file,
-    site_state,
-    stock_shape,
-    stock_shapes,
-    unreviewed_shapes,
-)
-from agy_patch.ops import main as _ops_main
+        find_unique_words,
+        fold_lipgloss_copy_x5_x4,
+        go_type_descriptor,
+        inspect_binary,
+        ldr_x,
+        locate_symbols,
+        locate_target_functions,
+        print_status,
+        rendered_wrapper,
+        require_symbols,
+        resolve_patch_sites,
+        resolve_site_groups,
+        revert_patch,
+        set_context_window,
+        sha256_file,
+        site_state,
+        stock_shape,
+        stock_shapes,
+        unreviewed_shapes,
+    )
+    from agy_patch.ops import main as _ops_main
 
 
 def main() -> int:
+    if sys.platform == "win32":
+        return _win_main(description="Windows PE32+ x86-64 patcher for Google Antigravity CLI (`agy`, all 22 groups).")
     return _ops_main(description=__doc__)
 
 

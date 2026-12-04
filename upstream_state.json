@@ -1,0 +1,80 @@
+{
+  "upstream_repo": "appautomaton/agy-neo",
+  "upstream_branch": "main",
+  "synced_commit": "21bf4adb485eef711ac2e8c9ef23243f794df4c2",
+  "latest_verified_agy_version": "1.5.23",
+  "tracked_groups": [
+    "context-window",
+    "auto-update",
+    "auto-resume",
+    "tool-monitors",
+    "work-efficiently",
+    "subagent-models",
+    "statusline-refresh",
+    "cache-keepalive",
+    "tui-brand",
+    "prompt",
+    "command-elbow",
+    "spinner",
+    "pending-verbs",
+    "pending-line",
+    "tool-marks",
+    "thought-grouping",
+    "cot-rendering",
+    "live-thinking",
+    "thought-block",
+    "palette-typography",
+    "color-scheme",
+    "code-theme"
+  ],
+  "excluded_groups": [],
+  "sync_policy": {
+    "direct_sync_files": [
+      "agy-neo.conf",
+      "agy-gateway.env.example",
+      "gateway_models.example.json",
+      "mcp_config.example.json"
+    ],
+    "direct_sync_prefixes": [
+      "templates/v"
+    ],
+    "manual_review_prefixes": [
+      "skills/",
+      "hooks/",
+      "consult_gemini/",
+      "consult_gemini_mcp.py",
+      "prompt_templates.py"
+    ],
+    "arch_port_files": [
+      "agy_patch/cortex.py",
+      "agy_patch/keepalive.py",
+      "agy_patch/pending.py",
+      "agy_patch/caves.py",
+      "agy_patch/thoughts.py",
+      "agy_patch/tui_styles.py",
+      "agy_patch/registry.py",
+      "agy_patch/symbols.py",
+      "agy_patch/ops.py"
+    ],
+    "ignored_prefixes": [
+      "statusline.sh",
+      "title.sh",
+      "hub-wrapper.sh",
+      "assets/",
+      "diagnostics/",
+      "references/",
+      "site_shapes.json",
+      "capture_prompt.py",
+      "inspect_agy.py",
+      "agy_patch/asm.py",
+      "agy_patch/paths.py",
+      "agy_patch/__init__.py",
+      "README.md",
+      ".gitignore",
+      "LICENSE",
+      "check_agy_update.py",
+      "patch_agy.py",
+      "probe_agy.py"
+    ]
+  }
+}

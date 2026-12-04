@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""Deterministic (zero-AI) upstream tracker and Windows x64 auto-adapter for agy-neo-win."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+import probe_agy_win as probe_agy
+from agy_patch_win import prompt_templates
+from agy_patch_win.ops import detect_binary_version, resolve_default_binary
+from agy_patch_win.pe import PEInfo, PESection, parse_pe
+from agy_patch_win.registry import resolve_patch_sites, resolve_site_groups
+
+ROOT = pathlib.Path(__file__).resolve().parent
+STATE_PATH = ROOT / "upstream_state.json"
+TEMPLATES_ROOT = ROOT / "templates"
+README_PATH = ROOT / "README.win.md"
+MIN_SYNC_TEMPLATE_VER = (1, 5, 21)
+
+
+def parse_semver(ver: str) -> tuple[int, ...]:
+    """Parse dotted numeric version like '1.5.23' into an integer tuple."""
+    return tuple(int(p) for p in ver.strip().lstrip("v").split("."))
+
+
+def _http_headers() -> dict[str, str]:
+    headers = {"User-Agent": "agy-neo-win-sync/1.0"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def http_get_bytes(url: str, timeout: float = 20.0, retries: int = 3) -> bytes:
+    """Fetch URL bytes via urllib with retries, falling back to curl if TLS EOF occurs."""
+    headers = _http_headers()
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except (urllib.error.URLError, OSError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(1.0 * (attempt + 1))
+
+    curl = shutil.which("curl.exe") or shutil.which("curl")
+    if curl:
+        cmd = [curl, "-fsSL", "--retry", "2", "-A", headers["User-Agent"]]
+        if "Authorization" in headers:
+            cmd.extend(["-H", f"Authorization: {headers['Authorization']}"])
+        cmd.append(url)
+        res = subprocess.run(cmd, capture_output=True, timeout=int(timeout) + 15, check=False)
+        if res.returncode == 0:
+            return res.stdout
+        raise RuntimeError(f"GET {url} failed via urllib ({last_err}) and curl (rc={res.returncode}): {res.stderr.decode('utf-8', 'replace').strip()}")
+    raise RuntimeError(f"GET {url} failed after {retries} attempts: {last_err}")
+
+
+def http_get_json(url: str, timeout: float = 20.0) -> Any:
+    return json.loads(http_get_bytes(url, timeout=timeout).decode("utf-8"))
+
+
+def _matches_prefix(path: str, entries: list[str]) -> bool:
+    for entry in entries:
+        if entry.endswith("/"):
+            if path.startswith(entry):
+                return True
+        elif path == entry:
+            return True
+    return False
+
+
+def classify_path(path: str, policy: dict[str, Any]) -> str:
+    """Classify an upstream repository path into sync buckets."""
+    if path in policy.get("direct_sync_files", []):
+        return "direct_sync"
+    if path in policy.get("arch_port_files", []):
+        return "arch_port_needed"
+    for prefix in policy.get("direct_sync_prefixes", []):
+        if path.startswith(prefix):
+            m = re.match(r"^templates/v(\d+\.\d+\.\d+)/", path)
+            if m:
+                return "direct_sync" if parse_semver(m.group(1)) >= MIN_SYNC_TEMPLATE_VER else "ignored"
+            return "unknown"
+    if _matches_prefix(path, policy.get("manual_review_prefixes", [])):
+        return "manual_review"
+    if _matches_prefix(path, policy.get("ignored_prefixes", [])):
+        return "ignored"
+    return "unknown"
+
+
+def parse_upstream_groups(registry_py_text: str) -> list[str]:
+    """Extract GroupSpec names from upstream `agy_patch/registry.py`."""
+    names: list[str] = []
+    try:
+        tree = ast.parse(registry_py_text)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func_name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                if func_name == "GroupSpec":
+                    for kw in node.keywords:
+                        if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                            if kw.value.value not in names:
+                                names.append(kw.value.value)
+                    if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                        if node.args[0].value not in names:
+                            names.append(node.args[0].value)
+    except SyntaxError:
+        pass
+    if not names:
+        for m in re.finditer(r"""name\s*=\s*["']([^"']+)["']""", registry_py_text):
+            if m.group(1) not in names:
+                names.append(m.group(1))
+    return names
+
+
+def _find_latest_template_dir(templates_root: pathlib.Path) -> tuple[str, pathlib.Path]:
+    candidates: list[tuple[tuple[int, ...], str, pathlib.Path]] = []
+    if templates_root.is_dir():
+        for child in templates_root.iterdir():
+            if child.is_dir() and re.fullmatch(r"v\d+\.\d+\.\d+", child.name) and (child / "prompt_overrides.json").is_file():
+                ver = child.name[1:]
+                candidates.append((parse_semver(ver), ver, child))
+    if not candidates:
+        raise RuntimeError(f"No reference templates/v*/ directory found in {templates_root}")
+    candidates.sort(key=lambda item: item[0])
+    _, ver, path = candidates[-1]
+    return ver, path
+
+
+def _update_readme_prompt_versions(readme_path: pathlib.Path, version: str) -> bool:
+    if not readme_path.is_file():
+        return False
+    text = readme_path.read_text(encoding="utf-8")
+    tag = f"`v{version}`"
+    lines = text.splitlines(keepends=True)
+    changed = False
+    for idx, line in enumerate(lines):
+        if line.startswith("| `prompt` |"):
+            if tag in line:
+                return False
+            updated = re.sub(r"(\([^)]*`v\d+\.\d+\.\d+`)\)", rf"\1, {tag})", line, count=1)
+            if updated != line:
+                lines[idx] = updated
+                changed = True
+            break
+    if changed:
+        readme_path.write_text("".join(lines), encoding="utf-8")
+    return changed
+
+
+def _build_promoted_readme(prev_readme: pathlib.Path, prev_ver: str, new_ver: str) -> str:
+    if not prev_readme.is_file():
+        return (
+            f"# `templates/v{new_ver}/`: `agy` v{new_ver} CLI System Prompt\n\n"
+            f"Auto-promoted deterministically from `v{prev_ver}` (identical stock template SHA-256 digests).\n"
+        )
+    content = prev_readme.read_text(encoding="utf-8")
+    return content.replace(f"v{prev_ver}", f"v{new_ver}")
+
+
+def auto_promote_templates(
+    data: bytes | bytearray,
+    pe: PEInfo,
+    version: str,
+    templates_root: pathlib.Path = TEMPLATES_ROOT,
+    readme_path: pathlib.Path = README_PATH,
+    *,
+    apply: bool = False,
+) -> dict[str, Any]:
+    """Deterministically promote prompt overrides to `v<version>` iff all stock SHA-256 digests match."""
+    target_dir = templates_root / f"v{version}"
+    if target_dir.is_dir() and (target_dir / "prompt_overrides.json").is_file():
+        return {"status": "exists", "version": version, "path": str(target_dir)}
+
+    prev_ver, prev_dir = _find_latest_template_dir(templates_root)
+    manifest_path = prev_dir / "prompt_overrides.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    entries = manifest.get("templates", {})
+    prev_prompts = prev_dir / "system_prompts"
+    if not entries or not prev_prompts.is_dir():
+        raise RuntimeError(f"Reference template directory incomplete: {prev_dir}")
+
+    mismatches: list[dict[str, str]] = []
+    slot_errors: list[str] = []
+    for name, meta in sorted(entries.items()):
+        override_file = prev_prompts / name
+        if not override_file.is_file():
+            slot_errors.append(f"Missing override file {override_file}")
+            continue
+        desired = override_file.read_bytes().replace(b"\r\n", b"\n")
+        try:
+            slot = prompt_templates.find_template(data, pe, name)
+        except Exception as exc:
+            slot_errors.append(f"{name}: {exc}")
+            continue
+        actual_sha = prompt_templates.stock_digest(slot.content)
+        expected_sha = meta.get("stock_sha256", "")
+        if actual_sha != expected_sha:
+            mismatches.append(
+                {"template": name, "expected_sha256": expected_sha, "actual_sha256": actual_sha}
+            )
+            continue
+        try:
+            prompt_templates.fill_slot(name, desired.rstrip(b"\n"), len(slot.content))
+        except Exception as exc:
+            slot_errors.append(str(exc))
+
+    if mismatches or slot_errors:
+        return {
+            "status": "template_changed",
+            "from_version": prev_ver,
+            "version": version,
+            "mismatches": mismatches,
+            "slot_errors": slot_errors,
+        }
+
+    if not apply:
+        return {
+            "status": "promotable",
+            "from_version": prev_ver,
+            "version": version,
+            "templates": sorted(entries),
+        }
+
+    target_prompts = target_dir / "system_prompts"
+    target_prompts.mkdir(parents=True, exist_ok=True)
+    for name in entries:
+        shutil.copy2(prev_prompts / name, target_prompts / name)
+
+    new_manifest = dict(manifest)
+    if isinstance(new_manifest.get("$comment"), str):
+        new_manifest["$comment"] = new_manifest["$comment"].replace(f"v{prev_ver}", f"v{version}")
+    (target_dir / "prompt_overrides.json").write_text(
+        json.dumps(new_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    (target_dir / "README.md").write_text(
+        _build_promoted_readme(prev_dir / "README.md", prev_ver, version), encoding="utf-8"
+    )
+    readme_updated = _update_readme_prompt_versions(readme_path, version)
+    return {
+        "status": "promoted",
+        "from_version": prev_ver,
+        "version": version,
+        "templates": sorted(entries),
+        "readme_updated": readme_updated,
+        "path": str(target_dir),
+    }
+
+
+def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str, Any]:
+    """Check `appautomaton/agy-neo` commits since `synced_commit` and classify changes."""
+    repo = state["upstream_repo"]
+    branch = state.get("upstream_branch", "main")
+    synced = state["synced_commit"]
+    policy = state["sync_policy"]
+    known_groups = set(state.get("tracked_groups", [])) | set(state.get("excluded_groups", []))
+
+    head_info = http_get_json(f"https://api.github.com/repos/{repo}/commits/{branch}")
+    head_sha = head_info["sha"]
+    head_msg = (head_info.get("commit", {}).get("message") or "").splitlines()[0]
+    if head_sha == synced:
+        return {
+            "status": "up_to_date",
+            "synced_commit": synced,
+            "head_commit": head_sha,
+            "head_message": head_msg,
+            "commits_ahead": 0,
+            "buckets": {"direct_sync": [], "manual_review": [], "arch_port_needed": [], "ignored": [], "unknown": []},
+            "applied_files": [],
+            "new_upstream_groups": [],
+            "needs_human": False,
+        }
+
+    compare = http_get_json(f"https://api.github.com/repos/{repo}/compare/{synced}...{head_sha}")
+    files = compare.get("files", [])
+    commits = compare.get("commits", [])
+    buckets: dict[str, list[dict[str, str]]] = {
+        "direct_sync": [],
+        "manual_review": [],
+        "arch_port_needed": [],
+        "ignored": [],
+        "unknown": [],
+    }
+    registry_changed = False
+    for f in files:
+        fname = f["filename"]
+        status = f.get("status", "modified")
+        if fname == "agy_patch/registry.py":
+            registry_changed = True
+        cat = classify_path(fname, policy)
+        entry = {"path": fname, "status": status}
+        if f.get("previous_filename"):
+            entry["previous_filename"] = f["previous_filename"]
+        buckets[cat].append(entry)
+
+    new_groups: list[str] = []
+    if registry_changed:
+        reg_raw = http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{head_sha}/agy_patch/registry.py").decode(
+            "utf-8", "replace"
+        )
+        for grp in parse_upstream_groups(reg_raw):
+            if grp not in known_groups:
+                new_groups.append(grp)
+
+    applied_files: list[str] = []
+    removed_direct: list[dict[str, str]] = []
+    if apply:
+        for item in buckets["direct_sync"]:
+            rel = item["path"]
+            dest = ROOT / rel
+            if item["status"] == "removed":
+                removed_direct.append(item)
+                continue
+            raw_bytes = http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{head_sha}/{rel}")
+            if not dest.is_file() or dest.read_bytes() != raw_bytes:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(raw_bytes)
+                applied_files.append(rel)
+
+    if removed_direct:
+        buckets["manual_review"].extend(removed_direct)
+
+    blocking = bool(buckets["manual_review"] or buckets["arch_port_needed"] or buckets["unknown"] or new_groups)
+    if apply and not blocking:
+        state["synced_commit"] = head_sha
+
+    return {
+        "status": "needs_manual_port" if blocking else ("synced" if apply else "auto_sync_available"),
+        "synced_commit": state["synced_commit"],
+        "head_commit": head_sha,
+        "head_message": head_msg,
+        "commits_ahead": len(commits),
+        "commits": [
+            {"sha": c["sha"][:8], "message": (c.get("commit", {}).get("message") or "").splitlines()[0]}
+            for c in commits[:20]
+        ],
+        "buckets": buckets,
+        "applied_files": applied_files,
+        "new_upstream_groups": new_groups,
+        "needs_human": blocking,
+    }
+
+
+def inspect_binary(binary: pathlib.Path, state: dict[str, Any], *, apply: bool = False) -> dict[str, Any]:
+    """Check binary compatibility, auto-promote identical prompt templates, and verify x64 resolution."""
+    if not binary.is_file():
+        return {"status": "missing", "binary": str(binary), "needs_human": True, "error": f"Binary not found: {binary}"}
+
+    version = detect_binary_version(binary)
+    raw = binary.read_bytes()
+    pe = parse_pe(raw)
+    promo = auto_promote_templates(raw, pe, version, TEMPLATES_ROOT, README_PATH, apply=apply)
+    if promo["status"] == "template_changed":
+        return {
+            "status": "template_changed",
+            "binary": str(binary),
+            "version": version,
+            "promotion": promo,
+            "needs_human": True,
+        }
+
+    if promo["status"] == "promotable" and not apply:
+        groups = resolve_site_groups(raw, version, strict=True, pe=pe)
+        failed = {
+            name: f"{type(res).__name__}: {res}"
+            for name, res in groups.items()
+            if name != "prompt" and isinstance(res, Exception)
+        }
+        site_count = sum(len(res) for name, res in groups.items() if name != "prompt" and not isinstance(res, Exception))
+        return {
+            "status": "promotable" if not failed else "resolver_failed",
+            "binary": str(binary),
+            "version": version,
+            "promotion": promo,
+            "non_prompt_sites": site_count,
+            "failed_groups": failed,
+            "needs_human": bool(failed),
+        }
+
+    try:
+        sites = resolve_patch_sites(raw, version, strict=True)
+        if apply:
+            probe_agy.probe_binary(binary, in_place=False)
+            state["latest_verified_agy_version"] = version
+        return {
+            "status": "verified",
+            "binary": str(binary),
+            "version": version,
+            "promotion": promo,
+            "site_count": len(sites),
+            "needs_human": False,
+        }
+    except Exception as exc:
+        groups = resolve_site_groups(raw, version, strict=True, pe=pe)
+        failed = {
+            name: f"{type(res).__name__}: {res}" for name, res in groups.items() if isinstance(res, Exception)
+        }
+        return {
+            "status": "resolver_failed",
+            "binary": str(binary),
+            "version": version,
+            "promotion": promo,
+            "error": f"{type(exc).__name__}: {exc}",
+            "failed_groups": failed,
+            "needs_human": True,
+        }
+
+
+def render_markdown_report(result: dict[str, Any]) -> str:
+    """Format a concise Markdown report for GitHub Actions PRs/Issues or local review."""
+    lines = ["# agy-neo-win Sync & Auto-Adaptation Report", ""]
+    lines.append(f"- **Needs human / AI porting**: `{result['needs_human']}`")
+    up = result.get("upstream")
+    if up:
+        lines.append("")
+        lines.append("## Upstream (`appautomaton/agy-neo`)")
+        lines.append(f"- **Status**: `{up['status']}`")
+        lines.append(f"- **Synced commit**: `{up['synced_commit'][:12]}`")
+        lines.append(f"- **Upstream HEAD**: `{up['head_commit'][:12]}` (`{up['head_message']}`)")
+        if up.get("applied_files"):
+            lines.append(f"- **Auto-synced files**: {', '.join(f'`{p}`' for p in up['applied_files'])}")
+        if up.get("new_upstream_groups"):
+            lines.append(f"- **New upstream PatchGroups**: {', '.join(f'`{g}`' for g in up['new_upstream_groups'])}")
+        for bucket in ("arch_port_needed", "manual_review", "unknown"):
+            items = up.get("buckets", {}).get(bucket, [])
+            if items:
+                lines.append(f"- **{bucket}**: " + ", ".join(f"`{i['path']}` ({i['status']})" for i in items))
+
+    bi = result.get("binary")
+    if bi:
+        lines.append("")
+        lines.append("## Official Windows Binary")
+        lines.append(f"- **Version**: `v{bi.get('version', 'unknown')}`")
+        lines.append(f"- **Status**: `{bi['status']}`")
+        promo = bi.get("promotion")
+        if promo:
+            lines.append(f"- **Templates**: `{promo['status']}`")
+            for mm in promo.get("mismatches", []):
+                lines.append(
+                    f"  - `{mm['template']}` SHA-256 changed: expected `{mm['expected_sha256'][:12]}...`, got `{mm['actual_sha256'][:12]}...`"
+                )
+            for se in promo.get("slot_errors", []):
+                lines.append(f"  - Slot error: `{se}`")
+        if bi.get("failed_groups"):
+            for grp, err in bi["failed_groups"].items():
+                lines.append(f"  - Failed group `{grp}`: `{err}`")
+        elif bi.get("site_count") is not None:
+            lines.append(f"- **Verified sites**: `{bi['site_count']}`")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def run_self_tests() -> int:
+    """Run hermetic unit tests for path classification, group parsing, and template promotion."""
+    state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    policy = state["sync_policy"]
+
+    assert classify_path("agy-neo.conf", policy) == "direct_sync"
+    assert classify_path("templates/v1.5.24/prompt_overrides.json", policy) == "direct_sync"
+    assert classify_path("templates/v1.5.12/prompt_overrides.json", policy) == "ignored"
+    assert classify_path("agy_patch/keepalive.py", policy) == "arch_port_needed"
+    assert classify_path("skills/audio-inspect/SKILL.md", policy) == "manual_review"
+    assert classify_path("statusline.sh", policy) == "ignored"
+    assert classify_path("agy_patch/tui_styles.py", policy) == "arch_port_needed"
+    assert classify_path("brand_new_feature.py", policy) == "unknown"
+
+    sample_reg = '''
+GROUP_SPECS = (
+    GroupSpec(name="context-window"),
+    GroupSpec(name="cache-keepalive"),
+    GroupSpec(name="brand-new-hook"),
+)
+'''
+    parsed_groups = parse_upstream_groups(sample_reg)
+    assert parsed_groups == ["context-window", "cache-keepalive", "brand-new-hook"], parsed_groups
+
+    with tempfile.TemporaryDirectory(prefix="agy-sync-test-") as td:
+        td_path = pathlib.Path(td)
+        t_root = td_path / "templates"
+        v22 = t_root / "v1.5.22" / "system_prompts"
+        v22.mkdir(parents=True)
+        (v22 / "artifacts.tmpl").write_text("", encoding="utf-8")
+        (v22 / "communication_style.tmpl").write_text("short", encoding="utf-8")
+
+        stock_art = b"Original artifacts text >= 12 bytes"
+        stock_comm = b"Original communication_style text"
+        manifest = {
+            "$comment": "The templates we change in agy v1.5.22.",
+            "templates": {
+                "artifacts.tmpl": {"reason": "blank", "stock_sha256": prompt_templates.stock_digest(stock_art)},
+                "communication_style.tmpl": {"reason": "compact", "stock_sha256": prompt_templates.stock_digest(stock_comm)},
+            },
+        }
+        (t_root / "v1.5.22" / "prompt_overrides.json").write_text(json.dumps(manifest), encoding="utf-8")
+        (t_root / "v1.5.22" / "README.md").write_text("# v1.5.22", encoding="utf-8")
+        readme_copy = td_path / "README.md"
+        readme_copy.write_text("| `prompt` | Overrides (`v1.5.21`, `v1.5.22`) |\n", encoding="utf-8")
+
+        # Construct minimal in-memory .rdata mapping for prompt_templates.find_template
+        buf = bytearray(0x2000)
+        base_va = 0x140001000
+        pe_stub = PEInfo(
+            image_base=0x140000000,
+            opt_off=0,
+            cert_dir_off=0,
+            cert_dir_size=0,
+            checksum_off=0,
+            sections={},
+            section_list=(PESection(".rdata", base_va, 0x2000, 0, 0x2000),),
+            pclntab_off=0,
+            pclntab_va=0,
+            nfunc=0,
+            text_va=0,
+            funcname_base=0,
+            functab_base=0,
+            noptrbss_lo=0,
+            noptrbss_hi=0,
+            types_va=0,
+            etypes_va=0,
+        )
+        pos = 0x100
+        for tmpl_name, tmpl_bytes in [("artifacts.tmpl", stock_art), ("communication_style.tmpl", stock_comm)]:
+            path_bytes = prompt_templates.TEMPLATE_DIR + tmpl_name.encode()
+            name_off = pos
+            buf[name_off : name_off + len(path_bytes)] = path_bytes
+            pos += len(path_bytes) + 16
+            data_off = pos
+            buf[data_off : data_off + len(tmpl_bytes)] = tmpl_bytes
+            pos += len(tmpl_bytes) + 16
+            rec_off = pos
+            buf[rec_off : rec_off + 32] = (
+                base_va + name_off
+            ).to_bytes(8, "little") + len(path_bytes).to_bytes(8, "little") + (
+                base_va + data_off
+            ).to_bytes(8, "little") + len(tmpl_bytes).to_bytes(8, "little")
+            pos += 48
+
+        res_promo = auto_promote_templates(buf, pe_stub, "1.5.99", t_root, readme_copy, apply=True)
+        assert res_promo["status"] == "promoted", res_promo
+        assert (t_root / "v1.5.99" / "prompt_overrides.json").is_file()
+        assert "`v1.5.99`" in readme_copy.read_text(encoding="utf-8")
+
+        # Now mutate stock_art in memory and verify mismatch rejection
+        art_pos = bytes(buf).find(stock_art)
+        buf[art_pos] = ord("X")
+        res_mismatch = auto_promote_templates(buf, pe_stub, "1.6.0", t_root, readme_copy, apply=True)
+        assert res_mismatch["status"] == "template_changed", res_mismatch
+        assert res_mismatch["mismatches"][0]["template"] == "artifacts.tmpl"
+
+    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Non-AI upstream sync and deterministic Windows x64 auto-adapter.")
+    ap.add_argument("--apply", action="store_true", help="Apply deterministic updates & auto-promote matching templates.")
+    ap.add_argument("--binary", type=pathlib.Path, help="Path to Windows antigravity-cli.exe to inspect/verify.")
+    ap.add_argument("--skip-upstream", action="store_true", help="Skip GitHub upstream inspection.")
+    ap.add_argument("--skip-binary", action="store_true", help="Skip Windows binary inspection/promotion.")
+    ap.add_argument("--report", type=pathlib.Path, help="Write Markdown summary report to this path.")
+    ap.add_argument("--json", action="store_true", help="Print JSON summary.")
+    ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
+    args = ap.parse_args()
+
+    if args.self_test:
+        return run_self_tests()
+
+    state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    before_state = json.dumps(state, sort_keys=True)
+    result: dict[str, Any] = {"needs_human": False}
+
+    if not args.skip_upstream:
+        up = inspect_upstream(state, apply=args.apply)
+        result["upstream"] = up
+        if up["needs_human"]:
+            result["needs_human"] = True
+
+    if not args.skip_binary:
+        binary = args.binary or resolve_default_binary()
+        bi = inspect_binary(binary, state, apply=args.apply)
+        result["binary"] = bi
+        if bi["needs_human"]:
+            result["needs_human"] = True
+
+    if args.apply and json.dumps(state, sort_keys=True) != before_state:
+        STATE_PATH.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    md = render_markdown_report(result)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(md, encoding="utf-8")
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(md)
+
+    return 2 if result["needs_human"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
