@@ -77,7 +77,7 @@ jobs:
 
           if ($hasTemplates) {
             python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
-            python -X utf8 sync_upstream.py --apply --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --report $reportPath
+            python -X utf8 sync_upstream.py --apply --wire --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --report $reportPath
             $rc = $LASTEXITCODE
             $probedBinary = "true"
           } else {
@@ -107,7 +107,7 @@ jobs:
           python -X utf8 sync_upstream.py --self-test
           python -X utf8 probe_agy_win.py --guards-only
           if ('${{ steps.sync.outputs.probed_binary }}' -eq 'true') {
-            python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place
+            python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place --wire
           }
 
           if ((git branch --show-current) -ne 'auto/sync-upstream') {

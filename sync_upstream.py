@@ -22,7 +22,8 @@ import probe_agy_win as probe_agy
 from agy_patch_win import prompt_templates
 from agy_patch_win.ops import detect_binary_version, resolve_default_binary
 from agy_patch_win.pe import PEInfo, PESection, parse_pe
-from agy_patch_win.registry import resolve_patch_sites, resolve_site_groups
+from agy_patch_win.registry import GROUP_SPECS, resolve_patch_sites, resolve_site_groups
+from agy_patch_win.symbols import locate_symbols
 
 ROOT = pathlib.Path(__file__).resolve().parent
 STATE_PATH = ROOT / "upstream_state.json"
@@ -498,12 +499,153 @@ def check_upstream_first_gate(
     return None
 
 
+def _find_objdump() -> str | None:
+    """Locate `objdump` on PATH or standard Windows MinGW/MSYS2/Git/Strawberry locations."""
+    found = shutil.which("objdump") or shutil.which("objdump.exe")
+    if found:
+        return found
+    for candidate in (
+        pathlib.Path(r"C:\msys64\mingw64\bin\objdump.exe"),
+        pathlib.Path(r"C:\msys64\ucrt64\bin\objdump.exe"),
+        pathlib.Path(r"C:\Program Files\Git\mingw64\bin\objdump.exe"),
+        pathlib.Path(r"C:\Strawberry\c\bin\objdump.exe"),
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _flatten_group_symbols(spec: Any) -> list[str]:
+    """Collect unique symbol keys referenced by a GroupSpec in declaration order."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(sym: str) -> None:
+        if sym not in seen:
+            seen.add(sym)
+            ordered.append(sym)
+
+    for sym in getattr(spec, "required", ()):
+        _add(sym)
+    for group in getattr(spec, "any_of", ()):
+        for item in group:
+            if isinstance(item, tuple):
+                for sym in item:
+                    _add(sym)
+            elif isinstance(item, str):
+                _add(item)
+    return ordered
+
+
+def _format_hex_preview(raw: bytes | bytearray, s_off: int, e_off: int, va_base: int) -> str:
+    chunk = bytes(raw[s_off : min(e_off, s_off + 64)])
+    lines = []
+    for i in range(0, len(chunk), 16):
+        slice_b = chunk[i : i + 16]
+        hex_cols = " ".join(f"{b:02x}" for b in slice_b)
+        lines.append(f"  {va_base + i:016x}: {hex_cols}")
+    if e_off - s_off > len(chunk):
+        lines.append(f"  ... ({e_off - s_off} bytes total)")
+    return "\n".join(lines) if lines else "  (empty byte range)"
+
+
+def disassemble_failed_groups(
+    binary: pathlib.Path | None,
+    raw: bytes | bytearray,
+    pe: PEInfo,
+    funcs: dict[str, tuple[int, int]],
+    failed_groups: dict[str, str],
+    *,
+    max_groups: int = 3,
+    max_symbols_per_group: int = 2,
+    max_lines: int = 50,
+    objdump_path: str | None = None,
+) -> list[dict[str, Any]]:
+    """Extract bounded Intel x86-64 disassembly (or hex preview fallback) for failing patch groups."""
+    od = objdump_path if objdump_path is not None else _find_objdump()
+    spec_map = {s.name: s for s in GROUP_SPECS}
+    diagnostics: list[dict[str, Any]] = []
+
+    for grp, err in list(failed_groups.items())[:max_groups]:
+        spec = spec_map.get(grp)
+        all_syms = _flatten_group_symbols(spec) if spec is not None else []
+        missing = [s for s in (spec.required if spec is not None else ()) if s not in funcs]
+        present = [s for s in all_syms if s in funcs]
+        err_lower = err.lower()
+        prioritized = sorted(present, key=lambda s: (0 if s.lower() in err_lower else 1))
+        chosen = prioritized[:max_symbols_per_group]
+
+        sym_entries: list[dict[str, Any]] = []
+        for sym_name in chosen:
+            s_off, e_off = funcs[sym_name]
+            va_s, va_e = pe.off_to_va(s_off), pe.off_to_va(e_off)
+            tool = "hex_fallback"
+            snippet = ""
+            if od and binary is not None and binary.is_file():
+                res = subprocess.run(
+                    [
+                        od,
+                        "-d",
+                        "-M",
+                        "intel",
+                        f"--start-address={hex(va_s)}",
+                        f"--stop-address={hex(va_e)}",
+                        str(binary),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                    check=False,
+                )
+                if res.returncode == 0 and res.stdout:
+                    raw_lines = res.stdout.splitlines()
+                    start_idx = 0
+                    for idx, ln in enumerate(raw_lines):
+                        if ln.startswith("Disassembly of section"):
+                            start_idx = idx + 1
+                            break
+                    inst_lines = [ln for ln in raw_lines[start_idx:] if ln.strip()]
+                    if inst_lines:
+                        if len(inst_lines) > max_lines:
+                            shown = inst_lines[:max_lines] + [
+                                f"... ({len(inst_lines) - max_lines} more lines truncated)"
+                            ]
+                        else:
+                            shown = inst_lines
+                        snippet = "\n".join(shown)
+                        tool = "objdump"
+            if not snippet:
+                snippet = _format_hex_preview(raw, s_off, e_off, va_s)
+            sym_entries.append(
+                {
+                    "symbol": sym_name,
+                    "va_start": hex(va_s),
+                    "va_end": hex(va_e),
+                    "size": e_off - s_off,
+                    "tool": tool,
+                    "snippet": snippet,
+                }
+            )
+
+        diagnostics.append(
+            {
+                "group": grp,
+                "tier": spec.tier if spec is not None else "unknown",
+                "error": err,
+                "missing_symbols": missing,
+                "symbols": sym_entries,
+            }
+        )
+    return diagnostics
+
+
 def inspect_binary(
     binary: pathlib.Path,
     state: dict[str, Any],
     *,
     apply: bool = False,
     allow_ahead_of_upstream: bool = False,
+    wire: bool = False,
 ) -> dict[str, Any]:
     """Check binary compatibility, auto-promote identical prompt templates, and verify x64 resolution."""
     if not binary.is_file():
@@ -529,14 +671,15 @@ def inspect_binary(
         }
 
     if promo["status"] == "promotable" and not apply:
-        groups = resolve_site_groups(raw, version, strict=True, pe=pe)
+        funcs = locate_symbols(raw, pe)
+        groups = resolve_site_groups(raw, version, strict=True, pe=pe, funcs=funcs)
         failed = {
             name: f"{type(res).__name__}: {res}"
             for name, res in groups.items()
             if name != "prompt" and isinstance(res, Exception)
         }
         site_count = sum(len(res) for name, res in groups.items() if name != "prompt" and not isinstance(res, Exception))
-        return {
+        out: dict[str, Any] = {
             "status": "promotable" if not failed else "resolver_failed",
             "binary": str(binary),
             "version": version,
@@ -545,11 +688,14 @@ def inspect_binary(
             "failed_groups": failed,
             "needs_human": bool(failed),
         }
+        if failed:
+            out["diagnostics"] = disassemble_failed_groups(binary, raw, pe, funcs, failed)
+        return out
 
     try:
         sites = resolve_patch_sites(raw, version, strict=True)
         if apply:
-            probe_agy.probe_binary(binary, in_place=False)
+            probe_agy.probe_binary(binary, in_place=False, wire=wire)
             state["latest_verified_agy_version"] = version
         return {
             "status": "verified",
@@ -560,7 +706,8 @@ def inspect_binary(
             "needs_human": False,
         }
     except Exception as exc:
-        groups = resolve_site_groups(raw, version, strict=True, pe=pe)
+        funcs = locate_symbols(raw, pe)
+        groups = resolve_site_groups(raw, version, strict=True, pe=pe, funcs=funcs)
         failed = {
             name: f"{type(res).__name__}: {res}" for name, res in groups.items() if isinstance(res, Exception)
         }
@@ -571,6 +718,7 @@ def inspect_binary(
             "promotion": promo,
             "error": f"{type(exc).__name__}: {exc}",
             "failed_groups": failed,
+            "diagnostics": disassemble_failed_groups(binary, raw, pe, funcs, failed),
             "needs_human": True,
         }
 
@@ -619,6 +767,36 @@ def render_markdown_report(result: dict[str, Any]) -> str:
                 lines.append(f"  - Failed group `{grp}`: `{err}`")
         elif bi.get("site_count") is not None:
             lines.append(f"- **Verified sites**: `{bi['site_count']}`")
+        diagnostics = bi.get("diagnostics") or []
+        if diagnostics:
+            lines.append("")
+            lines.append("### Failure Disassembly Diagnostics")
+            diag_budget = 20000
+            diag_used = 0
+            for diag in diagnostics:
+                block_lines = [
+                    "<details>",
+                    f"<summary><code>{diag['group']}</code> [{diag['tier']}]: {diag['error']}</summary>",
+                    "",
+                ]
+                if diag.get("missing_symbols"):
+                    missing_str = ", ".join(f"`{s}`" for s in diag["missing_symbols"])
+                    block_lines.append(f"- Missing required symbols: {missing_str}")
+                for sym in diag.get("symbols", []):
+                    block_lines.append(
+                        f"- `{sym['symbol']}` (`{sym['va_start']}..{sym['va_end']}`, {sym['size']}B via `{sym['tool']}`)"
+                    )
+                    block_lines.append("")
+                    block_lines.append("```asm")
+                    block_lines.append(sym["snippet"])
+                    block_lines.append("```")
+                block_lines.append("</details>")
+                block_text = "\n".join(block_lines)
+                if diag_used + len(block_text) > diag_budget:
+                    lines.append("_Additional failure disassembly omitted to stay within GitHub Issue size limits._")
+                    break
+                lines.extend(block_lines)
+                diag_used += len(block_text)
     lines.append("")
     return "\n".join(lines)
 
@@ -726,6 +904,43 @@ GROUP_SPECS = (
         assert check_upstream_first_gate("1.5.99", {"sync_mode": "upstream_first"}, t_root) is None
         assert check_upstream_first_gate("1.6.1", {"sync_mode": "upstream_first"}, t_root, allow_ahead_of_upstream=True) is None
 
+        # Test failure disassembly diagnostic extraction + markdown rendering
+        diag_ok = disassemble_failed_groups(
+            None,
+            buf,
+            pe_stub,
+            {"isMonitorEnabled": (0x100, 0x130)},
+            {"tool-monitors": "isMonitorEnabled: simulated failure"},
+            objdump_path="",
+        )
+        assert len(diag_ok) == 1 and diag_ok[0]["tier"] == "core"
+        sym0 = diag_ok[0]["symbols"][0]
+        assert sym0["tool"] == "hex_fallback" and sym0["va_start"] == hex(base_va + 0x100), sym0
+
+        diag_missing = disassemble_failed_groups(
+            None,
+            buf,
+            pe_stub,
+            {},
+            {"tool-monitors": "isMonitorEnabled: missing"},
+            objdump_path="",
+        )
+        assert "isMonitorEnabled" in diag_missing[0]["missing_symbols"], diag_missing
+
+        md_diag = render_markdown_report(
+            {
+                "needs_human": True,
+                "binary": {
+                    "version": "1.5.99",
+                    "status": "resolver_failed",
+                    "failed_groups": {"tool-monitors": "isMonitorEnabled: simulated failure"},
+                    "diagnostics": diag_ok,
+                },
+            }
+        )
+        for token in ("Failure Disassembly Diagnostics", "<details>", "```asm", "isMonitorEnabled"):
+            assert token in md_diag, f"Missing {token!r} in rendered diagnostic markdown"
+
     # Verify AST inheritance classifier for shared constants vs non-shared/logic changes
     old_p = '"""Old doc."""\nGEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 1, 2, 3\nGAP_LEAF_ROOM = 16\ndef helper():\n    """Doc"""\n    return 1\n'
     new_shared = '"""New doc."""\nGEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 4, 5, 6\nGAP_LEAF_ROOM = 16\ndef helper():\n    # comment\n    return 1\n'
@@ -756,6 +971,7 @@ def main() -> int:
         help="Override upstream_first policy and test/promote a newer official agy binary before upstream tracks it.",
     )
     ap.add_argument("--report", type=pathlib.Path, help="Write Markdown summary report to this path.")
+    ap.add_argument("--wire", action="store_true", help="Run loopback wire behavioral check when probing binary with --apply.")
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
     args = ap.parse_args()
@@ -780,6 +996,7 @@ def main() -> int:
             state,
             apply=args.apply,
             allow_ahead_of_upstream=args.allow_ahead_of_upstream,
+            wire=args.wire,
         )
         result["binary"] = bi
         if bi["needs_human"]:

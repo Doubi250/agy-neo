@@ -74,4 +74,4 @@ jobs:
         if: steps.manifest.outputs.should_probe == 'true'
         shell: pwsh
         run: |
-          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place
+          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place --wire

@@ -4,13 +4,18 @@
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+import uuid
 
 from agy_patch_win.ops import (
     apply_patch,
@@ -106,7 +111,115 @@ def _run_exe_check(binary: pathlib.Path, args: list[str], expect_version: str | 
             raise RuntimeError(f"Expected version {expect_version!r} in output, got: {combined!r}")
 
 
-def probe_binary(src_binary: pathlib.Path, in_place: bool = False) -> None:
+def verify_wire_loopback(
+    binary: pathlib.Path, *, model: str = "gemini-4-neon-medium", timeout: int = 45
+) -> dict[str, object]:
+    """Run an offline loopback GenerateContent check against `127.0.0.1` using zero API quota."""
+    captured: list[tuple[str, str, bytes]] = []
+
+    class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", 0))
+            body = self.rfile.read(length) if length > 0 else b""
+            captured.append(("POST", self.path, body))
+            resp = json.dumps(
+                {"error": {"code": 500, "message": "captured", "status": "INTERNAL"}}
+            ).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def do_GET(self) -> None:
+            captured.append(("GET", self.path, b""))
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LoopbackHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    state_name = f".agy-probe-wire-{uuid.uuid4().hex[:10]}"
+    state_dir = pathlib.Path.home() / ".gemini" / state_name
+    work_dir = pathlib.Path(tempfile.mkdtemp(prefix="agy-wire-work-"))
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("AGY_LLM_GATEWAY")
+        and k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+    }
+    env["GEMINI_API_KEY"] = "capture"
+    env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{port}"
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+
+    t0 = time.monotonic()
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(binary),
+            f"--app_data_dir={state_name}",
+            "--settings",
+            json.dumps({"modelProvider": "gemini"}),
+            "--model",
+            model,
+            "--print",
+            "say hi",
+        ]
+        proc = subprocess.run(
+            cmd,
+            cwd=work_dir,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        elapsed = time.monotonic() - t0
+    finally:
+        server.shutdown()
+        server.server_close()
+        shutil.rmtree(state_dir, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    gen_reqs = [(p, b) for m, p, b in captured if m == "POST" and "GenerateContent" in p]
+    if not gen_reqs:
+        req_summary = [(m, p, len(b)) for m, p, b in captured]
+        raise RuntimeError(
+            f"Loopback wire capture missed GenerateContent (rc={proc.returncode}, requests={req_summary})\n"
+            f"stdout={proc.stdout[:400]!r}\nstderr={proc.stderr[:400]!r}"
+        )
+
+    req_path, req_body = gen_reqs[0]
+    payload = json.loads(req_body.decode("utf-8"))
+    parts = payload.get("systemInstruction", {}).get("parts", [])
+    system_text = "\n".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    if len(system_text) <= 1000 or "<identity>" not in system_text:
+        raise RuntimeError(
+            f"Unexpected captured systemInstruction (len={len(system_text)}, has_identity={'<identity>' in system_text})"
+        )
+    if "<work_efficiently>" in system_text:
+        raise RuntimeError("Patched binary still emitted <work_efficiently> in systemInstruction")
+
+    gen_cfg = payload.get("generationConfig")
+    if not isinstance(gen_cfg, dict) or int(gen_cfg.get("maxOutputTokens", 0)) < 65536:
+        raise RuntimeError(f"Unexpected captured generationConfig: {gen_cfg!r}")
+
+    return {
+        "path": req_path,
+        "system_len": len(system_text),
+        "max_output_tokens": int(gen_cfg["maxOutputTokens"]),
+        "elapsed_s": elapsed,
+        "captured_requests": len(captured),
+    }
+
+
+def probe_binary(src_binary: pathlib.Path, in_place: bool = False, *, wire: bool = False) -> None:
     if not src_binary.is_file():
         raise FileNotFoundError(f"Binary not found: {src_binary}")
 
@@ -148,10 +261,16 @@ def probe_binary(src_binary: pathlib.Path, in_place: bool = False) -> None:
             raise RuntimeError("Idempotent re-apply altered binary")
         print("[OK] Idempotent re-apply verified")
 
-        # 4. Runtime execution checks (--version, --help)
+        # 4. Runtime execution checks (--version, --help, optional loopback wire)
         _run_exe_check(target, ["--version"], expect_version=version)
         _run_exe_check(target, ["--help"])
         print(f"[OK] Runtime checks (--version -> {version}, --help -> rc=0) passed")
+        if wire:
+            info = verify_wire_loopback(target)
+            print(
+                f"[OK] Loopback wire check passed ({info['path']}, sys_len={info['system_len']}, "
+                f"work_efficiently=absent, maxOutputTokens={info['max_output_tokens']}, {info['elapsed_s']:.2f}s)"
+            )
 
         # 5. Revert and verify exact SHA-256 restoration (only meaningful if started from stock)
         assert revert_patch(target) == 0
@@ -177,13 +296,23 @@ def main() -> int:
     ap.add_argument("--binary", type=pathlib.Path, help="Path to stock antigravity-cli.exe to probe.")
     ap.add_argument("--in-place", action="store_true", help="Patch/revert target directly without copying to temp dir.")
     ap.add_argument("--guards-only", action="store_true", help="Only run non-binary hook unit tests.")
+    ap.add_argument("--wire", action="store_true", help="Also run zero-quota local loopback GenerateContent check on the patched binary.")
+    ap.add_argument("--wire-only", action="store_true", help="Only run loopback wire behavioral check against --binary without patching/reverting.")
     args = ap.parse_args()
 
     verify_audio_guard()
     verify_degradation_plan()
+    if args.wire_only:
+        binary = args.binary or resolve_default_binary()
+        info = verify_wire_loopback(binary)
+        print(
+            f"[OK] Loopback wire check passed ({info['path']}, sys_len={info['system_len']}, "
+            f"work_efficiently=absent, maxOutputTokens={info['max_output_tokens']}, {info['elapsed_s']:.2f}s)"
+        )
+        return 0
     if not args.guards_only:
         binary = args.binary or resolve_default_binary()
-        probe_binary(binary, in_place=args.in_place)
+        probe_binary(binary, in_place=args.in_place, wire=args.wire)
     return 0
 
 

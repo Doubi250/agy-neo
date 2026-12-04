@@ -40,8 +40,8 @@ python -X utf8 patch_agy.py --status -v --binary D:\ProgramData\Scoop\apps\agy-n
 # Apply patches + sync ~/.gemini/config/{skills,hooks} and ~/.gemini/antigravity-cli/agy-neo.conf
 python -X utf8 patch_agy.py --apply --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe
 
-# Verify without touching live installation
-python -X utf8 probe_agy_win.py --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe.v1.5.22.orig
+# Verify without touching live installation (add --wire for zero-quota 127.0.0.1 GenerateContent behavioral check, or --wire-only on a patched exe)
+python -X utf8 probe_agy_win.py --wire --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe.v1.5.22.orig
 
 # Check upstream Windows release manifest
 python -X utf8 check_agy_update_win.py
@@ -60,8 +60,8 @@ python -X utf8 sync_upstream.py --binary D:\ProgramData\Scoop\apps\agy-neo\curre
   - **Shared cross-platform configs, upstream-synced prompt overrides, and shared pure-data constants**: `agy_patch_win/` imports symbols, spinner frames, verbs, palette colors, marks, and format strings directly from `agy_patch/`, and `sync_upstream.py` uses AST diffing (`auto_inherited`) so upstream tweaks to shared constants, comments, or docstrings merge cleanly without AI intervention.
   - **Tracked `agy` releases**: separates patch groups into **`core` (9)** and **`cosmetic` (13)** tiers (`patch_agy.py --apply --allow-degraded` skips broken cosmetic TUI groups & dependents without blocking functional fixes), resolves Go struct field offsets directly from RTTI (`pe.go_struct_field_offsets` on `*render.Styles`, `*types.SchemeColors`, `*lipgloss.Style`), and falls back `AutoCompactOverrideSpec` from `.text` tail padding to dead `halloween.paint`. Dynamic x64 resolvers (`statusline_refresh.py`, `cortex.py`, `keepalive.py`, `pending.py`, `thoughts.py`, `tui_styles.py`) tolerate benign Go struct/stack-offset drift across builds.
 - **Flagged for manual / AI x64 porting (exit code `2`)**:
-  - Structural/logic AST changes inside `agy_patch/{cortex,keepalive,pending,caves,thoughts,tui_styles,registry,symbols,ops}.py`, newly added patch groups, `skills/` / `hooks/` / `consult_gemini` updates, or official binaries whose stock prompt SHA-256 or x64 instruction shapes broke resolver checks.
-- **Automation** (`.github/workflows/sync-upstream.yml`): runs every 12h on `windows-latest`, merges clean `upstream/main` updates, opens and auto-merges PR `auto/sync-upstream` after CI checks pass, or opens/updates an `[Upstream Sync] Manual x64 adaptation needed` Issue when exit code `2` or a merge conflict occurs.
+  - Structural/logic AST changes inside `agy_patch/{cortex,keepalive,pending,caves,thoughts,tui_styles,registry,symbols,ops}.py`, newly added patch groups, `skills/` / `hooks/` / `consult_gemini` updates, or official binaries whose stock prompt SHA-256 or x64 instruction shapes broke resolver checks (when a group fails to resolve, `sync_upstream.py` automatically attaches bounded Intel x86-64 `objdump` disassembly snippets — or hex previews if `objdump` is absent — into the Markdown report & `upstream-sync` Issue).
+- **Automation** (`.github/workflows/sync-upstream.yml`): runs every 12h on `windows-latest`, merges clean `upstream/main` updates, opens and auto-merges PR `auto/sync-upstream` after CI checks + `--wire` behavioral verification pass, or opens/updates an `[Upstream Sync] Manual x64 adaptation needed` Issue when exit code `2` or a merge conflict occurs.
 
 ## Harness & Companion Components
 
