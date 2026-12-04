@@ -95,15 +95,15 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="statusline-refresh",
-        required=("userInputLoop", "triggerStatusLineUpdate", "StatusLineRunnerRun"),
+        required=("userInputLoop", "triggerStatusLineUpdate", "StatusLineRunnerRun", "timeSince"),
         any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_statusline_refresh_sites(data, funcs),
     ),
     GroupSpec(
         name="tool-monitors",
-        required=("isMonitorEnabled",),
-        any_of=(),
+        required=(),
+        any_of=(("isMonitorEnabledCore", "isMonitorEnabled"),),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_monitor_sites(data, funcs),
     ),

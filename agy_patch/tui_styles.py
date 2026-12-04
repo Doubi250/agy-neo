@@ -122,15 +122,35 @@ def _resolve_statusline_refresh_sites(
     u_start, u_end = funcs["userInputLoop"]
     t_start, t_end = funcs["triggerStatusLineUpdate"]
     r_start, r_end = funcs["StatusLineRunnerRun"]
+    time_since_off = funcs["timeSince"][0]
+    time_since_va = VM_BASE + time_since_off
     trigger_va = VM_BASE + t_start
 
-    bl_since_off = find_unique_anchor(
-        data,
-        (r_start, r_end),
-        bytes.fromhex("021c40f9008442a9"),
-        "Site 15 (StatusLineRunner.Run time.Since)",
-    )
-    time_since_va = decode_branch_target(data, bl_since_off, 0x94000000, "Site 15 (time.Since)")
+    bl_since_hits = [
+        off
+        for off in range(r_start + 8, r_end, 4)
+        if (w := struct.unpack_from("<I", data, off)[0]) >> 26 == 0x25 and branch_target(w, off) == time_since_off
+    ]
+    if len(bl_since_hits) != 1:
+        raise RuntimeError(
+            f"Expected 1 `bl time.Since` in StatusLineRunner.Run ({hex(r_start)}..{hex(r_end)}), got {len(bl_since_hits)}"
+        )
+    bl_since_off = bl_since_hits[0]
+    w_ldr, w_ldp = struct.unpack_from("<II", data, bl_since_off - 8)
+    ldr_off = ((w_ldr >> 10) & 0xFFF) * 8
+    ldp_imm = (w_ldp >> 15) & 0x7F
+    if ldp_imm & 0x40:
+        ldp_imm -= 0x80
+    ldp_off = ldp_imm * 8
+    if (
+        (w_ldr & 0xFFC003FF) != 0xF9400002  # ldr x2, [x0, #lastRun+16]
+        or (w_ldp & 0xFFC07FFF) != 0xA9400400  # ldp x0, x1, [x0, #lastRun]
+        or ldr_off != ldp_off + 16
+    ):
+        raise RuntimeError(
+            f"Unexpected lastRun load before `bl time.Since` in StatusLineRunner.Run: {w_ldr:#010x} {w_ldp:#010x}"
+        )
+    load_last_run = bytes(data[bl_since_off - 8 : bl_since_off])
 
     trig_nop_off = (
         find_unique_anchor(
@@ -176,7 +196,7 @@ def _resolve_statusline_refresh_sites(
         ldr_x0_m
         + ldr_x0_runner
         + bytes.fromhex("e0fdffb4")
-        + bytes.fromhex("021c40f9008442a9")
+        + load_last_run
         + encode_bl(s15_va + 0x14, time_since_va)
         + bytes.fromhex("41c2afd26100c0f21f0001eb0bfdff54")
         + ldr_x0_m
