@@ -164,9 +164,19 @@ def build_heal_prompt(
     isolated_binary: pathlib.Path,
     error_text: str,
     diagnostic_markdown: str,
+    promo_status: str = "",
 ) -> str:
     """Construct the structured prompt sent to headless Claude Code inside the isolated worktree."""
     err_section = error_text.strip() or "(No error message captured)"
+    promo_note = ""
+    if promo_status == "promotable":
+        promo_note = (
+            f"\n## Template Promotion Required for `--wire`\n"
+            f"- Stock prompt templates for `v{version}` match the previous version (`promotable`). To satisfy the `prompt` group during `probe_agy_win.py --wire`, run this command inside the worktree:\n"
+            f"  ```powershell\n"
+            f"  python -X utf8 -c \"import pathlib; from agy_patch_win.pe import parse_pe; import sync_upstream; raw=pathlib.Path(r'{isolated_binary}').read_bytes(); print(sync_upstream.auto_promote_templates(raw, parse_pe(raw), '{version}', apply=True))\"\n"
+            f"  ```\n"
+        )
     return f"""You are repairing Windows PE32+ x86-64 binary patch resolution in an isolated Git worktree of `Doubi250/agy-neo`.
 
 ## Failure Context
@@ -180,12 +190,12 @@ def build_heal_prompt(
 
 ## P2 + P3 Automated Diagnostic Report
 {diagnostic_markdown.strip()}
-
+{promo_note}
 ## Strict Constraints & Workflow
 1. Read `AGENTS.md` in this worktree first and follow every convention.
 2. **Forbidden files (DO NOT MODIFY)**:
    - Never edit untouched upstream macOS/shared files (`agy_patch/*`, `probe_agy.py`, `capture_prompt.py`, `check_agy_update.py`, `prompt_templates.py`, `statusline.sh`, `title.sh`, `site_shapes.json`, or `templates/v1.5.11`..`v1.5.22`).
-   - Only fix Windows x64 code under `agy_patch_win/` (prefer updating `iced-x86` semantic anchors while keeping the `not HAS_ICED_X86` fallback intact whenever feasible), `templates/v{version}/` if stock templates genuinely changed, or `sync_upstream.py` / `probe_agy_win.py`.
+   - Only fix Windows x64 code under `agy_patch_win/` (note: if a Go symbol moved packages, extend `agy_patch_win/symbols.py` (`WIN_EXTRA_SYMBOLS` / `OPTIONAL_SYMBOLS`) + `any_of` in `agy_patch_win/registry.py` instead of editing `agy_patch/symbols.py`; prefer keeping `not HAS_ICED_X86` fallback intact), `templates/v{version}/`, or `sync_upstream.py` / `probe_agy_win.py`.
 3. **Safety**:
    - ONLY test against the isolated clean binary `{isolated_binary}` (NEVER touch `D:\\ProgramData\\Scoop\\apps\\agy-neo\\current\\antigravity-cli.exe`).
    - Do NOT run `git push`, do NOT switch branches, and do NOT modify `main`. The outer orchestrator handles verification, commit, push, and opening a PR after you finish.
@@ -195,7 +205,7 @@ def build_heal_prompt(
    - `python -X utf8 sync_upstream.py --self-test`
    - `python -X utf8 probe_agy_win.py --wire --binary "{isolated_binary}"`
 
-Diagnose the root cause using the annotated `iced-x86` disassembly above, implement the cleanest minimal fix, run all 4 verification commands, and summarize what you changed and observed.
+Diagnose the root cause using the annotated `iced-x86` disassembly and fuzzy `pclntab` candidates above, implement the cleanest minimal fix, run all 4 verification commands, and summarize what you changed and observed.
 """
 
 
@@ -211,6 +221,7 @@ def build_claude_command(
         "-p",
         "--permission-mode",
         "bypassPermissions",
+        "--strict-mcp-config",
         "--output-format",
         "json",
         "--max-budget-usd",
@@ -284,13 +295,14 @@ def _verify_worktree(wt_dir: pathlib.Path, isolated_bin: pathlib.Path) -> list[s
     return changed
 
 
-def collect_diagnostic_markdown(clean_bin: pathlib.Path) -> tuple[str, str]:
+def collect_diagnostic_markdown(clean_bin: pathlib.Path) -> tuple[str, str, str]:
     """Run P2+P3 `sync_upstream.inspect_binary` diagnostic collector on `clean_bin`."""
     version = detect_binary_version(clean_bin)
     state = json.loads(UPSTREAM_STATE_PATH.read_text(encoding="utf-8")) if UPSTREAM_STATE_PATH.is_file() else {}
     bi = sync_upstream.inspect_binary(clean_bin, state, apply=False, allow_ahead_of_upstream=True)
     md = sync_upstream.render_markdown_report({"needs_human": bi.get("needs_human", False), "binary": bi})
-    return version, md
+    promo_status = str((bi.get("promotion") or {}).get("status", ""))
+    return version, md, promo_status
 
 
 def run_self_tests() -> int:
@@ -312,7 +324,13 @@ def run_self_tests() -> int:
     assert _within_cooldown(st, "other", 30, now=now) is False
 
     cmd = build_claude_command("claude.exe", max_budget_usd=2.5, model="sonnet")
-    assert "--permission-mode" in cmd and "bypassPermissions" in cmd and "--model" in cmd and "2.50" in cmd
+    assert (
+        "--permission-mode" in cmd
+        and "bypassPermissions" in cmd
+        and "--strict-mcp-config" in cmd
+        and "--model" in cmd
+        and "2.50" in cmd
+    )
 
     prompt = build_heal_prompt(
         version="1.5.24",
@@ -320,8 +338,9 @@ def run_self_tests() -> int:
         isolated_binary=pathlib.Path(r"C:\Temp\antigravity-cli.exe.orig"),
         error_text="RuntimeError: sample",
         diagnostic_markdown="# Report\n```asm\nsub rsp, 20h\n```",
+        promo_status="promotable",
     )
-    for token in ("v1.5.24", "DO NOT MODIFY", "--wire --binary", "sub rsp, 20h"):
+    for token in ("v1.5.24", "DO NOT MODIFY", "--wire --binary", "sub rsp, 20h", "auto_promote_templates"):
         assert token in prompt, f"Missing {token!r} in heal prompt"
 
     with tempfile.TemporaryDirectory(prefix="agy-heal-locktest-") as td:
@@ -385,7 +404,7 @@ def main() -> int:
     log_stem = LOG_DIR / f"{_dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-v{version}"
 
     try:
-        _, diag_md = collect_diagnostic_markdown(clean_bin)
+        _, diag_md, promo_status = collect_diagnostic_markdown(clean_bin)
         tmp_bin_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"agy-heal-bin-{uuid.uuid4().hex[:6]}-"))
         isolated_bin = tmp_bin_dir / f"antigravity-cli.exe.v{version}.orig"
 
@@ -395,8 +414,9 @@ def main() -> int:
             isolated_binary=isolated_bin,
             error_text=error_text,
             diagnostic_markdown=diag_md,
+            promo_status=promo_status,
         )
-        prompt_path = log_stem.with_suffix(".md")
+        prompt_path = pathlib.Path(f"{log_stem}.md")
         prompt_path.write_text(prompt, encoding="utf-8")
 
         claude_exe = shutil.which("claude.exe") or shutil.which("claude")
@@ -433,7 +453,7 @@ def main() -> int:
             timeout=args.timeout,
             check=False,
         )
-        json_log = log_stem.with_suffix(".json")
+        json_log = pathlib.Path(f"{log_stem}.json")
         json_log.write_text(
             json.dumps(
                 {"returncode": claude_res.returncode, "stdout": claude_res.stdout, "stderr": claude_res.stderr},

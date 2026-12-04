@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import bisect
 import json
 import os
 import pathlib
@@ -28,7 +29,7 @@ from agy_patch_win.disasm import (
 from agy_patch_win.ops import detect_binary_version, resolve_default_binary
 from agy_patch_win.pe import PEInfo, PESection, parse_pe
 from agy_patch_win.registry import GROUP_SPECS, resolve_patch_sites, resolve_site_groups
-from agy_patch_win.symbols import locate_symbols
+from agy_patch_win.symbols import all_known_symbols, locate_symbols
 
 ROOT = pathlib.Path(__file__).resolve().parent
 STATE_PATH = ROOT / "upstream_state.json"
@@ -554,6 +555,44 @@ def _format_hex_preview(raw: bytes | bytearray, s_off: int, e_off: int, va_base:
     return "\n".join(lines) if lines else "  (empty byte range)"
 
 
+def _find_missing_symbol_candidates(
+    sym_map: dict[int, str], missing_keys: list[str], *, limit: int = 5
+) -> dict[str, dict[str, Any]]:
+    """Rank fuzzy `pclntab` candidate matches for missing required Go symbols."""
+    if not sym_map or not missing_keys:
+        return {}
+    known = all_known_symbols()
+    out: dict[str, dict[str, Any]] = {}
+    for key in missing_keys[:4]:
+        expected = known.get(key, key)
+        if "." in expected:
+            pkg_part, tail = expected.rsplit(".", 1)
+        else:
+            pkg_part, tail = "", expected
+        pkg_tokens = [tok.lower() for tok in pkg_part.split("/") if len(tok) >= 4]
+        tail_lower = tail.lower()
+        suffix = f".{tail}"
+
+        scored: list[tuple[tuple[int, int, int, str], int, str]] = []
+        for va, full_name in sym_map.items():
+            full_lower = full_name.lower()
+            if full_name.endswith(suffix):
+                prio = 0
+            elif tail_lower in full_lower:
+                prio = 1
+            else:
+                continue
+            token_hits = sum(1 for tok in pkg_tokens if tok in full_lower)
+            scored.append(((prio, -token_hits, len(full_name), full_name), va, full_name))
+
+        scored.sort(key=lambda item: item[0])
+        out[key] = {
+            "expected": expected,
+            "candidates": [{"va": hex(va), "symbol": name} for _, va, name in scored[:limit]],
+        }
+    return out
+
+
 def disassemble_failed_groups(
     binary: pathlib.Path | None,
     raw: bytes | bytearray,
@@ -569,30 +608,51 @@ def disassemble_failed_groups(
 ) -> list[dict[str, Any]]:
     """Extract bounded Intel x86-64 disassembly (iced-x86 annotated -> objdump -> hex) for failing groups."""
     use_iced = bool(prefer_iced and HAS_ICED_X86)
-    sym_map = build_va_to_symbol_map(raw, pe) if use_iced else {}
-    od = objdump_path if objdump_path is not None else _find_objdump()
     spec_map = {s.name: s for s in GROUP_SPECS}
+    needs_sym_map = use_iced or any(
+        spec_map.get(grp) is not None and any(s not in funcs for s in spec_map[grp].required)
+        for grp in list(failed_groups)[:max_groups]
+    )
+    sym_map = build_va_to_symbol_map(raw, pe) if (needs_sym_map and pe.nfunc > 0) else {}
+    sorted_vas = sorted(sym_map) if sym_map else []
+    od = objdump_path if objdump_path is not None else _find_objdump()
     diagnostics: list[dict[str, Any]] = []
 
     for grp, err in list(failed_groups.items())[:max_groups]:
         spec = spec_map.get(grp)
         all_syms = _flatten_group_symbols(spec) if spec is not None else []
         missing = [s for s in (spec.required if spec is not None else ()) if s not in funcs]
+        missing_candidates = _find_missing_symbol_candidates(sym_map, missing) if missing and sym_map else {}
         present = [s for s in all_syms if s in funcs]
         err_lower = err.lower()
         prioritized = sorted(present, key=lambda s: (0 if s.lower() in err_lower else 1))
-        chosen = prioritized[:max_symbols_per_group]
+        chosen: list[tuple[str, int, int]] = [(s, funcs[s][0], funcs[s][1]) for s in prioritized[:max_symbols_per_group]]
+
+        cand_lines_cap = max_lines
+        if use_iced and not chosen and missing_candidates:
+            cand_lines_cap = min(max_lines, 30)
+            for info in missing_candidates.values():
+                for cand in info.get("candidates", [])[:1]:
+                    cand_va = int(cand["va"], 16)
+                    cand_off = pe.try_va_to_off(cand_va)
+                    if cand_off is None:
+                        continue
+                    idx_next = bisect.bisect_right(sorted_vas, cand_va)
+                    next_va = sorted_vas[idx_next] if idx_next < len(sorted_vas) else (cand_va + 0x100)
+                    cand_size = max(16, min(0x200, next_va - cand_va))
+                    chosen.append((f"(candidate) {cand['symbol']}", cand_off, cand_off + cand_size))
+                if chosen:
+                    break
 
         sym_entries: list[dict[str, Any]] = []
-        for sym_name in chosen:
-            s_off, e_off = funcs[sym_name]
+        for sym_name, s_off, e_off in chosen:
             va_s, va_e = pe.off_to_va(s_off), pe.off_to_va(e_off)
             tool = "hex_fallback"
             snippet = ""
             if use_iced:
                 try:
                     snippet = format_annotated_disassembly(
-                        raw, pe, (s_off, e_off), max_lines=max_lines, sym_map=sym_map
+                        raw, pe, (s_off, e_off), max_lines=cand_lines_cap, sym_map=sym_map
                     )
                     tool = "iced-x86"
                 except Exception:
@@ -622,9 +682,9 @@ def disassemble_failed_groups(
                             break
                     inst_lines = [ln for ln in raw_lines[start_idx:] if ln.strip()]
                     if inst_lines:
-                        if len(inst_lines) > max_lines:
-                            shown = inst_lines[:max_lines] + [
-                                f"... ({len(inst_lines) - max_lines} more lines truncated)"
+                        if len(inst_lines) > cand_lines_cap:
+                            shown = inst_lines[:cand_lines_cap] + [
+                                f"... ({len(inst_lines) - cand_lines_cap} more lines truncated)"
                             ]
                         else:
                             shown = inst_lines
@@ -649,6 +709,7 @@ def disassemble_failed_groups(
                 "tier": spec.tier if spec is not None else "unknown",
                 "error": err,
                 "missing_symbols": missing,
+                "missing_candidates": missing_candidates,
                 "symbols": sym_entries,
             }
         )
@@ -798,6 +859,14 @@ def render_markdown_report(result: dict[str, Any]) -> str:
                 if diag.get("missing_symbols"):
                     missing_str = ", ".join(f"`{s}`" for s in diag["missing_symbols"])
                     block_lines.append(f"- Missing required symbols: {missing_str}")
+                for mkey, minfo in (diag.get("missing_candidates") or {}).items():
+                    block_lines.append(f"- Fuzzy `pclntab` candidates for `{mkey}` (expected `{minfo['expected']}`):")
+                    cands = minfo.get("candidates") or []
+                    if cands:
+                        for c in cands:
+                            block_lines.append(f"  - `{c['va']}` `{c['symbol']}`")
+                    else:
+                        block_lines.append("  - _(no fuzzy pclntab matches)_")
                 for sym in diag.get("symbols", []):
                     block_lines.append(
                         f"- `{sym['symbol']}` (`{sym['va_start']}..{sym['va_end']}`, {sym['size']}B via `{sym['tool']}`)"
@@ -978,6 +1047,17 @@ GROUP_SPECS = (
             objdump_path="",
         )
         assert "isMonitorEnabled" in diag_missing[0]["missing_symbols"], diag_missing
+
+        cand_map = _find_missing_symbol_candidates(
+            {
+                0x1428141A0: "google3/gdm/security/agi_control/agent_monitoring/monitors/go/core/core.IsMonitorEnabled",
+                0x142814280: "google3/gdm/security/agi_control/agent_monitoring/monitors/go/core/core.isMonitorEnabled",
+                0x143B83A00: "google3/third_party/jetski/language_server/language_server.(*Server).isConversationMemoryMonitorEnabled",
+            },
+            ["isMonitorEnabled"],
+        )
+        top_cand = cand_map["isMonitorEnabled"]["candidates"][0]["symbol"]
+        assert top_cand.endswith("core/core.isMonitorEnabled"), cand_map
 
         md_diag = render_markdown_report(
             {
