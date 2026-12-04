@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 
 from .caves import CODE_THEME_LEAF_ROOM, COLOR_SCHEME_LEAF_ROOM, STB_LEAF_ROOM, halloween_logo_slices
-from .pe import PEInfo
+from .pe import PEInfo, go_struct_field_offsets
 from .pending import _gemini_fill
 from .x64 import (
     NOP,
@@ -31,7 +31,6 @@ from agy_patch.tui_styles import (
     COLOR_SCHEME_MODE,
     COMMAND_ELBOW,
     FOCUS_MODE,
-    STYLES_ELBOW,
 )
 
 CHEV_TEXT = b"\x1b[2m> \x1b[22m"
@@ -127,9 +126,10 @@ def _resolve_command_elbow_sites(
         )
     )
 
+    _, styles_fields = go_struct_field_offsets(data, pe, "*render.Styles")
     rsl = funcs["renderStyledLines"]
     rsl_styles_disp = go_frame_size(data, rsl) + 0x10
-    rsl_elbow_disp = rsl_styles_disp + STYLES_ELBOW
+    rsl_elbow_disp = rsl_styles_disp + styles_fields["ToolArgs"]
     rsl_elbows = _find_elbow_leas(data, pe, rsl)
     if len(rsl_elbows) != 1:
         raise RuntimeError(f"renderStyledLines: expected 1 `⎿` elbow, found {len(rsl_elbows)}")
@@ -254,12 +254,21 @@ def _parse_movups_base(data: bytes | bytearray, off: int, is_store: bool) -> str
 
 
 def _build_attr_fold(
-    pe: PEInfo, loop_off: int, loop_len: int, src: str, dst: str, cnt: str, attr_mask: int
+    pe: PEInfo,
+    loop_off: int,
+    loop_len: int,
+    src: str,
+    dst: str,
+    cnt: str,
+    attr_mask: int,
+    *,
+    props_off: int = 0,
+    attrs_off: int = 0x38,
 ) -> bytes:
-    """Fold a 648B Style copy loop to set `s.props = attr_mask` and `s.attrs = attr_mask`."""
+    """Fold a Style copy loop to set `s.props = attr_mask` and `s.attrs = attr_mask`."""
     ops = [
-        _enc_mov_mem64_imm32(src, None, attr_mask),
-        _enc_mov_mem64_imm32(src, 0x38, attr_mask),
+        _enc_mov_mem64_imm32(src, None if props_off == 0 else props_off, attr_mask),
+        _enc_mov_mem64_imm32(src, None if attrs_off == 0 else attrs_off, attr_mask),
         _enc_mov_cnt32_imm(cnt, 0x28),
         ".loop",
         _enc_movups_load_xmm14(src),
@@ -334,9 +343,14 @@ def _make_style_fold_site(
     domain: str,
     name: str,
     attr_mask: int,
+    *,
+    props_off: int = 0,
+    attrs_off: int = 0x38,
 ) -> PatchSite:
     loop_off, loop_len, src, dst, cnt = _find_style_copy_loop(data, pe, start, end)
-    patched = _build_attr_fold(pe, loop_off, loop_len, src, dst, cnt, attr_mask)
+    patched = _build_attr_fold(
+        pe, loop_off, loop_len, src, dst, cnt, attr_mask, props_off=props_off, attrs_off=attrs_off
+    )
     return PatchSite(
         domain=domain,
         name=name,
@@ -466,18 +480,27 @@ def _resolve_palette_and_typography_sites(
     """Sites #12-#14, #16-#22, #24-#34: palette de-blueing, typography, full-width user bar, 1-line sticky header."""
     sites: list[PatchSite] = []
 
+    _, scheme = go_struct_field_offsets(data, pe, "*types.SchemeColors")
+    _, styles_fields = go_struct_field_offsets(data, pe, "*render.Styles")
+    _, style_fields = go_struct_field_offsets(data, pe, "*lipgloss.Style")
+    props_off = style_fields["props"]
+    attrs_off = style_fields["attrs"]
+    width_off = style_fields["width"]
+    if width_off >= 0x80:
+        raise RuntimeError(f"lipgloss.Style.width offset {hex(width_off)} exceeds disp8 encoding")
+
     bg_byte_va = halloween_logo_slices(data, pe, funcs)[0][2] + 23
     bg_byte_off = pe.va_to_off(bg_byte_va)
     if data[bg_byte_off] not in (0, 237, 254):
         raise RuntimeError(f"Unexpected non-palette value {data[bg_byte_off]} at bg_byte slot {hex(bg_byte_va)}")
     ext_color_type_va = _find_ext_color_type_va(data, pe, funcs)
 
-    # 12 & 13. types.init -> zero terminal Accent (+0x20) and UserFg (+0x40) via Border (+0x30/+0x38) & AgentFg (+0x50)
+    # 12 & 13. types.init -> zero terminal Accent and UserFg via Border & AgentFg field offsets
     pal_base, zero_end = _find_types_init_pal_base(data, pe, funcs)
     s_hi = min(funcs["typesInit"][1], zero_end + 0x90)
-    border0 = find_unique_anchor(data, (zero_end, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + 0x30), "typesInit Border.ptr")
-    border1 = find_unique_anchor(data, (border0 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + 0x38), "typesInit Border.len")
-    agent0 = find_unique_anchor(data, (border1 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + 0x50), "typesInit AgentFg.ptr")
+    border0 = find_unique_anchor(data, (zero_end, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["Border"]), "typesInit Border.ptr")
+    border1 = find_unique_anchor(data, (border0 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["Border"] + 8), "typesInit Border.len")
+    agent0 = find_unique_anchor(data, (border1 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["AgentFg"]), "typesInit AgentFg.ptr")
 
     border_load_start = border0 - _mov_rcx_rsp_len(data, border0)
     s12_off = zero_end
@@ -533,13 +556,15 @@ def _resolve_palette_and_typography_sites(
             "palette-typography",
             "render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)",
             0x08,
+            props_off=props_off,
+            attrs_off=attrs_off,
         )
     )
 
     # 16, 19, 20, 21. resolveStyles head -> UserMsg bg, ToolName bold, ToolArgs faint, PromptChevron faint
     pal_sp = _resolve_palette_slot_base(data, funcs)
-    up_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + 0x40)
-    up_off = find_unique_anchor(data, (rs, min(rs + 0x900, re_)), up_pat, "resolveStyles UserMsg pal+0x40")
+    up_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + scheme["UserFg"])
+    up_off = find_unique_anchor(data, (rs, min(rs + 0x900, re_)), up_pat, "resolveStyles UserMsg UserFg")
 
     # Site 21: inside UserMsg right before its second Style.set call (`Bold`, 0x1 -> `Bg`, 0x800)
     um_calls = find_calls_to(data, pe, (up_off, min(up_off + 0x140, re_)), style_set_va)
@@ -566,17 +591,18 @@ def _resolve_palette_and_typography_sites(
         )
     )
 
-    # Site 19: ToolName reads pal_sp + 0x10 (colorless Bold) instead of pal_sp + 0xd0 (ToolFg)
+    # Site 19: ToolName reads pal.Fg (colorless Bold) instead of pal.ToolFg
     tn_win = (um_calls[1], min(um_calls[1] + 0x120, re_))
     tn_hits = []
-    for base_field in (0xD0, 0x10):
+    fg_off, tool_fg_off, muted_fg_off, accent_off = scheme["Fg"], scheme["ToolFg"], scheme["MutedFg"], scheme["Accent"]
+    for base_field in (tool_fg_off, fg_off):
         ptr_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + base_field) + b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08\x48\x8b\xbc\x24" + struct.pack("<I", pal_sp + base_field + 8)
         tn_hits.extend(find_all(data, ptr_pat, tn_win))
     if len(tn_hits) != 1:
         raise RuntimeError(f"resolveStyles Site 19: expected 1 ToolName color load, found {len(tn_hits)}")
     s19_off = tn_hits[0]
-    s19_stock = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + 0xD0) + b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08\x48\x8b\xbc\x24" + struct.pack("<I", pal_sp + 0xD8)
-    s19_patched = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + 0x10) + b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08\x48\x8b\xbc\x24" + struct.pack("<I", pal_sp + 0x18)
+    s19_stock = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + tool_fg_off) + b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08\x48\x8b\xbc\x24" + struct.pack("<I", pal_sp + tool_fg_off + 8)
+    s19_patched = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + fg_off) + b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08\x48\x8b\xbc\x24" + struct.pack("<I", pal_sp + fg_off + 8)
     sites.append(
         PatchSite(
             "palette-typography",
@@ -588,9 +614,9 @@ def _resolve_palette_and_typography_sites(
         )
     )
 
-    # Site 20: ToolArgs reads pal_sp + 0x120 -> fold copy loop after its Style.set(0x400) to native Faint (0x20)
-    ta_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + 0x120)
-    ta_off = find_unique_anchor(data, (s19_off + 0x60, min(s19_off + 0x200, re_)), ta_pat, "resolveStyles ToolArgs pal+0x120")
+    # Site 20: ToolArgs reads pal.MutedFg -> fold copy loop after its Style.set(0x400) to native Faint (0x20)
+    ta_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + muted_fg_off)
+    ta_off = find_unique_anchor(data, (s19_off + 0x60, min(s19_off + 0x200, re_)), ta_pat, "resolveStyles ToolArgs MutedFg")
     ta_calls = find_calls_to(data, pe, (ta_off, min(ta_off + 0x80, re_)), style_set_va)
     if not ta_calls:
         raise RuntimeError("resolveStyles Site 20: ToolArgs Style.set call not found")
@@ -603,11 +629,13 @@ def _resolve_palette_and_typography_sites(
             "palette-typography",
             "render.resolveStyles -> Styles[+0x0510] (ToolArgs `(xxx)` & CoT header) native Faint (\\x1b[2m)",
             0x20,
+            props_off=props_off,
+            attrs_off=attrs_off,
         )
     )
 
     # Site 16: PromptChevron copy loop right before the unique back-to-back xmm15 zero loop in resolveStyles
-    acc_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + 0x20)
+    acc_pat = b"\x48\x8b\x8c\x24" + struct.pack("<I", pal_sp + accent_off)
     zero_tail = b"\x44\x0f\x11\x7a\xf8"
     zero_head_b = b"\x44\x0f\x11\x3a"
     z_hits: list[int] = []
@@ -615,7 +643,7 @@ def _resolve_palette_and_typography_sites(
         # Previous field zeroed with `movups [rdx], xmm15` (`44 0f 11 3a`) ending right before `lea rax, [rsp+disp32]`
         prev_slice = data[max(up_off, off - 64) : off]
         if zero_head_b in prev_slice and zero_tail in prev_slice:
-            # Verify prev_slice immediately follows a Style copy trail `movups [rdx-8], xmm14` and builds from pal.Accent (+0x20)
+            # Verify prev_slice immediately follows a Style copy trail `movups [rdx-8], xmm14` and builds from pal.Accent
             if (
                 b"\x44\x0f\x11\x72\xf8" in data[max(up_off, off - 96) : off - 40]
                 and acc_pat in data[max(up_off, off - 260) : off]
@@ -623,7 +651,7 @@ def _resolve_palette_and_typography_sites(
                 z_hits.append(off - 64)
     if len(z_hits) != 1:
         raise RuntimeError(f"resolveStyles Site 16: expected 1 PromptChevron back-to-back zero loop, found {len(z_hits)}")
-    # Search backwards from z_hits[0] for the Chevron copy loop (preceded by pal_sp + 0x20 load & Style.set)
+    # Search backwards from z_hits[0] for the Chevron copy loop (preceded by pal.Accent load & Style.set)
     chev_lo = max(up_off, z_hits[0] - 104)
     sites.append(
         _make_style_fold_site(
@@ -634,14 +662,16 @@ def _resolve_palette_and_typography_sites(
             "palette-typography",
             "render.resolveStyles -> PromptChevron (`>` in input box) native Faint (\\x1b[2m)",
             0x20,
+            props_off=props_off,
+            attrs_off=attrs_off,
         )
     )
 
-    # 17 & 18. render.glamourStyle -> inline `code` (Accent +0x20 -> ToolFg +0xd0)
+    # 17 & 18. render.glamourStyle -> inline `code` (Accent -> ToolFg)
     gs_s, gs_e = funcs["glamourStyle"]
     gs_pal_sp = go_frame_size(data, (gs_s, gs_e)) + 0x10
-    acc_off = gs_pal_sp + 0x20
-    tool_off = gs_pal_sp + 0xD0
+    acc_off = gs_pal_sp + accent_off
+    tool_off = gs_pal_sp + tool_fg_off
     s17_hits: list[int] = []
     for cand_off in (acc_off, tool_off):
         pat17 = b"\x48\x8b\x8c\x24" + struct.pack("<I", cand_off)
@@ -738,9 +768,10 @@ def _resolve_palette_and_typography_sites(
         + b"\xc6\x05" + struct.pack("<i", bg_byte_va - (s24_va + 16)) + b"\xed"
     )
     assert len(s24_head) == 16
+    rup_user_off = rup_styles_off + styles_fields["UserMsg"]
     s24_body_ops = [
-        b"\x48\xc7\x84\x24" + struct.pack("<II", rup_styles_off, 0x2800),
-        b"\x48\x89\x8c\x24" + struct.pack("<I", rup_styles_off + 0x78),
+        b"\x48\xc7\x84\x24" + struct.pack("<II", rup_user_off + props_off, 0x2800),
+        b"\x48\x89\x8c\x24" + struct.pack("<I", rup_user_off + width_off),
         b"\x31\xc0",  # xor eax, eax
     ]
     for sl in rule_slots:
@@ -903,9 +934,9 @@ def _resolve_palette_and_typography_sites(
     loop2_off, loop2_len, l2_src, l2_dst, l2_cnt = _find_style_copy_loop(data, pe, loop1_off + loop1_len, r1)
     s28_va = pe.off_to_va(loop2_off)
     s28_ops = [
-        _enc_mov_mem64_imm32(l2_src, None, 0x2800),
+        _enc_mov_mem64_imm32(l2_src, None if props_off == 0 else props_off, 0x2800),
         b"\x48\x8b\x84\x24" + struct.pack("<I", sp_width_slot),
-        _enc_mov_mem64_rax(l2_src, 0x78),
+        _enc_mov_mem64_rax(l2_src, width_off),
         _enc_mov_cnt32_imm(l2_cnt, 0x28),
         ".loop",
         _enc_movups_load_xmm14(l2_src),

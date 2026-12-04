@@ -22,13 +22,22 @@ from .paths import (
 )
 from .pe import (
     PEInfo,
+    go_struct_field_offsets,
     go_struct_type,
     go_type_descriptor,
     parse_pe,
     sha256_file,
     strip_authenticode_and_checksum,
 )
-from .registry import GROUP_REQUIRED_SYMBOLS, GROUP_SPECS, resolve_patch_sites, resolve_site_groups
+from .registry import (
+    GROUP_REQUIRED_SYMBOLS,
+    GROUP_SPECS,
+    GROUP_SPEC_MAP,
+    plan_patch_groups,
+    resolve_patch_plan,
+    resolve_patch_sites,
+    resolve_site_groups,
+)
 from .symbols import OPTIONAL_SYMBOLS, TARGET_SYMBOLS, locate_symbols, require_symbols
 from .x64 import PatchSite
 
@@ -40,6 +49,7 @@ __all__ = [
     "DEFAULT_BINARIES",
     "GROUP_REQUIRED_SYMBOLS",
     "GROUP_SPECS",
+    "GROUP_SPEC_MAP",
     "HOOKS_TARGET_PATH",
     "HOOK_SCRIPT_SOURCE",
     "HOOK_SCRIPT_TARGET",
@@ -57,11 +67,14 @@ __all__ = [
     "SKILLS_TARGET_DIR",
     "TARGET_SYMBOLS",
     "backup_path_for",
+    "go_struct_field_offsets",
     "go_struct_type",
     "go_type_descriptor",
     "locate_symbols",
     "parse_pe",
+    "plan_patch_groups",
     "require_symbols",
+    "resolve_patch_plan",
     "resolve_patch_sites",
     "resolve_site_groups",
     "sha256_file",

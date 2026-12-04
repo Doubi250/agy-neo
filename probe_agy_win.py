@@ -20,7 +20,8 @@ from agy_patch_win.ops import (
     site_state,
 )
 from agy_patch_win.pe import parse_pe, sha256_file
-from agy_patch_win.registry import GROUP_SPECS, resolve_patch_sites
+from agy_patch_win.registry import GROUP_SPECS, plan_patch_groups, resolve_patch_sites
+from agy_patch_win.x64 import PatchSite
 from hooks.audio_read_guard import evaluate_payload
 
 
@@ -52,6 +53,47 @@ def verify_audio_guard() -> None:
         res_other_tool = json.loads(evaluate_payload(json.dumps({"toolCall": {"args": {"CommandLine": "echo test.wav"}}})))
         assert res_other_tool["decision"] == "allow", res_other_tool
     print("[OK] hooks/audio_read_guard.py unit tests passed (5 cases)")
+
+
+def verify_degradation_plan() -> None:
+    """Run hermetic unit tests on core/cosmetic tiering and dependency-aware degradation."""
+    dummy_ok = {
+        spec.name: (PatchSite(spec.name, f"dummy:{spec.name}", 0x140001000, 0, b"\x90", b"\xc3"),)
+        for spec in GROUP_SPECS
+    }
+
+    # 1. All 22 groups succeed
+    sites, applied, skipped = plan_patch_groups(dummy_ok, allow_degraded=False)
+    assert len(sites) == len(GROUP_SPECS) and len(applied) == len(GROUP_SPECS) and skipped == {}
+
+    # 2. Core group failure always raises even when allow_degraded=True
+    broken_core = dict(dummy_ok)
+    broken_core["context-window"] = RuntimeError("core broken")
+    try:
+        plan_patch_groups(broken_core, allow_degraded=True)
+        raise AssertionError("Expected core failure to raise even in degraded mode")
+    except RuntimeError:
+        pass
+
+    # 3. Cosmetic failure raises when allow_degraded=False, cascades cleanly when allow_degraded=True
+    broken_pal = dict(dummy_ok)
+    broken_pal["palette-typography"] = RuntimeError("palette broken")
+    try:
+        plan_patch_groups(broken_pal, allow_degraded=False)
+        raise AssertionError("Expected cosmetic failure to raise when allow_degraded=False")
+    except RuntimeError:
+        pass
+    _, applied_pal, skipped_pal = plan_patch_groups(broken_pal, allow_degraded=True)
+    assert set(skipped_pal) == {"palette-typography", "color-scheme", "code-theme"}, skipped_pal
+    assert len(applied_pal) == len(GROUP_SPECS) - 3
+
+    # 4. Spinner failure cascades transitively (including cot-rendering -> thought-block)
+    broken_sp = dict(dummy_ok)
+    broken_sp["spinner"] = RuntimeError("spinner broken")
+    _, applied_sp, skipped_sp = plan_patch_groups(broken_sp, allow_degraded=True)
+    assert set(skipped_sp) == {"spinner", "pending-verbs", "pending-line", "tool-marks", "cot-rendering", "thought-block"}, skipped_sp
+    assert "cache-keepalive" in applied_sp and "context-window" in applied_sp
+    print("[OK] core/cosmetic tiering & degradation unit tests passed (4 cases)")
 
 
 def _run_exe_check(binary: pathlib.Path, args: list[str], expect_version: str | None = None) -> None:
@@ -138,6 +180,7 @@ def main() -> int:
     args = ap.parse_args()
 
     verify_audio_guard()
+    verify_degradation_plan()
     if not args.guards_only:
         binary = args.binary or resolve_default_binary()
         probe_binary(binary, in_place=args.in_place)

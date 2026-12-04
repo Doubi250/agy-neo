@@ -24,7 +24,7 @@ from .paths import (
     backup_path_for,
 )
 from .pe import expand_section_vsize, parse_pe, sha256_file, strip_authenticode_and_checksum
-from .registry import GROUP_SPECS, resolve_patch_sites, resolve_site_groups
+from .registry import GROUP_SPEC_MAP, GROUP_SPECS, resolve_patch_plan, resolve_patch_sites, resolve_site_groups
 from .x64 import PatchSite
 
 
@@ -143,8 +143,8 @@ def set_context_window(value: str) -> None:
     print(f"Updated {AGY_NEO_CONF_TARGET}: {line}")
 
 
-def apply_patch(binary: pathlib.Path, sync_harness: bool = True) -> int:
-    """Apply all configured patch groups from clean `.orig` backup onto `binary`."""
+def apply_patch(binary: pathlib.Path, sync_harness: bool = True, allow_degraded: bool = False) -> int:
+    """Apply configured patch groups from clean `.orig` backup onto `binary`."""
     if not binary.is_file():
         raise RuntimeError(f"Binary not found: {binary}")
     version = detect_binary_version(binary)
@@ -153,7 +153,7 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True) -> int:
     if not backup.is_file():
         raw = binary.read_bytes()
         # Validate clean stock binary before saving `.orig`
-        resolve_patch_sites(raw, version, strict=True)
+        resolve_patch_plan(raw, version, strict=True, allow_degraded=allow_degraded)
         tmp_bak = backup.with_suffix(".tmp")
         tmp_bak.write_bytes(raw)
         os.replace(tmp_bak, backup)
@@ -161,7 +161,9 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True) -> int:
     else:
         raw = backup.read_bytes()
 
-    sites = resolve_patch_sites(raw, version, strict=True)
+    sites, applied_groups, skipped = resolve_patch_plan(
+        raw, version, strict=True, allow_degraded=allow_degraded
+    )
     buf = bytearray(raw)
     pe = parse_pe(buf)
     text_sec = pe.section(".text")
@@ -183,7 +185,16 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True) -> int:
         _sync_harness()
 
     sig_note = " (stripped Authenticode)" if stripped else ""
-    print(f"Patched {binary} (v{version}): {len(sites)} sites across {len(GROUP_SPECS)} groups{sig_note}")
+    if skipped:
+        print(f"WARNING: Degraded mode skipped {len(skipped)} cosmetic group(s):", file=sys.stderr)
+        for name, reason in skipped.items():
+            print(f"  - {name}: {reason}", file=sys.stderr)
+        print(
+            f"Patched {binary} (v{version}): {len(sites)} sites across "
+            f"{len(applied_groups)}/{len(GROUP_SPECS)} groups (degraded; skipped {len(skipped)} cosmetic){sig_note}"
+        )
+    else:
+        print(f"Patched {binary} (v{version}): {len(sites)} sites across {len(GROUP_SPECS)} groups{sig_note}")
     return 0
 
 
@@ -220,10 +231,11 @@ def print_status(binary: pathlib.Path, verbose: bool = False) -> int:
     print(f"Backup : {backup} ({'present' if backup.is_file() else 'missing'})")
 
     for name, res in groups.items():
+        tier = GROUP_SPEC_MAP[name].tier if name in GROUP_SPEC_MAP else "core"
         if isinstance(res, Exception):
-            errors.append(f"{name}: {res}")
+            errors.append(f"{name} [{tier}]: {res}")
             if verbose:
-                print(f"  [ERR] {name}: {res}")
+                print(f"  [ERR] {name} [{tier}]: {res}")
             continue
         states = [site_state(data, s) for s in res]
         total += len(states)
@@ -235,7 +247,7 @@ def print_status(binary: pathlib.Path, verbose: bool = False) -> int:
         unknown_cnt += u
         if verbose:
             tag = "OK" if p == len(states) else ("STOCK" if st == len(states) else "MIXED")
-            print(f"  [{tag:5s}] {name:18s} {p}/{len(states)} patched")
+            print(f"  [{tag:5s}] {name:18s} [{tier:8s}] {p}/{len(states)} patched")
             for s, st_lbl in zip(res, states):
                 print(f"           - [{st_lbl:7s}] {s.name} @ {hex(s.va)} ({len(s.patched)}B)")
 
@@ -264,6 +276,11 @@ def main(description: str | None = None) -> int:
     ap.add_argument("--binary", type=pathlib.Path, default=None, help="Target antigravity-cli.exe path")
     ap.add_argument("--set-window", metavar="SPEC", help="Set AUTO_COMPACT_WINDOW in agy-neo.conf (e.g. 512K, 800K, 80%%)")
     ap.add_argument("--no-sync", action="store_true", help="Skip syncing skills, hook, and agy-neo.conf on --apply")
+    ap.add_argument(
+        "--allow-degraded",
+        action="store_true",
+        help="Apply core groups even if cosmetic TUI groups fail to resolve",
+    )
     ap.add_argument("-v", "--verbose", action="store_true", help="Print per-group and per-site status")
     args = ap.parse_args()
 
@@ -274,7 +291,7 @@ def main(description: str | None = None) -> int:
 
     binary = args.binary or resolve_default_binary()
     if args.apply:
-        return apply_patch(binary, sync_harness=not args.no_sync)
+        return apply_patch(binary, sync_harness=not args.no_sync, allow_degraded=args.allow_degraded)
     if args.revert:
         return revert_patch(binary)
     return print_status(binary, verbose=args.verbose)

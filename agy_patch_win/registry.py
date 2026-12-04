@@ -44,6 +44,8 @@ class GroupSpec(NamedTuple):
     required: tuple[str, ...]
     any_of: tuple[tuple[str | tuple[str, ...], ...], ...]
     resolve: Callable[[bytes | bytearray, PEInfo, dict[str, tuple[int, int]], str, bool], tuple[PatchSite, ...]]
+    tier: str = "core"  # "core" | "cosmetic"
+    depends_on: tuple[str, ...] = ()
 
 
 GROUP_SPECS: tuple[GroupSpec, ...] = (
@@ -102,6 +104,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_palette_and_typography_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="color-scheme",
@@ -115,6 +118,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_color_scheme_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("palette-typography",),
     ),
     GroupSpec(
         name="code-theme",
@@ -130,12 +135,15 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_code_theme_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("palette-typography",),
     ),
     GroupSpec(
         name="command-elbow",
         required=("renderCommandOutput", "renderStyledLines", "renderOutputLines"),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_command_elbow_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="spinner",
@@ -159,12 +167,15 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_spinner_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="pending-verbs",
         required=("activityCandidate", "refreshActivityLabel", "halloweenPaint"),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_verb_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("spinner",),
     ),
     GroupSpec(
         name="pending-line",
@@ -187,6 +198,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_elapsed_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("spinner",),
     ),
     GroupSpec(
         name="tool-marks",
@@ -205,12 +218,15 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_tool_mark_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("spinner",),
     ),
     GroupSpec(
         name="thought-grouping",
         required=("canUpgradeTrailingThought", "findLastToolGroup", "canMergeConsecutiveThoughts", "isThoughtOnlyGroup"),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_thought_grouping_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="cot-rendering",
@@ -226,6 +242,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_cot_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("spinner",),
     ),
     GroupSpec(
         name="live-thinking",
@@ -242,6 +260,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_live_thinking_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="thought-block",
@@ -260,6 +279,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_thought_block_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("cot-rendering",),
     ),
     GroupSpec(
         name="work-efficiently",
@@ -304,6 +325,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         required=("BannerWithInfo",),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_tui_brand_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="prompt",
@@ -314,6 +336,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
 )
 
 GROUP_REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {spec.name: spec.required for spec in GROUP_SPECS}
+GROUP_SPEC_MAP: dict[str, GroupSpec] = {spec.name: spec for spec in GROUP_SPECS}
 
 
 def resolve_site_groups(
@@ -337,14 +360,61 @@ def resolve_site_groups(
     return out
 
 
+def plan_patch_groups(
+    groups: dict[str, tuple[PatchSite, ...] | Exception],
+    *,
+    allow_degraded: bool = False,
+) -> tuple[tuple[PatchSite, ...], tuple[str, ...], dict[str, str]]:
+    """Build an apply plan honoring `core`/`cosmetic` tiers and inter-group dependencies.
+
+    Returns `(sites, applied_group_names, skipped_cosmetic_reasons)`.
+    `core` group failures always raise even when `allow_degraded=True`.
+    """
+    sites: list[PatchSite] = []
+    applied: set[str] = set()
+    applied_order: list[str] = []
+    skipped: dict[str, str] = {}
+
+    for spec in GROUP_SPECS:
+        missing_dep = next((dep for dep in spec.depends_on if dep not in applied), None)
+        res = groups.get(spec.name)
+        err: Exception | None = None
+        if missing_dep is not None:
+            err = RuntimeError(f"{spec.name}: skipped because dependency `{missing_dep}` failed")
+        elif res is None:
+            err = RuntimeError(f"{spec.name}: missing resolver output")
+        elif isinstance(res, Exception):
+            err = res
+
+        if err is not None:
+            if spec.tier == "core" or not allow_degraded:
+                raise err
+            skipped[spec.name] = str(err)
+            continue
+
+        assert not isinstance(res, Exception) and res is not None
+        sites.extend(res)
+        applied.add(spec.name)
+        applied_order.append(spec.name)
+
+    return tuple(sites), tuple(applied_order), skipped
+
+
+def resolve_patch_plan(
+    data: bytes | bytearray,
+    version: str,
+    strict: bool = False,
+    *,
+    allow_degraded: bool = False,
+) -> tuple[tuple[PatchSite, ...], tuple[str, ...], dict[str, str]]:
+    """Resolve all patch groups and plan application (optionally skipping broken cosmetic groups)."""
+    groups = resolve_site_groups(data, version, strict)
+    return plan_patch_groups(groups, allow_degraded=allow_degraded)
+
+
 def resolve_patch_sites(
     data: bytes | bytearray, version: str, strict: bool = False
 ) -> tuple[PatchSite, ...]:
     """Resolve all 22 patch groups in apply order, raising the first failure if any."""
-    groups = resolve_site_groups(data, version, strict)
-    sites: list[PatchSite] = []
-    for result in groups.values():
-        if isinstance(result, Exception):
-            raise result
-        sites.extend(result)
-    return tuple(sites)
+    sites, _, _ = resolve_patch_plan(data, version, strict, allow_degraded=False)
+    return sites

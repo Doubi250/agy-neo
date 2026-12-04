@@ -286,6 +286,14 @@ def go_struct_type(
     return desc, sz, ptrb, fields
 
 
+def go_struct_field_offsets(
+    data: bytes | bytearray, pe: PEInfo, star_name: str
+) -> tuple[int, dict[str, int]]:
+    """Return `(size, {field_name: byte_offset})` for Go `abi.StructType` `star_name`."""
+    _, size, _, fields = go_struct_type(data, pe, star_name)
+    return size, {name: byte_off for _, name, _, _, byte_off in fields}
+
+
 def strip_authenticode_and_checksum(buf: bytearray, pe: PEInfo) -> bool:
     """Clear Authenticode Certificate Table and PE OptionalHeader CheckSum after patching."""
     changed = False

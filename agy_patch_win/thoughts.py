@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import struct
 
-from .pe import PEInfo
+from .pe import PEInfo, go_struct_field_offsets
 from .pending import _gemini_fill
 from .x64 import (
     PatchSite,
@@ -150,6 +150,12 @@ def _resolve_cot_sites(
     data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
 ) -> tuple[PatchSite, ...]:
     """Sites #9-#11 & #23: `∴ Thought...`, flush-left Faint+Italic CoT paragraphs, and `\\n\\n` collapse."""
+    style_size, style_fields = go_struct_field_offsets(data, pe, "*lipgloss.Style")
+    if style_size % 8 != 0:
+        raise RuntimeError(f"Unexpected non-qword lipgloss.Style size {style_size}")
+    style_qwords = style_size // 8
+    props_off = style_fields["props"]
+    attrs_off = style_fields["attrs"]
     _, _, at, _ = _gemini_fill(pe, funcs)
     nl3_va = at[b"\n\n\n"]
     sc = funcs["stepContent"]
@@ -163,7 +169,7 @@ def _resolve_cot_sites(
     c9_core = (
         b"\x48\x89\xe7"
         + b"\x48\x8d\xb4\x24" + struct.pack("<I", src9)
-        + b"\xb9\x51\x00\x00\x00"
+        + b"\xb9" + struct.pack("<I", style_qwords)
         + b"\xf3\x48\xa5"
         + b"\x66\xc7\x40\x01\x88\xb4"
     )
@@ -187,13 +193,23 @@ def _resolve_cot_sites(
         data, pe, funcs, cat + 5, tbr[1], b"\x48\x89\xe2\x4c\x8d\x84\x24", "thoughtBodyRows Site 11"
     )
     c11_room = c11_end - c11_start
+    set_props = (
+        b"\x48\xc7\x04\x24\x22\x00\x00\x00"
+        if props_off == 0
+        else bytes([0x48, 0xC7, 0x44, 0x24, props_off]) + struct.pack("<I", 0x22)
+    )
+    set_attrs = (
+        b"\x48\xc7\x04\x24\x22\x00\x00\x00"
+        if attrs_off == 0
+        else bytes([0x48, 0xC7, 0x44, 0x24, attrs_off]) + struct.pack("<I", 0x22)
+    )
     c11_core = (
         b"\x48\x89\xe7"
         + b"\x48\x8d\xb4\x24" + struct.pack("<I", src11)
-        + b"\xb9\x51\x00\x00\x00"
+        + b"\xb9" + struct.pack("<I", style_qwords)
         + b"\xf3\x48\xa5"
-        + b"\x48\xc7\x04\x24\x22\x00\x00\x00"
-        + b"\x48\xc7\x44\x24\x38\x22\x00\x00\x00"
+        + set_props
+        + set_attrs
     )
     if len(c11_core) > c11_room:
         raise RuntimeError(f"thoughtBodyRows Site 11 ({len(c11_core)}B) exceeds {c11_room}B")
