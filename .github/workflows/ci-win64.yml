@@ -17,16 +17,22 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: Install optional P3 semantic disassembler (iced-x86)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --only-binary=:all: iced-x86
+
       - name: Compile-check Windows Python modules
         shell: pwsh
         run: |
-          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py
+          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py auto_heal_claude.py
 
       - name: Run non-binary hook, sync, and consult_gemini IPC checks
         shell: pwsh
         run: |
           python -X utf8 probe_agy_win.py --guards-only
           python -X utf8 sync_upstream.py --self-test
+          python -X utf8 auto_heal_claude.py --self-test
           python -X utf8 -c @'
           import json, subprocess, sys
           msgs = [

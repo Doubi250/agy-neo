@@ -20,6 +20,11 @@ from typing import Any
 
 import probe_agy_win as probe_agy
 from agy_patch_win import prompt_templates
+from agy_patch_win.disasm import (
+    HAS_ICED_X86,
+    build_va_to_symbol_map,
+    format_annotated_disassembly,
+)
 from agy_patch_win.ops import detect_binary_version, resolve_default_binary
 from agy_patch_win.pe import PEInfo, PESection, parse_pe
 from agy_patch_win.registry import GROUP_SPECS, resolve_patch_sites, resolve_site_groups
@@ -560,8 +565,11 @@ def disassemble_failed_groups(
     max_symbols_per_group: int = 2,
     max_lines: int = 50,
     objdump_path: str | None = None,
+    prefer_iced: bool = True,
 ) -> list[dict[str, Any]]:
-    """Extract bounded Intel x86-64 disassembly (or hex preview fallback) for failing patch groups."""
+    """Extract bounded Intel x86-64 disassembly (iced-x86 annotated -> objdump -> hex) for failing groups."""
+    use_iced = bool(prefer_iced and HAS_ICED_X86)
+    sym_map = build_va_to_symbol_map(raw, pe) if use_iced else {}
     od = objdump_path if objdump_path is not None else _find_objdump()
     spec_map = {s.name: s for s in GROUP_SPECS}
     diagnostics: list[dict[str, Any]] = []
@@ -581,7 +589,15 @@ def disassemble_failed_groups(
             va_s, va_e = pe.off_to_va(s_off), pe.off_to_va(e_off)
             tool = "hex_fallback"
             snippet = ""
-            if od and binary is not None and binary.is_file():
+            if use_iced:
+                try:
+                    snippet = format_annotated_disassembly(
+                        raw, pe, (s_off, e_off), max_lines=max_lines, sym_map=sym_map
+                    )
+                    tool = "iced-x86"
+                except Exception:
+                    snippet = ""
+            if not snippet and od and binary is not None and binary.is_file():
                 res = subprocess.run(
                     [
                         od,
@@ -912,10 +928,46 @@ GROUP_SPECS = (
             {"isMonitorEnabled": (0x100, 0x130)},
             {"tool-monitors": "isMonitorEnabled: simulated failure"},
             objdump_path="",
+            prefer_iced=False,
         )
         assert len(diag_ok) == 1 and diag_ok[0]["tier"] == "core"
         sym0 = diag_ok[0]["symbols"][0]
         assert sym0["tool"] == "hex_fallback" and sym0["va_start"] == hex(base_va + 0x100), sym0
+
+        if HAS_ICED_X86:
+            rdata_sec = PESection(".rdata", base_va, 0x1000, 0, 0x1000)
+            text_sec = PESection(".text", base_va + 0x1000, 0x1000, 0x1000, 0x1000)
+            pe_iced = PEInfo(
+                image_base=0x140000000,
+                opt_off=0,
+                cert_dir_off=0,
+                cert_dir_size=0,
+                checksum_off=0,
+                sections={".rdata": rdata_sec, ".text": text_sec},
+                section_list=(rdata_sec, text_sec),
+                pclntab_off=0,
+                pclntab_va=0,
+                nfunc=0,
+                text_va=text_sec.va,
+                funcname_base=0,
+                functab_base=0,
+                noptrbss_lo=0,
+                noptrbss_hi=0,
+                types_va=0,
+                etypes_va=0,
+            )
+            sample_code = bytes.fromhex("4883ec20488d05") + (-0x100B).to_bytes(4, "little", signed=True) + b"\xc3"
+            buf[0x1100 : 0x1100 + len(sample_code)] = sample_code
+            iced_diag = disassemble_failed_groups(
+                None,
+                buf,
+                pe_iced,
+                {"isMonitorEnabled": (0x1100, 0x1100 + len(sample_code))},
+                {"tool-monitors": "isMonitorEnabled: simulated"},
+            )
+            assert iced_diag[0]["symbols"][0]["tool"] == "iced-x86"
+            assert "sub rsp,20h" in iced_diag[0]["symbols"][0]["snippet"]
+            assert "rdata=" in iced_diag[0]["symbols"][0]["snippet"]
 
         diag_missing = disassemble_failed_groups(
             None,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 
+from . import disasm
 from .pe import PEInfo
 from .x64 import (
     PatchSite,
@@ -19,8 +20,33 @@ from .x64 import (
 IDLE_REFRESH_NS = 15_000_000_000  # 15s in nanoseconds (0x37e11d600)
 
 
-def _extract_runner_offset(data: bytes | bytearray, t_bounds: tuple[int, int]) -> int:
+def _extract_runner_offset(data: bytes | bytearray, t_bounds: tuple[int, int], pe: PEInfo | None = None) -> int:
     """Extract `*StatusLineRunner` field offset inside `*store.Manager` from `triggerStatusLineUpdate`."""
+    if disasm.HAS_ICED_X86 and pe is not None:
+        win = (t_bounds[0], min(t_bounds[1], t_bounds[0] + 0x100))
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, win) if not disasm.is_nop_insn(insn)]
+        for i, (_, insn) in enumerate(non_nop):
+            if (
+                insn.mnemonic == disasm.Mnemonic.MOV
+                and insn.op0_kind == disasm.OpKind.REGISTER
+                and insn.op0_register in disasm.GPR64_REGS
+                and insn.op1_kind == disasm.OpKind.MEMORY
+                and insn.memory_base in disasm.GPR64_REGS
+                and insn.memory_base not in (disasm.Register.RSP, disasm.Register.RIP)
+            ):
+                disp = struct.unpack("<q", struct.pack("<Q", insn.memory_displacement))[0]
+                if 0x200 <= disp <= 0x2000:
+                    dst = insn.op0_register
+                    for _, nxt in non_nop[i + 1 : i + 12]:
+                        if (
+                            nxt.mnemonic == disasm.Mnemonic.TEST
+                            and nxt.op0_kind == disasm.OpKind.REGISTER
+                            and nxt.op1_kind == disasm.OpKind.REGISTER
+                            and nxt.op0_register == dst
+                            and nxt.op1_register == dst
+                        ):
+                            return disp
+        raise RuntimeError("triggerStatusLineUpdate: could not locate runner offset via iced-x86")
     # Look for `mov rsi, QWORD PTR [rdx+disp32]` (`48 8b b2 <imm32>`) before `test rsi, rsi`
     for off in range(t_bounds[0], min(t_bounds[1], t_bounds[0] + 0x100)):
         if data[off : off + 3] == b"\x48\x8b\xb2":
@@ -34,6 +60,33 @@ def _extract_lastrun_offsets(
     data: bytes | bytearray, pe: PEInfo, r_bounds: tuple[int, int], time_since_va: int
 ) -> tuple[int, int, int]:
     """Extract `lastRun time.Time` `(wall_off, ext_off, loc_off)` from `StatusLineRunner.Run`."""
+    if disasm.HAS_ICED_X86:
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, r_bounds) if not disasm.is_nop_insn(insn)]
+        call_indices = [
+            i
+            for i, (_, insn) in enumerate(non_nop)
+            if insn.mnemonic == disasm.Mnemonic.CALL
+            and insn.op0_kind == disasm.OpKind.NEAR_BRANCH64
+            and insn.near_branch_target == time_since_va
+        ]
+        if len(call_indices) != 1:
+            raise RuntimeError(f"StatusLineRunner.Run: expected 1 time.Since call, found {len(call_indices)}")
+        ci = call_indices[0]
+        found: dict[int, int] = {}
+        for _, insn in reversed(non_nop[max(0, ci - 6) : ci]):
+            if (
+                insn.mnemonic == disasm.Mnemonic.MOV
+                and insn.op0_kind == disasm.OpKind.REGISTER
+                and insn.op0_register in (disasm.Register.RAX, disasm.Register.RBX, disasm.Register.RCX)
+                and insn.op1_kind == disasm.OpKind.MEMORY
+                and insn.memory_base in disasm.GPR64_REGS
+            ):
+                disp = struct.unpack("<q", struct.pack("<Q", insn.memory_displacement))[0]
+                if 0 <= disp < 0x100 and insn.op0_register not in found:
+                    found[insn.op0_register] = disp
+        if all(r in found for r in (disasm.Register.RAX, disasm.Register.RBX, disasm.Register.RCX)):
+            return found[disasm.Register.RAX], found[disasm.Register.RBX], found[disasm.Register.RCX]
+        raise RuntimeError("StatusLineRunner.Run: unexpected time.Time load sequence before time.Since (iced-x86)")
     calls = find_calls_to(data, pe, r_bounds, time_since_va)
     if len(calls) != 1:
         raise RuntimeError(f"StatusLineRunner.Run: expected 1 time.Since call, found {len(calls)}")
@@ -60,25 +113,57 @@ def _resolve_statusline_refresh_sites(
     trigger_va = pe.off_to_va(t_bounds[0])
     time_since_va = pe.off_to_va(funcs["timeSince"][0])
 
-    runner_off = _extract_runner_offset(data, t_bounds)
+    runner_off = _extract_runner_offset(data, t_bounds, pe=pe)
     wall_off, ext_off, loc_off = _extract_lastrun_offsets(data, pe, r_bounds, time_since_va)
 
-    # Locate the duplicate select case pair: `call rax` (ff d0) + `mov rax, [rsp+disp32]` (8B)
-    # + `call <getter>` (5B) + `mov rax, [rax+disp32]` (7B; 0x1d8 in 1.5.22, 0x1e0 in 1.5.23)
-    # + `test rax, rax` (3B)
-    prefix = b"\xff\xd0\x48\x8b\x84\x24"
-    hits = []
-    for p in find_all(data, prefix, u_bounds):
-        o = p + 15
-        if (
-            o + 10 <= u_bounds[1]
-            and data[p + 10] == 0xE8
-            and data[o : o + 3] == b"\x48\x8b\x80"
-            and data[o + 7 : o + 10] == b"\x48\x85\xc0"
-        ):
-            field_disp = struct.unpack_from("<I", data, o + 3)[0]
-            if 0 < field_disp < 0x1000 and field_disp % 8 == 0:
-                hits.append(o)
+    # Locate the duplicate select case pair: `call reg` + `mov regA, [rsp+disp32]`
+    # + `call <getter>` + `mov regB, [regA+disp32]` (0x1d8 in 1.5.22, 0x1e0 in 1.5.23) + `test regB, regB`
+    hits: list[int] = []
+    if disasm.HAS_ICED_X86:
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, u_bounds) if not disasm.is_nop_insn(insn)]
+        for i in range(len(non_nop) - 4):
+            _, ins0 = non_nop[i]
+            _, ins1 = non_nop[i + 1]
+            _, ins2 = non_nop[i + 2]
+            off3, ins3 = non_nop[i + 3]
+            _, ins4 = non_nop[i + 4]
+            if (
+                ins0.mnemonic == disasm.Mnemonic.CALL
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins1.mnemonic == disasm.Mnemonic.MOV
+                and ins1.op0_kind == disasm.OpKind.REGISTER
+                and ins1.op0_register in disasm.GPR64_REGS
+                and ins1.op1_kind == disasm.OpKind.MEMORY
+                and ins1.memory_base == disasm.Register.RSP
+                and ins2.mnemonic == disasm.Mnemonic.CALL
+                and ins2.op0_kind == disasm.OpKind.NEAR_BRANCH64
+                and ins3.mnemonic == disasm.Mnemonic.MOV
+                and ins3.op0_kind == disasm.OpKind.REGISTER
+                and ins3.op0_register in disasm.GPR64_REGS
+                and ins3.op1_kind == disasm.OpKind.MEMORY
+                and ins3.memory_base == ins1.op0_register
+                and ins4.mnemonic == disasm.Mnemonic.TEST
+                and ins4.op0_kind == disasm.OpKind.REGISTER
+                and ins4.op1_kind == disasm.OpKind.REGISTER
+                and ins4.op0_register == ins3.op0_register
+                and ins4.op1_register == ins3.op0_register
+            ):
+                field_disp = struct.unpack("<q", struct.pack("<Q", ins3.memory_displacement))[0]
+                if 0 < field_disp < 0x1000 and field_disp % 8 == 0:
+                    hits.append(off3)
+    else:
+        prefix = b"\xff\xd0\x48\x8b\x84\x24"
+        for p in find_all(data, prefix, u_bounds):
+            o = p + 15
+            if (
+                o + 10 <= u_bounds[1]
+                and data[p + 10] == 0xE8
+                and data[o : o + 3] == b"\x48\x8b\x80"
+                and data[o + 7 : o + 10] == b"\x48\x85\xc0"
+            ):
+                field_disp = struct.unpack_from("<I", data, o + 3)[0]
+                if 0 < field_disp < 0x1000 and field_disp % 8 == 0:
+                    hits.append(o)
     blk2_off = None
     if len(hits) == 2 and 70 <= hits[1] - hits[0] <= 120:
         if data[hits[0] + 3 : hits[0] + 7] != data[hits[1] + 3 : hits[1] + 7]:

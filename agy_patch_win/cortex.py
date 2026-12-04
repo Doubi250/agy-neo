@@ -6,7 +6,7 @@ import struct
 
 from agy_patch.cortex import DEFAULT_AUTO_COMPACT_SPEC
 
-from . import prompt_templates
+from . import disasm, prompt_templates
 
 from .pe import PEInfo
 from .x64 import (
@@ -56,20 +56,79 @@ def _resolve_context_window_sites(
     sites: list[PatchSite] = []
 
     # #7a. utils.GetCheckpointConfig -> bypass min(threshold, 0x3e800) ceiling
-    #   cmp edx, 0x3e800 (81 fa 00 e8 03 00) ; mov esi, 0x3e800 (be 00 e8 03 00) ; cmovb esi, edx (0f 42 f2)
+    #   cmp src32, 0x3e800 ; mov dst32, 0x3e800 ; cmovb dst32, src32 -> mov dst32, src32; nop*...
     gc_bounds = funcs["GetCheckpointConfig"]
-    s7a_stock = bytes.fromhex("81fa00e80300be00e803000f42f2")
-    s7a_patched = bytes.fromhex("89d6") + nops(len(s7a_stock) - 2)
-    stock_hits = find_all(data, s7a_stock, gc_bounds)
-    if len(stock_hits) == 1:
-        s7a_off = stock_hits[0]
-    else:
-        patched_hits = [
-            o for o in find_all(data, s7a_patched, gc_bounds) if data[o + len(s7a_patched) : o + len(s7a_patched) + 3] == b"\x89\x74\x24"
+    s7a_stock: bytes | None = None
+    s7a_patched: bytes | None = None
+    if disasm.HAS_ICED_X86:
+        gc_non_nop = [
+            (off, insn) for off, insn in disasm.decode_function(data, pe, gc_bounds) if not disasm.is_nop_insn(insn)
         ]
-        if len(patched_hits) != 1:
-            raise RuntimeError(f"GetCheckpointConfig: expected 1 256K clamp site, found stock={len(stock_hits)} patched={len(patched_hits)}")
-        s7a_off = patched_hits[0]
+        sem_hits: list[tuple[int, int, int, int]] = []
+        for i in range(len(gc_non_nop) - 2):
+            off0, ins0 = gc_non_nop[i]
+            _, ins1 = gc_non_nop[i + 1]
+            off2, ins2 = gc_non_nop[i + 2]
+            if (
+                ins0.mnemonic == disasm.Mnemonic.CMP
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins0.op0_register in disasm.GPR32_REGS
+                and disasm.is_imm_op(ins0.op1_kind)
+                and int(ins0.immediate(1)) == 0x3E800
+                and ins1.mnemonic == disasm.Mnemonic.MOV
+                and ins1.op0_kind == disasm.OpKind.REGISTER
+                and ins1.op0_register in disasm.GPR32_REGS
+                and disasm.is_imm_op(ins1.op1_kind)
+                and int(ins1.immediate(1)) == 0x3E800
+                and ins2.mnemonic == disasm.Mnemonic.CMOVB
+                and ins2.op0_kind == disasm.OpKind.REGISTER
+                and ins2.op1_kind == disasm.OpKind.REGISTER
+                and ins2.op0_register == ins1.op0_register
+                and ins2.op1_register == ins0.op0_register
+            ):
+                span = (off2 + len(ins2)) - off0
+                sem_hits.append((off0, span, ins1.op0_register, ins0.op0_register))
+        if len(sem_hits) == 1:
+            s7a_off, span, dst32, src32 = sem_hits[0]
+            s7a_stock = bytes(data[s7a_off : s7a_off + span])
+            mov_bytes = disasm.encode_mov_r32_r32(dst32, src32, pe.off_to_va(s7a_off))
+            s7a_patched = mov_bytes + nops(span - len(mov_bytes))
+        else:
+            patched_hits = []
+            for i in range(len(gc_non_nop) - 1):
+                off0, ins0 = gc_non_nop[i]
+                off1, ins1 = gc_non_nop[i + 1]
+                if (
+                    ins0.mnemonic == disasm.Mnemonic.MOV
+                    and ins0.op0_kind == disasm.OpKind.REGISTER
+                    and ins0.op1_kind == disasm.OpKind.REGISTER
+                    and ins0.op0_register in disasm.GPR32_REGS
+                    and ins0.op1_register in disasm.GPR32_REGS
+                    and off1 - (off0 + len(ins0)) >= 10
+                    and ins1.mnemonic == disasm.Mnemonic.MOV
+                    and ins1.op1_register == ins0.op0_register
+                    and ins1.memory_base == disasm.Register.RSP
+                ):
+                    patched_hits.append((off0, off1 - off0))
+            if len(patched_hits) != 1:
+                raise RuntimeError(
+                    f"GetCheckpointConfig: expected 1 256K clamp site, found stock={len(sem_hits)} patched={len(patched_hits)}"
+                )
+            s7a_off, span = patched_hits[0]
+            s7a_patched = bytes(data[s7a_off : s7a_off + span])
+    else:
+        s7a_stock = bytes.fromhex("81fa00e80300be00e803000f42f2")
+        s7a_patched = bytes.fromhex("89d6") + nops(len(s7a_stock) - 2)
+        stock_hits = find_all(data, s7a_stock, gc_bounds)
+        if len(stock_hits) == 1:
+            s7a_off = stock_hits[0]
+        else:
+            patched_hits = [
+                o for o in find_all(data, s7a_patched, gc_bounds) if data[o + len(s7a_patched) : o + len(s7a_patched) + 3] == b"\x89\x74\x24"
+            ]
+            if len(patched_hits) != 1:
+                raise RuntimeError(f"GetCheckpointConfig: expected 1 256K clamp site, found stock={len(stock_hits)} patched={len(patched_hits)}")
+            s7a_off = patched_hits[0]
     sites.append(
         PatchSite(
             "context-window",
@@ -123,26 +182,68 @@ def _resolve_context_window_sites(
 
     # #7c. TrajectoryChatConverter.getMaxTokensForStep -> bypass 0x8 / 0x13 64K clamp
     gm_bounds = funcs["getMaxTokensForStep"]
-    s7c_stock_prefix = bytes.fromhex("83f808740583f81375")
-    gm_hits = find_all(data, s7c_stock_prefix, gm_bounds)
-    if len(gm_hits) == 1:
-        s7c_off = gm_hits[0]
-        rel = struct.unpack_from("<b", data, s7c_off + 9)[0]
-        target_off = s7c_off + 10 + rel
-        s7c_orig = bytes(data[s7c_off : s7c_off + 10])
-        s7c_patched = encode_jmp_rel8(pe.off_to_va(s7c_off), pe.off_to_va(target_off)) + nops(8)
-    else:
-        # Idempotent detection: `eb <rel8> + 8*NOP` right after `nop` (`90`) before `mov rcx, [rsp+...]`
-        id_hits = [
-            o
-            for o in range(gm_bounds[0], gm_bounds[1] - 10)
-            if data[o] == 0xEB and data[o + 2 : o + 10] == nops(8) and data[o - 1] == 0x90
+    s7c_orig: bytes | None = None
+    if disasm.HAS_ICED_X86:
+        gm_non_nop = [
+            (off, insn) for off, insn in disasm.decode_function(data, pe, gm_bounds) if not disasm.is_nop_insn(insn)
         ]
-        if len(id_hits) != 1:
-            raise RuntimeError(f"Site 7c: expected 1 match, found stock={len(gm_hits)} patched={len(id_hits)}")
-        s7c_off = id_hits[0]
-        s7c_patched = bytes(data[s7c_off : s7c_off + 10])
-        s7c_orig = None
+        gm_sem: list[tuple[int, int, int]] = []
+        for i in range(len(gm_non_nop) - 3):
+            off0, ins0 = gm_non_nop[i]
+            _, ins1 = gm_non_nop[i + 1]
+            _, ins2 = gm_non_nop[i + 2]
+            off3, ins3 = gm_non_nop[i + 3]
+            if (
+                ins0.mnemonic == disasm.Mnemonic.CMP
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins0.op0_register in disasm.GPR32_REGS
+                and disasm.is_imm_op(ins0.op1_kind)
+                and int(ins0.immediate(1)) == 0x8
+                and ins1.mnemonic == disasm.Mnemonic.JE
+                and ins2.mnemonic == disasm.Mnemonic.CMP
+                and ins2.op0_kind == disasm.OpKind.REGISTER
+                and ins2.op0_register == ins0.op0_register
+                and disasm.is_imm_op(ins2.op1_kind)
+                and int(ins2.immediate(1)) == 0x13
+                and ins3.mnemonic == disasm.Mnemonic.JNE
+            ):
+                span = (off3 + len(ins3)) - off0
+                gm_sem.append((off0, span, ins3.near_branch_target))
+        if len(gm_sem) == 1:
+            s7c_off, span, target_va = gm_sem[0]
+            s7c_orig = bytes(data[s7c_off : s7c_off + span])
+            s7c_patched = encode_jmp_rel8(pe.off_to_va(s7c_off), target_va) + nops(span - 2)
+        else:
+            id_hits = [
+                o
+                for o in range(gm_bounds[0], gm_bounds[1] - 10)
+                if data[o] == 0xEB and data[o + 2 : o + 10] == nops(8) and data[o - 1] == 0x90
+            ]
+            if len(id_hits) != 1:
+                raise RuntimeError(f"Site 7c: expected 1 match, found stock={len(gm_sem)} patched={len(id_hits)}")
+            s7c_off = id_hits[0]
+            s7c_patched = bytes(data[s7c_off : s7c_off + 10])
+    else:
+        s7c_stock_prefix = bytes.fromhex("83f808740583f81375")
+        gm_hits = find_all(data, s7c_stock_prefix, gm_bounds)
+        if len(gm_hits) == 1:
+            s7c_off = gm_hits[0]
+            rel = struct.unpack_from("<b", data, s7c_off + 9)[0]
+            target_off = s7c_off + 10 + rel
+            s7c_orig = bytes(data[s7c_off : s7c_off + 10])
+            s7c_patched = encode_jmp_rel8(pe.off_to_va(s7c_off), pe.off_to_va(target_off)) + nops(8)
+        else:
+            # Idempotent detection: `eb <rel8> + 8*NOP` right after `nop` (`90`) before `mov rcx, [rsp+...]`
+            id_hits = [
+                o
+                for o in range(gm_bounds[0], gm_bounds[1] - 10)
+                if data[o] == 0xEB and data[o + 2 : o + 10] == nops(8) and data[o - 1] == 0x90
+            ]
+            if len(id_hits) != 1:
+                raise RuntimeError(f"Site 7c: expected 1 match, found stock={len(gm_hits)} patched={len(id_hits)}")
+            s7c_off = id_hits[0]
+            s7c_patched = bytes(data[s7c_off : s7c_off + 10])
+            s7c_orig = None
     sites.append(
         PatchSite(
             "context-window",
@@ -156,23 +257,56 @@ def _resolve_context_window_sites(
 
     # #7d. serializers.DefaultSerializer.stepToMessage -> zero limit for STEP_TYPE_USER_INPUT (0xe)
     sm_bounds = funcs["stepToMessage"]
-    s7d_anchor = find_unique_anchor(
-        data,
-        sm_bounds,
-        bytes.fromhex("83fa0e750a"),  # cmp edx, 0xe; jne +0xa
-        "Site 7d (stepToMessage cmp edx, 0xe)",
-    )
-    s7d_off = s7d_anchor + 5
-    if data[s7d_off + 8] != 0xEB:
-        raise RuntimeError("Site 7d: unexpected control flow after cmp edx, 0xe")
-    s7d_patched = bytes.fromhex("31ff") + nops(6)  # xor edi, edi; nop * 6
+    if disasm.HAS_ICED_X86:
+        sm_non_nop = [
+            (off, insn) for off, insn in disasm.decode_function(data, pe, sm_bounds) if not disasm.is_nop_insn(insn)
+        ]
+        sm_sem: list[tuple[int, int, int]] = []
+        for i in range(len(sm_non_nop) - 3):
+            _, ins0 = sm_non_nop[i]
+            _, ins1 = sm_non_nop[i + 1]
+            off2, ins2 = sm_non_nop[i + 2]
+            off3, ins3 = sm_non_nop[i + 3]
+            if (
+                ins0.mnemonic == disasm.Mnemonic.CMP
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins0.op0_register in disasm.GPR32_REGS
+                and disasm.is_imm_op(ins0.op1_kind)
+                and int(ins0.immediate(1)) == 0xE
+                and ins1.mnemonic == disasm.Mnemonic.JNE
+                and ins2.op0_kind == disasm.OpKind.REGISTER
+                and ins3.mnemonic == disasm.Mnemonic.JMP
+                and off3 - off2 >= 2
+            ):
+                dst_reg = ins2.op0_register
+                if dst_reg in disasm.GPR64_REGS:
+                    dst_reg = disasm.GPR32_REGS[disasm.GPR64_REGS.index(dst_reg)]
+                if dst_reg in disasm.GPR32_REGS:
+                    sm_sem.append((off2, off3 - off2, dst_reg))
+        if len(sm_sem) != 1:
+            raise RuntimeError(f"Site 7d (stepToMessage cmp r32, 0xe): expected 1 hit, found {len(sm_sem)}")
+        s7d_off, span, dst32 = sm_sem[0]
+        xor_bytes = disasm.encode_xor_r32_r32(dst32, pe.off_to_va(s7d_off))
+        s7d_patched = xor_bytes + nops(span - len(xor_bytes))
+    else:
+        s7d_anchor = find_unique_anchor(
+            data,
+            sm_bounds,
+            bytes.fromhex("83fa0e750a"),  # cmp edx, 0xe; jne +0xa
+            "Site 7d (stepToMessage cmp edx, 0xe)",
+        )
+        s7d_off = s7d_anchor + 5
+        span = 8
+        if data[s7d_off + 8] != 0xEB:
+            raise RuntimeError("Site 7d: unexpected control flow after cmp edx, 0xe")
+        s7d_patched = bytes.fromhex("31ff") + nops(6)  # xor edi, edi; nop * 6
     sites.append(
         PatchSite(
             "context-window",
             "DefaultSerializer.stepToMessage -> disable 64K USER_INPUT clamp",
             pe.off_to_va(s7d_off),
             s7d_off,
-            None if bytes(data[s7d_off : s7d_off + 8]) == s7d_patched else bytes(data[s7d_off : s7d_off + 8]),
+            None if bytes(data[s7d_off : s7d_off + len(s7d_patched)]) == s7d_patched else bytes(data[s7d_off : s7d_off + len(s7d_patched)]),
             s7d_patched,
         )
     )

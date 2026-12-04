@@ -5,6 +5,7 @@ from __future__ import annotations
 import struct
 from typing import NamedTuple
 
+from . import disasm
 from .pe import PEInfo
 
 NOP = b"\x90"
@@ -94,6 +95,8 @@ def find_calls_to(
     data: bytes | bytearray, pe: PEInfo, bounds: tuple[int, int], target_va: int
 ) -> list[int]:
     """Find file offsets of every 5-byte `E8 rel32` calling `target_va` inside `[lo, hi)`."""
+    if disasm.HAS_ICED_X86:
+        return disasm.find_calls_semantic(data, pe, bounds, target_va)
     lo, hi = bounds
     hits: list[int] = []
     pos = lo
@@ -125,8 +128,20 @@ def recoverable(data: bytes | bytearray, off: int, patched: bytes) -> bytes | No
     return None if cur == patched else cur
 
 
-def go_frame_size(data: bytes | bytearray, bounds: tuple[int, int]) -> int:
+def go_frame_size(data: bytes | bytearray, bounds: tuple[int, int], pe: PEInfo | None = None) -> int:
     """Return the `sub rsp, imm` frame allocation in bytes from a Go function prologue."""
+    if disasm.HAS_ICED_X86:
+        lo, hi = bounds[0], min(bounds[1], bounds[0] + 0x40)
+        start_va = pe.off_to_va(lo) if pe is not None else (0x140000000 + lo)
+        for insn in disasm.Decoder(64, bytes(data[lo:hi]), ip=start_va):
+            if (
+                insn.mnemonic == disasm.Mnemonic.SUB
+                and insn.op0_kind == disasm.OpKind.REGISTER
+                and insn.op0_register == disasm.Register.RSP
+                and disasm.is_imm_op(insn.op1_kind)
+            ):
+                return int(insn.immediate(1))
+        raise RuntimeError(f"Could not locate Go `sub rsp` prologue in {hex(bounds[0])}..{hex(bounds[1])}")
     lo, hi = bounds[0], min(bounds[1], bounds[0] + 0x40)
     idx8 = data.find(b"\x48\x83\xec", lo, hi)
     idx32 = data.find(b"\x48\x81\xec", lo, hi)
@@ -141,6 +156,8 @@ def find_rip_leas(
     data: bytes | bytearray, pe: PEInfo, bounds: tuple[int, int]
 ) -> list[tuple[int, int, int, int]]:
     """Find 7-byte RIP-relative `lea reg, [rip+disp32]` inside `bounds`, returning `(off, rex, modrm, target_va)`."""
+    if disasm.HAS_ICED_X86:
+        return disasm.find_rip_leas_semantic(data, pe, bounds)
     lo, hi = bounds
     hits: list[tuple[int, int, int, int]] = []
     for off in range(lo, hi - 6):

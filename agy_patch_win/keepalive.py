@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 
+from . import disasm
 from .pe import PEInfo, go_struct_type, go_type_descriptor
 from .x64 import (
     NOP,
@@ -22,13 +23,42 @@ from .x64 import (
 
 def _locate_gateway_guard(
     data: bytes | bytearray, pe: PEInfo, fn_bounds: tuple[int, int], set_role_va: int
-) -> tuple[int, bytes, bytes]:
-    """Find `test rcx, rcx; je skip_clear` (or already-patched `jmp skip_clear`) after setToolResultRoleToUser."""
+) -> tuple[int, bytes | None, bytes]:
+    """Find `test reg, reg; je skip_clear` (or already-patched `jmp skip_clear`) after setToolResultRoleToUser."""
     calls = find_calls_to(data, pe, fn_bounds, set_role_va)
     if len(calls) != 1:
         raise RuntimeError(f"gateway fn: expected 1 setToolResultRoleToUser call, found {len(calls)}")
     scan_lo = calls[0] + 5
     scan_hi = min(fn_bounds[1], scan_lo + 0x20)
+    if disasm.HAS_ICED_X86:
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, (scan_lo, scan_hi)) if not disasm.is_nop_insn(insn)]
+        for i in range(len(non_nop) - 1):
+            off0, ins0 = non_nop[i]
+            off1, ins1 = non_nop[i + 1]
+            if (
+                ins0.mnemonic == disasm.Mnemonic.TEST
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins0.op1_kind == disasm.OpKind.REGISTER
+                and ins0.op0_register == ins0.op1_register
+                and ins0.op0_register in disasm.GPR64_REGS
+                and ins1.mnemonic == disasm.Mnemonic.JE
+                and len(ins1) == 2
+                and off1 == off0 + len(ins0)
+            ):
+                next_va = pe.off_to_va(off1 + 2)
+                rel = ins1.near_branch_target - next_va
+                if 0x0A <= rel <= 0x45:
+                    span = len(ins0) + len(ins1)
+                    orig = bytes(data[off0 : off0 + span])
+                    patched = encode_jmp_rel8(pe.off_to_va(off0), ins1.near_branch_target) + nops(span - 2)
+                    return off0, orig, patched
+        for off0, ins0 in non_nop:
+            if ins0.mnemonic == disasm.Mnemonic.JMP and len(ins0) == 2 and data[off0 + 2 : off0 + 5] == nops(3):
+                next_va = pe.off_to_va(off0 + 2)
+                rel = ins0.near_branch_target - next_va
+                if 0x0D <= rel <= 0x48:
+                    return off0, None, bytes(data[off0 : off0 + 5])
+        raise RuntimeError("gateway fn: could not locate SessionId guard after setToolResultRoleToUser (iced-x86)")
     # Stock: `mov rcx, [rsp+disp32]` (8B) or `mov rcx, ...` then `48 85 c9 74 <disp8>` (5B)
     for off in range(scan_lo, scan_hi - 5):
         if data[off : off + 4] == b"\x48\x85\xc9\x74":
@@ -46,8 +76,33 @@ def _locate_gateway_guard(
     raise RuntimeError("gateway fn: could not locate SessionId guard after setToolResultRoleToUser")
 
 
-def _extract_placeholder_range(data: bytes | bytearray, bounds: tuple[int, int]) -> tuple[int, int]:
+def _extract_placeholder_range(
+    data: bytes | bytearray, bounds: tuple[int, int], pe: PEInfo | None = None
+) -> tuple[int, int]:
     """Extract placeholder model enum `(base, count)` from `gateway.buildResponseFromAdminModelList`."""
+    if disasm.HAS_ICED_X86 and pe is not None:
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, bounds) if not disasm.is_nop_insn(insn)]
+        hits_sem: list[int] = []
+        for i in range(len(non_nop) - 1):
+            _, ins0 = non_nop[i]
+            _, ins1 = non_nop[i + 1]
+            if (
+                ins0.mnemonic == disasm.Mnemonic.AND
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins0.op0_register in disasm.GPR32_REGS
+                and disasm.is_imm_op(ins0.op1_kind)
+                and int(ins0.immediate(1)) == 0x1F
+                and ins1.mnemonic == disasm.Mnemonic.ADD
+                and ins1.op0_kind == disasm.OpKind.REGISTER
+                and ins1.op0_register == ins0.op0_register
+                and disasm.is_imm_op(ins1.op1_kind)
+            ):
+                base_val = int(ins1.immediate(1))
+                if 0 < base_val <= 0xFFFF:
+                    hits_sem.append(base_val)
+        if len(hits_sem) != 1:
+            raise RuntimeError(f"buildResponseFromAdminModelList: expected 1 placeholder range, found {hits_sem}")
+        return hits_sem[0], 32
     # Pattern: `and eax/ecx, 0x1f` (83 e0 1f / 83 e1 1f) + `add eax/ecx, <imm32>` (81 c0/c1 <imm32>)
     hits: list[int] = []
     for off in range(bounds[0], bounds[1] - 10):
@@ -64,6 +119,35 @@ def _locate_halloween_globals(
     data: bytes | bytearray, pe: PEInfo, hi_bounds: tuple[int, int]
 ) -> tuple[list[int], int, int]:
     """Locate 2 dead `call <init_helper>` + adjacent `.noptrbss` stores in `halloween.init`."""
+    if disasm.HAS_ICED_X86:
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, hi_bounds) if not disasm.is_nop_insn(insn)]
+        slots_sem: list[tuple[int, int]] = []
+        for i in range(len(non_nop) - 1):
+            off0, ins0 = non_nop[i]
+            off1, ins1 = non_nop[i + 1]
+            is_stock_call = ins0.mnemonic == disasm.Mnemonic.CALL and len(ins0) == 5
+            is_patched_zero = (
+                ins0.mnemonic == disasm.Mnemonic.XOR
+                and ins0.op0_kind == disasm.OpKind.REGISTER
+                and ins0.op1_kind == disasm.OpKind.REGISTER
+                and ins0.op0_register == disasm.Register.EAX
+                and ins0.op1_register == disasm.Register.EAX
+                and off1 - off0 == 5
+            )
+            if (
+                (is_stock_call or is_patched_zero)
+                and ins1.mnemonic == disasm.Mnemonic.MOV
+                and ins1.op0_kind == disasm.OpKind.MEMORY
+                and ins1.memory_base == disasm.Register.RIP
+                and ins1.op1_kind == disasm.OpKind.REGISTER
+                and ins1.op1_register == disasm.Register.RAX
+            ):
+                gva = ins1.memory_displacement
+                if pe.noptrbss_lo <= gva < pe.noptrbss_hi:
+                    slots_sem.append((off0, gva))
+        if len(slots_sem) != 2 or slots_sem[1][1] != slots_sem[0][1] + 8:
+            raise RuntimeError(f"halloween.init: expected 2 adjacent noptrbss stores, found {slots_sem}")
+        return [slots_sem[0][0], slots_sem[1][0]], slots_sem[0][1], slots_sem[1][1]
     # Looking for: `call <helper>; mov [rip+disp -> noptrbss], rax` (`e8 <4B>; 48 89 05 <4B>`)
     # Or already patched: `xor eax, eax; nop*3; mov [rip+disp], rax` (`31 c0 90 90 90 48 89 05 <4B>`)
     slots: list[tuple[int, int]] = []
@@ -145,7 +229,7 @@ def _resolve_keepalive_sites(
     )
 
     # 2b. Placeholder model guard inside dead subagent_type block (sub_block_start + 8 .. jne_off - 4)
-    ph_base, ph_count = _extract_placeholder_range(data, funcs["buildResponseFromAdminModelList"])
+    ph_base, ph_count = _extract_placeholder_range(data, funcs["buildResponseFromAdminModelList"], pe=pe)
     # Find `maxPings <= 0` guard: `mov r8, [rsp+disp32]; (nop); test r8, r8; jle stop_locked`
     # bytes: `4c 8b 84 24 <4B> [66 90] 4d 85 c0 7e <1B>`
     max_pings_anchor = bytes.fromhex("4d85c07e")
