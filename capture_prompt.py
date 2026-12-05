@@ -13,8 +13,8 @@ An `.orig` binary is stock and goes to `templates/v<version>/stock/`, which git 
 text stays local. Any other binary is patched and goes to `.cache/system-prompt/v<version>/`:
 it is derived from `templates/` and goes stale.
 
-State goes to an isolated app data dir (`.capture-state` in this repo) that
-is deleted afterwards, so captures never appear in the CLI's conversation history.
+Each scenario gets a fresh temporary app data directory that is removed after capture,
+so captures never appear in the CLI's conversation history.
 The isolation also keeps the MCP schema cache writable; when that write fails,
 `agy` falls back to eager-loading every MCP tool, which misrepresents normal runs.
 """
@@ -30,6 +30,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 from typing import NamedTuple
 
@@ -40,8 +41,6 @@ DEFAULT_BINARY = HOME / ".local/bin/agy-bin"
 REPO = Path(__file__).resolve().parent
 STOCK_OUT = REPO / "templates"                  # templates/v<version>/stock/: what Google ships
 PATCHED_OUT = REPO / ".cache/system-prompt"     # regenerated on demand; never a source of truth
-# `--app_data_dir` is relative to ~/.gemini; the state lives in this repo, wherever it is.
-STATE_SUBDIR = os.path.relpath(REPO / ".capture-state", Path.home() / ".gemini")
 SECTION_RE = re.compile(r"^<([A-Za-z][\w ]*)>\n", re.M)
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 RULES_RE = re.compile(r"<RULE\[[^\]]*\]>.*</RULE\[[^\]]*\]>", re.S)
@@ -69,7 +68,7 @@ def run_scenario_with_path(
     extra_args: list[str],
     prompt: str,
     *,
-    state_subdir: str = STATE_SUBDIR,
+    state_subdir: str,
 ) -> tuple[str, dict]:
     """Run one `agy --print` turn against an isolated loopback recorder and return `(path, main_request)`."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
@@ -102,21 +101,17 @@ def run_scenario_with_path(
     return max(requests, key=lambda r: len(system_text(r[1])))
 
 
-def run_scenario(binary: Path, workspace: Path, extra_args: list[str], prompt: str) -> dict:
-    """Run one `agy --print` turn against the recorder and return the main request."""
-    return run_scenario_with_path(binary, workspace, extra_args, prompt)[1]
-
-
 def system_text(request: dict) -> str:
     return "".join(p.get("text", "") for p in request.get("systemInstruction", {}).get("parts", []))
 
 
-def normalize(text: str, workspace: Path) -> str:
+def normalize(text: str, workspace: Path, state_dir: Path) -> str:
     """Replace per-run values so captures diff cleanly across runs and versions."""
     # Longest first: macOS resolves /tmp to /private/tmp, which contains the shorter form.
-    for path in sorted({str(workspace), str(workspace.resolve())}, key=len, reverse=True):
-        text = text.replace(path, "<workspace>")
-    text = text.replace(str(HOME / ".gemini" / STATE_SUBDIR), "<appDataDir>")
+    paths = {str(form): token for path, token in ((workspace, "<workspace>"), (state_dir, "<appDataDir>"))
+             for form in (path, path.resolve())}
+    for path in sorted(paths, key=len, reverse=True):
+        text = text.replace(path, paths[path])
     text = UUID_RE.sub("<uuid>", text)
     return re.sub(r"(The current local time is: )\S+", r"\1<local-time>", text)
 
@@ -150,11 +145,11 @@ class Capture(NamedTuple):
     generation_config: dict
 
 
-def capture(request: dict, workspace: Path) -> Capture:
-    system = normalize(system_text(request), workspace)
+def capture(request: dict, workspace: Path, state_dir: Path) -> Capture:
+    system = normalize(system_text(request), workspace, state_dir)
     turns = [p["text"] for c in request.get("contents", []) if c.get("role") == "user" for p in c["parts"] if "text" in p]
     tools = [d for t in request.get("tools", []) for d in t.get("functionDeclarations", [])]
-    return Capture(system, split_sections(system), normalize("\n\n".join(turns), workspace), tools,
+    return Capture(system, split_sections(system), normalize("\n\n".join(turns), workspace, state_dir), tools,
                    request.get("generationConfig", {}))
 
 
@@ -258,19 +253,17 @@ def main() -> int:
     version = subprocess.run([str(args.binary), "--version"], capture_output=True, text=True).stdout.strip()
     stock = args.binary.name.endswith(".orig")
     dest = args.out or (STOCK_OUT / f"v{version}" / "stock" if stock else PATCHED_OUT / f"v{version}")
-    state_dir = HOME / ".gemini" / STATE_SUBDIR
-    workspace = args.workspace or Path(tempfile.mkdtemp(prefix="agy-capture-"))
-
     captures = {}
-    try:
-        for name, extra in scenarios:
-            shutil.rmtree(state_dir, ignore_errors=True)
-            captures[name] = capture(run_scenario(args.binary, workspace, extra, args.prompt), workspace)
+    with ExitStack() as cleanup:
+        workspace = args.workspace or Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="agy-capture-")))
+        state_root = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix="agy-capture-state-")))
+        for i, (name, extra) in enumerate(scenarios):
+            state_dir = state_root / str(i)
+            # Go resolves --app_data_dir relative to ~/.gemini.
+            state_subdir = os.path.relpath(state_dir, HOME / ".gemini")
+            _, request = run_scenario_with_path(args.binary, workspace, extra, args.prompt, state_subdir=state_subdir)
+            captures[name] = capture(request, workspace, state_dir)
             print(f"{name:20s} system {len(captures[name].system):>7,}  tools {len(captures[name].tools):>3}")
-    finally:
-        shutil.rmtree(state_dir, ignore_errors=True)
-        if not args.workspace:
-            shutil.rmtree(workspace, ignore_errors=True)
 
     if not stock:
         shutil.rmtree(dest, ignore_errors=True)  # stock/ also holds the template sources; only overwrite our files there

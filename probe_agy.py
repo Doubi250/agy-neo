@@ -20,7 +20,7 @@ elapsed seconds masked. A pty cannot be opened inside the Claude Code sandbox; r
     python3 probe_agy.py wire  --binary /tmp/agy-new/agy
     python3 probe_agy.py tui   --binary ~/.local/bin/agy --out /tmp/tui-old
     python3 probe_agy.py tui   --binary /tmp/agy-new/agy --out /tmp/tui-new --against /tmp/tui-old
-    python3 probe_agy.py sites ~/.local/bin/agy.v1.5.11.orig /tmp/agy-new/agy.v1.5.12.orig
+    python3 probe_agy.py sites ~/.local/bin/agy-bin.v1.5.24.orig /tmp/agy-new/agy.v1.5.25.orig
 """
 
 from __future__ import annotations
@@ -51,7 +51,6 @@ import patch_agy
 import prompt_templates
 
 DEFAULT_BINARY = Path.home() / ".local/bin/agy-bin"
-STATE_DIR = Path.home() / ".gemini" / capture_prompt.STATE_SUBDIR
 WIRE_MODELS = [
     *(f"gemini-4-neon-{e}" for e in ("low", "medium", "high", "xhigh")),
     *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
@@ -768,7 +767,8 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
         to_read = sum(v == "READ" for _, v, _ in report)
         print("=" * 100 + f"\ncopies kept in {workdir}")
         if not bad:
-            print("The patch holds" + (f"; {to_read} step(s) marked READ show what upstream changed." if to_read else ".") + " To upgrade: README.md §3.")
+            print("The patch holds" + (f"; review the {to_read} step(s) marked READ." if to_read else ".")
+                  + " To upgrade: README.md#upgrading-to-a-new-agy-release.")
         return 1 if bad else 0
 
     old = old or patch_agy.backup_path_for(DEFAULT_BINARY)

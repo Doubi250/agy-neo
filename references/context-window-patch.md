@@ -103,11 +103,11 @@ Rather than relying on static file offsets that break when `agy` auto-updates, `
 
 ---
 
-## 4. Binary Patch Specification (41 Code Sites, `968` Bytes Total)
+## 4. Binary Patch Specification
 
-`patch_agy.py` also applies 3 `MonitorsConfig` sites (`39B`), 7 bubbletea color-scheme sites (`96B`, Sites #41–#47 below), the pending-line, status-mark, code-theme, live-thinking, and thought-block sites below, and the system prompt templates that `templates/v<ver>/system_prompts/` changes; see [`system-prompt.md`](./system-prompt.md).
+The site labels in this reference match comments in the resolvers under [`agy_patch/`](../agy_patch/). The numbers printed by `patch_agy.py --status -v` follow apply order for the binary you inspect. Site counts and positions change by version; see the verified versions above and [`agy_patch/registry.py`](../agy_patch/registry.py) for the current groups and order.
 
-Site numbers below match the `# N.` comments in `patch_agy.py`. `--status -v` prints sites in apply order instead (`#1`, `#1a`, `#1b`, `#2`, `#2a`, `#2b` print as `[01]`–`[06]`, `#3`–`#7` as `[07]`–`[11]`, `#7a`–`#7d` as `[12]`–`[15]`, `#9`–`#22` as `[16]`–`[29]`, `#24`–`#34` as `[30]`–`[40]`, `#23` as `[41]`, `#41`–`#47` as `[45]`–`[51]` after the three tool-monitor sites, followed by `#48a`–`#48d`, `#49a`–`#49l`, `#50a`–`#50i`, `#56a`–`#56b`, `#57`, `#58`, `#51a`–`#51g`, `#52a`–`#52c`, `#53a`–`#53e`, `#54a`–`#54i`, the 18 `cache-keepalive` sites (`[139]`–`[156]`, §4.9), and the 6 prompt templates (`[157]`–`[162]`); Site #8, the Carbon wire-map Sites #38–#40, and the `v1.5.7` Hydrogen Sites #55a–#55p are retired and removed from `patch_agy.py`). Older-version VAs are omitted (`—`) for sites added or reshaped after `v1.5.2`.
+The early address columns are historical. A dash means that a site was added or reshaped after the version in that column. The prompt overrides have their own [reference](./system-prompt.md).
 
 | Site | Target Function & Purpose | `v1.5.1` VA | `v1.5.2` VA | `v1.5.3` VA | Anchor | Size |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

@@ -8,6 +8,9 @@ the binary, remove Cortex's 256K/64K context clamps, enable and unify `agy`'s bu
 keepalive across OAuth and local gateways, unlock explicit subagent dropdown models, trim stock
 system-prompt bloat and reminders, and clean up the terminal UI.
 
+[Setup](#setup) · [Upgrade](#upgrading-to-a-new-agy-release) ·
+[Build the ZIP](#building-the-release-zip) · [Repository layout](#repository-layout)
+
 <p align="center">
   <img src="./assets/hero.svg" width="698" alt="agy-neo terminal UI: folded thought summary, star-marked tool row, breathing Gemini star with running light, and compact status line">
 </p>
@@ -108,7 +111,7 @@ system-prompt bloat and reminders, and clean up the terminal UI.
 - **Loopback rehearsal.** `probe_agy.py rehearse` exercises wire requests and PTY screens on
   isolated copies before touching `~/.local/bin/agy-bin`.
 
-## Setup (`agy v1.5.25`)
+## Setup
 
 Requires macOS on Apple silicon, Python 3.12+, `jq`, and Xcode Command Line Tools (`codesign`).
 
@@ -168,6 +171,20 @@ python3 patch_agy.py --status -v
 If a site fails to resolve, check
 [`context-window-patch.md` §5](./references/context-window-patch.md#5-authoring-pitfalls) before
 editing `agy_patch/`. Remove the previous `.orig` backup once the new release is verified.
+
+## Building the release ZIP
+
+From the release commit, set `version` to the supported upstream `agy` version:
+
+```sh
+version=v1.5.25
+mkdir -p dist
+git archive --format=zip --prefix="agy-neo-$version/" --output="dist/agy-neo-$version.zip" HEAD
+unzip -tq "dist/agy-neo-$version.zip"
+```
+
+The archive contains tracked files from `HEAD`. Stock and patched binaries, local settings,
+captured prompts, and caches stay out of the release ZIP.
 
 ## Repository layout
 
