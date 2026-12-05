@@ -1,6 +1,6 @@
 # agy-neo
 
-Binary patcher and local harness for Google's Antigravity CLI (`agy v1.5.24`, macOS Apple silicon).
+Binary patcher and local harness for Google's Antigravity CLI (`agy v1.5.25`, macOS Apple silicon).
 It keeps the real patched Mach-O binary at `~/.local/bin/agy-bin` (from a verified stock backup) and
 places a thin wrapper at `~/.local/bin/agy`—requiring zero shell aliases or `~/.zshenv` hacks—to
 default auto-compaction to `512K` across all models, disable silent background auto-updates inside
@@ -75,7 +75,7 @@ system-prompt bloat and reminders, and clean up the terminal UI.
   single-tool-turn reminder hook (`prehooks.newWorkEfficientlyReminderHook.func1 → (nil, nil)`) in
   all auth modes (`work-efficiently` group).
 - Replaces or drops verbose stock system-prompt sections (`17.2K`/`18.1K → 10.0K` chars in
-  [`templates/v1.5.24/`](./templates/v1.5.24/README.md)), verified by SHA-256 against Google's
+  [`templates/v1.5.25/`](./templates/v1.5.25/README.md)), verified by SHA-256 against Google's
   stock templates before patching.
 
 **Multimodal hygiene (skills, audio guard hook, and MCP screenshot defaults)**
@@ -96,7 +96,7 @@ system-prompt bloat and reminders, and clean up the terminal UI.
 
 ## Safety model
 
-- **Clean backup rebuilds.** Every `--apply` starts from `~/.local/bin/agy-bin.v1.5.24.orig` and
+- **Clean backup rebuilds.** Every `--apply` starts from `~/.local/bin/agy-bin.v1.5.25.orig` and
   re-signs `~/.local/bin/agy-bin`; `--revert` restores the unpatched binary.
 - **Per-group symbol and anchor resolution.** Patch sites resolve from Go's `__lrodata_gopcln`
   symbol table with per-group symbol isolation (`agy_patch/registry.py`), surrounding instruction
@@ -108,11 +108,11 @@ system-prompt bloat and reminders, and clean up the terminal UI.
 - **Loopback rehearsal.** `probe_agy.py rehearse` exercises wire requests and PTY screens on
   isolated copies before touching `~/.local/bin/agy-bin`.
 
-## Setup (`agy v1.5.24`)
+## Setup (`agy v1.5.25`)
 
 Requires macOS on Apple silicon, Python 3.12+, `jq`, and Xcode Command Line Tools (`codesign`).
 
-1. Place stock `agy v1.5.24` at `~/.local/bin/agy` (or `~/.local/bin/agy-bin`).
+1. Place stock `agy v1.5.25` at `~/.local/bin/agy` (or `~/.local/bin/agy-bin`).
 2. Apply the binary patch—automatically migrating `~/.local/bin/agy` → `~/.local/bin/agy-bin`,
    installing the unified wrapper (`hub-wrapper.sh`) at `~/.local/bin/agy`, and syncing
    `statusline.sh`, `title.sh`, `agy-neo.conf`, plus the `skills/` and `audio-read-guard` hook in
@@ -142,11 +142,20 @@ Requires macOS on Apple silicon, Python 3.12+, `jq`, and Xcode Command Line Tool
 ## Upgrading to a new `agy` release
 
 Silent background auto-update is disabled inside `~/.local/bin/agy-bin` so upstream releases never
-overwrite the patched binary unseen. Rehearse a new release on copies first:
+overwrite the patched binary unseen. Use `python3 check_agy_update.py --fetch DIR` to download and
+verify the new stock binary in an empty directory. Run its `changelog` subcommand for the bundled
+notes, which can be newer than Google's public changelog. Compare the affected Go functions with
+the previous stock binary using `inspect_agy.py`. If upstream now does what a patch does, check
+whether the patch can retire before carrying it forward.
+
+Rehearse the exact binary you reviewed on copies:
 
 ```sh
-python3 probe_agy.py rehearse
+python3 probe_agy.py rehearse --stock DIR/unpacked/antigravity
 ```
+
+The [v1.5.25 upgrade notes](./templates/v1.5.25/README.md) cover the terminal changes, hook
+behavior, and the opt-in shared server. The rehearsal covers standalone mode.
 
 Once rehearsal passes (and any shifted site shapes or template changes are reviewed):
 
@@ -169,7 +178,7 @@ editing `agy_patch/`. Remove the previous `.orig` backup once the new release is
 | [`check_agy_update.py`](./check_agy_update.py) | Queries the official manifest for newer releases; `--fetch` downloads and verifies SHA-512. |
 | [`inspect_agy.py`](./inspect_agy.py) | Parses Go `pclntab` symbols, `BL` call targets, string literals, and TUI palette/style tables. |
 | [`capture_prompt.py`](./capture_prompt.py), [`prompt_templates.py`](./prompt_templates.py) | Captures rendered prompts and tool schemas; inspects and validates embedded `.tmpl` slots. |
-| [`templates/v1.5.24/`](./templates/v1.5.24/README.md) | System-prompt overrides and stock SHA-256 digests for `agy v1.5.24`. |
+| [`templates/v1.5.25/`](./templates/v1.5.25/README.md) | System-prompt overrides, stock SHA-256 digests, and upgrade notes for `agy v1.5.25`. |
 | [`hub-wrapper.sh`](./hub-wrapper.sh) | Installed at `~/.local/bin/agy` (execs `~/.local/bin/agy-bin`): exports `agy-neo.conf` overrides and routes `AGY_LOCAL_GATEWAY=on` / `modelProvider: "gemini"` sessions across interactive and daemon callers with zero shell aliases. |
 | [`agy-neo.conf`](./agy-neo.conf), [`statusline.sh`](./statusline.sh), [`title.sh`](./title.sh) | Policy file (`~/.gemini/antigravity-cli/agy-neo.conf`), zero-fork `<app_data_dir>`-aware status line (`CacheKeepalive` & `AUTO_COMPACT_WINDOW`), and OSC 2 terminal title script (`<glyph> <dir> ⋅ <title>`). |
 | [`skills/`](./skills/), [`hooks/`](./hooks/), [`mcp_config.example.json`](./mcp_config.example.json), [`gateway_models.example.json`](./gateway_models.example.json) | Antigravity-only multimodal skills (`visual-inspect`, `audio-inspect`), `PreToolUse` `audio-read-guard` hook + script synced on `--apply`, sanitized `chrome-devtools-mcp` WebP screenshot config, and multi-model Gateway `models.list` reference (Gemini 4 + 5-tier Codex/Devin GPT-6.2). |

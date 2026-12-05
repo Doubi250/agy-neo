@@ -84,6 +84,11 @@ def _state_subdir(path: Path) -> str:
     return os.path.relpath(path, Path.home() / ".gemini")
 
 
+def _terminal_probe_env() -> dict[str, str]:
+    # The virtual terminal supports color even when the caller opts out.
+    return {k: v for k, v in os.environ.items() if k != "NO_COLOR" and not k.startswith(("AGY_", "GEMINI_", "GOOGLE_"))}
+
+
 def run_wire(binary: Path, models: list[str], max_workers: int = 6) -> dict[str, str]:
     """Print, and return by model ID, the request each one sends; a model the binary rejects maps to `FAILED: ...`."""
     root = Path(tempfile.mkdtemp(prefix="agy-wire-"))
@@ -333,7 +338,7 @@ def run_tui(binary: Path, out: Path, settings: dict) -> None:
     workspace = root / "work"
     state_dir = root / "state"
     workspace.mkdir()
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_", "GEMINI_", "GOOGLE_"))}
+    env = _terminal_probe_env()
     env.update(
         GEMINI_API_KEY="probe", GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
         AGY_CLI_DISABLE_AUTO_UPDATE="true", AGY_CLI_AUTO_COMPACT_OVERRIDE="512K",
@@ -446,7 +451,16 @@ def _word_diff(a: bytes, b: bytes) -> list[str]:
 
 def compare_sites(old_bin: Path, new_bin: Path, context: int = 0x40) -> int:
     old, new = old_bin.read_bytes(), new_bin.read_bytes()
-    resolve = lambda path, data: {s.name: s for s in patch_agy.resolve_patch_sites(data, patch_agy.detect_binary_version(path), strict=True)}
+
+    def resolve(path: Path, data: bytes) -> dict[tuple[str, int], patch_agy.PatchSite]:
+        sites = {}
+        occurrences: dict[str, int] = {}
+        for site in patch_agy.resolve_patch_sites(data, patch_agy.detect_binary_version(path), strict=True):
+            n = occurrences.get(site.name, 0)
+            occurrences[site.name] = n + 1
+            sites[site.name, n] = site
+        return sites
+
     old_sites, new_sites = resolve(old_bin, old), resolve(new_bin, new)
     for label, here, there in (("only in old", old_sites, new_sites), ("only in new", new_sites, old_sites)):
         gone: dict[str, int] = {}
@@ -469,7 +483,7 @@ def compare_sites(old_bin: Path, new_bin: Path, context: int = 0x40) -> int:
             notes.append(f"stock code around it ({len(delta)} words): " + " ".join(delta[:8]))
         if notes:
             flagged += 1
-            print(f"- {name}\n    " + "\n    ".join(notes))
+            print(f"- {b.name}\n    " + "\n    ".join(notes))
     print(f"{len(new_sites)} sites, {flagged} to read: every flagged word should be a frame slot or a field that moved, never a different instruction")
     return flagged
 
@@ -515,22 +529,20 @@ def _scaffold_templates(stock: Path, version: str, old_version: str) -> tuple[st
     return "ok", f"scaffolded from v{old_version} ({len(manifest['templates'])} changed templates, originals unchanged); README.md is left to write"
 
 
-def _stock_prompt(backup: Path, version: str, old_backup: Path, old_version: str) -> tuple[str, str]:
-    """Capture the stock prompt and tools; an experiment's default can change what the same templates render.
-    The captures stay local (git ignores stock/); the previous release's is taken first when it is missing."""
-    new, old = (prompt_templates.TEMPLATES_ROOT / f"v{v}" / "stock" for v in (version, old_version))
+def _stock_prompt(backup: Path, version: str, old_backup: Path, old_version: str, old: Path) -> tuple[str, str]:
+    """Capture both releases under the same profile so local rules and tools don't look like upstream changes."""
+    new = prompt_templates.TEMPLATES_ROOT / f"v{version}" / "stock"
     for binary, dest in ((old_backup, old), (backup, new)):
-        if binary is backup or not (dest / "PROMPT.md").is_file():
-            run = subprocess.run([sys.executable, str(capture_prompt.REPO / "capture_prompt.py"), "--binary", str(binary)],
-                                 capture_output=True, text=True)
-            if run.returncode:
-                return "FAIL", f"capture_prompt.py: {run.stderr.strip().splitlines()[-1] if run.stderr.strip() else run.returncode}"
+        run = subprocess.run([sys.executable, str(capture_prompt.REPO / "capture_prompt.py"), "--binary", str(binary),
+                              "--out", str(dest)], capture_output=True, text=True)
+        if run.returncode:
+            return "FAIL", f"capture_prompt.py: {run.stderr.strip().splitlines()[-1] if run.stderr.strip() else run.returncode}"
     same_prompt = (new / "PROMPT.md").read_text().split("\n", 1)[1] == (old / "PROMPT.md").read_text().split("\n", 1)[1]
     same_tools = (new / "tools.json").read_bytes() == (old / "tools.json").read_bytes()
     if same_prompt and same_tools:
         return "ok", f"rendered prompt and tool schemas identical to v{old_version}"
     what = " and ".join(n for n, same in (("PROMPT.md", same_prompt), ("tools.json", same_tools)) if not same)
-    return "READ", f"{what} differ from v{old_version}: diff templates/v{old_version}/stock templates/v{version}/stock"
+    return "READ", f"{what} differ from v{old_version}: diff {old} {new}"
 
 
 def run_live_probe(binary: Path) -> tuple[bool, str]:
@@ -609,7 +621,7 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         "showTips": False,
         "statusLine": {"type": "command", "command": str(sl_script), "enabled": True},
     }
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_", "GEMINI_", "GOOGLE_"))}
+    env = _terminal_probe_env()
     env.update(
         TERM="xterm-256color",
         COLORTERM="truecolor",
@@ -788,7 +800,7 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
     verdict, detail = _scaffold_templates(new_orig, version, old_version)
     step("templates", verdict, detail)
     if verdict == "ok":
-        step("stock prompt", *_stock_prompt(new_orig, version, old_orig, old_version))
+        step("stock prompt", *_stock_prompt(new_orig, version, old_orig, old_version, workdir / "stock-prompt-old"))
 
     # 3. Every resolver, so that one moved anchor does not hide the rest.
     new_data, old_data = new_orig.read_bytes(), old_orig.read_bytes()
