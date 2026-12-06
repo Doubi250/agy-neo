@@ -138,13 +138,29 @@ jobs:
             }
           }
 
+      - name: Publish upstream sync report
+        if: always()
+        shell: pwsh
+        run: |
+          $reportPath = Join-Path $env:RUNNER_TEMP "sync-report.md"
+          if (Test-Path -LiteralPath $reportPath) {
+            Get-Content -LiteralPath $reportPath -Raw | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+          } else {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value "No upstream sync report was generated. Check the preceding steps." -Encoding utf8
+          }
+
       - name: Open or update Issue when manual x64 adaptation is required
         if: steps.classify.outputs.sync_exit == '2' || steps.sync.outputs.sync_exit == '2'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh label create upstream-sync --description "Upstream sync needs manual x64 porting" --color d93f0b 2>$null | Out-Null
+          $labels = gh label list --search upstream-sync --json name --jq '.[].name'
+          if ($LASTEXITCODE -ne 0) { throw "Could not list repository labels (exit $LASTEXITCODE)." }
+          if ($labels -notcontains 'upstream-sync') {
+            gh label create upstream-sync --description "Upstream sync needs manual x64 porting" --color d93f0b
+            if ($LASTEXITCODE -ne 0) { throw "Could not create upstream-sync label (exit $LASTEXITCODE)." }
+          }
           $issueNum = gh issue list --label upstream-sync --state open --json number --jq '.[0].number'
           if ($issueNum) {
             gh issue edit $issueNum --body-file "$env:RUNNER_TEMP\sync-report.md"
