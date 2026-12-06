@@ -1,0 +1,30 @@
+name: Windows stock CLI 1.5.25 smoke test
+on:
+  push:
+    branches: [test/windows-1-5-25-stock]
+    paths: ['.github/workflows/windows-stock-smoke.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  stock:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify and launch the stock Windows artifact used by Scoop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $exe = Join-Path $env:RUNNER_TEMP 'antigravity-cli.exe'
+          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/windows-x64/cli_windows_x64.exe'
+          $sha = 'e1fed5a7e87a1235822a3714f898481bffa0597be98fa72bc6b1fce7e31930daf1b0d47c1d6ba949202d8853862551b3c9ab382d7c935a7af0e1d0bbc646f2e5'
+          Invoke-WebRequest -Uri $url -OutFile $exe -TimeoutSec 180
+          if ((Get-FileHash -LiteralPath $exe -Algorithm SHA512).Hash -ne $sha) { throw 'SHA-512 mismatch' }
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch '(?<![\d.])1\.5\.25(?![\d.])') {
+            throw "Unexpected version: $version (exit $LASTEXITCODE)"
+          }
+          $helpText = & $exe --help
+          if ($LASTEXITCODE -ne 0 -or -not ($helpText -join '').Trim()) { throw 'CLI help failed' }
+          "Verified SHA-512, --version ($version) and --help for unmodified Windows x64 CLI." >> $env:GITHUB_STEP_SUMMARY
