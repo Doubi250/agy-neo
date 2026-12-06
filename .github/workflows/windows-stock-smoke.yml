@@ -25,6 +25,9 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or ($version -join ' ') -notmatch '(?<![\d.])1\.5\.25(?![\d.])') {
             throw "Unexpected version: $version (exit $LASTEXITCODE)"
           }
-          $helpText = & $exe --help
-          if ($LASTEXITCODE -ne 0 -or -not ($helpText -join '').Trim()) { throw 'CLI help failed' }
+          $helpText = & $exe --help 2>&1 | Out-String
+          $helpExit = $LASTEXITCODE
+          if (($helpExit -notin @(0, 2)) -or ($helpText -notmatch '(?m)^Usage of antigravity-cli\.exe:')) {
+            throw "Unexpected CLI help output (exit ${helpExit}): $helpText"
+          }
           "Verified SHA-512, --version ($version) and --help for unmodified Windows x64 CLI." >> $env:GITHUB_STEP_SUMMARY
