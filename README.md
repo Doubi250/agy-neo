@@ -1,6 +1,8 @@
 # agy-neo
 
 > **Windows x86-64 fork**: See [README.win.md](./README.win.md) for full Windows PE32+ support (all 22 upstream functional & TUI patch groups / 168 sites), `agy-powerline` integration, and automated upstream sync.
+>
+> **Compatibility:** Upstream has documented `agy v1.5.25` for macOS. The last Windows build verified by this fork is **1.5.23**. See [the Windows guide](./README.win.md) and [the verification record](./upstream_state.json) before upgrading.
 
 Binary patcher and local harness for Google's Antigravity CLI (`agy v1.5.22`, macOS Apple silicon).
 It keeps the real patched Mach-O binary at `~/.local/bin/agy-bin` (from a verified stock backup) and
