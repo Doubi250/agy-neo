@@ -1,5 +1,7 @@
 # `templates/v1.5.23/`: The Whole `agy` v1.5.23 CLI System Prompt
 
+> This page describes the **1.5.23** template set. It is not a validation record for later Windows builds. For Windows compatibility, see [the Windows guide](../../README.win.md) and [the verification record](../../upstream_state.json).
+
 The CLI system prompt, section by section, in the order the model receives it (`agy v1.5.23`). Google's text is not in this repo: `python3 capture_prompt.py --binary ~/.local/bin/agy-bin.v1.5.23.orig` writes the rendered prompt, the tool schemas and every template to `stock/` here, which git ignores. [`system_prompts/`](./system_prompts/) holds only the templates we change, which `patch_agy.py --apply` writes into the binary. `patch_agy.py` uses this directory only for a binary that reports `v1.5.23`.
 
 | # | Section | Source | Status | Chars sent (stock → now) |
