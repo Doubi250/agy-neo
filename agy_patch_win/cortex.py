@@ -477,17 +477,19 @@ def _resolve_monitor_sites(
     data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
 ) -> tuple[PatchSite, ...]:
     """Disable synchronous pre-tool monitors by returning false at `isMonitorEnabled` entry."""
-    fn_start, fn_end = funcs["isMonitorEnabled"]
+    sym_key = "isMonitorEnabledCore" if "isMonitorEnabledCore" in funcs else "isMonitorEnabled"
+    fn_start, fn_end = funcs[sym_key]
     if fn_end - fn_start < 3:
-        raise RuntimeError("isMonitorEnabled smaller than 3 bytes")
+        raise RuntimeError(f"{sym_key} smaller than 3 bytes")
     ret_false = bytes.fromhex("31c0c3")  # xor eax, eax; ret
     head = bytes(data[fn_start : fn_start + 4])
     if bytes(data[fn_start : fn_start + 3]) != ret_false and head != bytes.fromhex("493b6610"):
-        raise RuntimeError(f"isMonitorEnabled unexpected prologue: {head.hex()}")
+        raise RuntimeError(f"{sym_key} unexpected prologue: {head.hex()}")
+    label_pkg = "core" if sym_key == "isMonitorEnabledCore" else "agent_monitoring"
     return (
         PatchSite(
             "tool-monitors",
-            "agent_monitoring.isMonitorEnabled -> false (disable pre-tool monitors)",
+            f"{label_pkg}.isMonitorEnabled -> false (disable pre-tool monitors)",
             pe.off_to_va(fn_start),
             fn_start,
             recoverable(data, fn_start, ret_false),

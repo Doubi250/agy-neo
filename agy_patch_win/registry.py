@@ -77,8 +77,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="tool-monitors",
-        required=("isMonitorEnabled",),
-        any_of=(),
+        required=(),
+        any_of=(("isMonitorEnabledCore", "isMonitorEnabled"),),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_monitor_sites(data, pe, funcs),
     ),
     GroupSpec(

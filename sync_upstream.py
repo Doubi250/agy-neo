@@ -543,6 +543,25 @@ def _flatten_group_symbols(spec: Any) -> list[str]:
     return ordered
 
 
+def _missing_group_symbols(spec: Any, funcs: dict[str, tuple[int, int]]) -> list[str]:
+    """Return missing `required` symbols plus symbols of unsatisfied `any_of` groups."""
+    missing = [s for s in getattr(spec, "required", ()) if s not in funcs]
+    for variants in getattr(spec, "any_of", ()):
+        satisfied = False
+        for alt in variants:
+            keys = (alt,) if isinstance(alt, str) else alt
+            if all(k in funcs for k in keys):
+                satisfied = True
+                break
+        if not satisfied:
+            for alt in variants:
+                keys = (alt,) if isinstance(alt, str) else alt
+                for k in keys:
+                    if k not in funcs and k not in missing:
+                        missing.append(k)
+    return missing
+
+
 def _format_hex_preview(raw: bytes | bytearray, s_off: int, e_off: int, va_base: int) -> str:
     chunk = bytes(raw[s_off : min(e_off, s_off + 64)])
     lines = []
@@ -610,7 +629,7 @@ def disassemble_failed_groups(
     use_iced = bool(prefer_iced and HAS_ICED_X86)
     spec_map = {s.name: s for s in GROUP_SPECS}
     needs_sym_map = use_iced or any(
-        spec_map.get(grp) is not None and any(s not in funcs for s in spec_map[grp].required)
+        spec_map.get(grp) is not None and bool(_missing_group_symbols(spec_map[grp], funcs))
         for grp in list(failed_groups)[:max_groups]
     )
     sym_map = build_va_to_symbol_map(raw, pe) if (needs_sym_map and pe.nfunc > 0) else {}
@@ -621,7 +640,7 @@ def disassemble_failed_groups(
     for grp, err in list(failed_groups.items())[:max_groups]:
         spec = spec_map.get(grp)
         all_syms = _flatten_group_symbols(spec) if spec is not None else []
-        missing = [s for s in (spec.required if spec is not None else ()) if s not in funcs]
+        missing = _missing_group_symbols(spec, funcs) if spec is not None else []
         missing_candidates = _find_missing_symbol_candidates(sym_map, missing) if missing and sym_map else {}
         present = [s for s in all_syms if s in funcs]
         err_lower = err.lower()
