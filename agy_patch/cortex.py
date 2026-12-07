@@ -266,7 +266,7 @@ def _resolve_monitor_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     `agent_monitoring.isMonitorEnabled`; returning false at entry (`mov x0, xzr; ret`) disables
     both embedded and remote Mendel monitors cleanly with zero stack usage.
     """
-    fn_start = funcs["isMonitorEnabled"][0]
+    fn_start = funcs["isMonitorEnabledCore"][0] if "isMonitorEnabledCore" in funcs else funcs["isMonitorEnabled"][0]
     answer_no = bytes.fromhex("e0031faac0035fd6")  # mov x0, xzr; ret
     head = bytes(data[fn_start : fn_start + 8])
     if head != answer_no and head[:4] != bytes.fromhex("900b40f9"):  # ldr x16, [x28, #0x10]

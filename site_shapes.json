@@ -123,7 +123,8 @@
  ],
  "model.(*ConversationModel).populateLayout -> the pending row is reserved twice: the gap, then the line": [
   "4d2d01ff8b3778d9",
-  "2825fb056c5421a1"
+  "2825fb056c5421a1",
+  "a42d3cf85100121d"
  ],
  "model.(*ConversationModel).refreshActivityLabel -> stamp the start for every busy state": [
   "491baecbde00f3eb"
@@ -225,6 +226,12 @@
  "render.RenderSubagentItem @+0x64 -> `⋆`": [
   "8cb21e01aac21050"
  ],
+ "render.RenderSubagentItem @+0x68 -> `⋆`": [
+  "8cb21e01aac21050"
+ ],
+ "render.RenderSubagentItem @+0x70 -> `⋆`": [
+  "8cb21e01aac21050"
+ ],
  "render.RunningDot @+0x24 -> `⊹`": [
   "00301e07eb8dfd89"
  ],
@@ -320,7 +327,8 @@
   "883e32a493012602"
  ],
  "render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)": [
-  "883e32a493012602"
+  "883e32a493012602",
+  "30389e036ba238d5"
  ],
  "render.semanticMilestoneLines @+0x408 -> `⊹`": [
   "00301e07eb8dfd89"
@@ -337,10 +345,22 @@
  "render.semanticMilestoneLines @+0x9fc -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.statusMarker @+0x104 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.statusMarker @+0x10c -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.statusMarker @+0x168 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.statusMarker @+0x16c -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.statusMarker @+0x174 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.statusMarker @+0x17c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.statusMarker @+0xfc -> `⋆`": [
@@ -401,10 +421,22 @@
  "render.toolMarker @+0x11c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.toolMarker @+0x124 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x12c -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.toolMarker @+0x1b0 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.toolMarker @+0x1b4 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x1bc -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x1c4 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.toolMarker @+0x21c -> `⋆`": [
@@ -416,6 +448,12 @@
  "render.toolMarker @+0x22c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.toolMarker @+0x234 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x23c -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.toolMarker @+0x288 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
@@ -425,7 +463,19 @@
  "render.toolMarker @+0x29c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.toolMarker @+0x2a4 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x2ac -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.toolMarker @+0x30c -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x314 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x31c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.workflowAgentRow @+0x150 -> `⊹`": [
@@ -476,10 +526,22 @@
  "render.workflowMarker @+0x178 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.workflowMarker @+0x180 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.workflowMarker @+0x188 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.workflowMarker @+0x1e0 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.workflowMarker @+0x1e8 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.workflowMarker @+0x1f0 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.workflowMarker @+0x1f8 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.workflowMarker @+0x60 -> `⋆`": [

@@ -113,7 +113,6 @@ TARGET_SYMBOLS: dict[str, str] = {
     "sharedStyles": "google3/third_party/jetski/cli/render/render.SharedStyles",
     "newMarkdownInputs": "google3/third_party/jetski/cli/render/render.newMarkdownInputs",
     "markdownCacheRender": "google3/third_party/jetski/cli/render/render.(*markdownCache).render",
-    "isMonitorEnabled": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/agent_monitoring.isMonitorEnabled",
     "workEfficientlyShouldInclude": "google3/third_party/jetski/cortex/mixins/mixins.(*WorkEfficientlySection).ShouldInclude",
     "workEfficientlyReminderHook": "google3/third_party/jetski/cortex/core/prehooks/prehooks.newWorkEfficientlyReminderHook.func1",
     "populatePlatformModels": "google3/third_party/jetski/cortex/cortex.(*CascadeManager).populatePlatformModels",
@@ -124,7 +123,10 @@ TARGET_SYMBOLS: dict[str, str] = {
 # - v1.5.14 unified Gateway request building and renamed glamourStyleForScheme -> glamourStyle
 # - v1.5.16 extracted fitPendingLabel, added activityPhaseTimer.elapsed, and added renderStepRow
 # - v1.5.19 refactored pendingLineView -> pendingLineLayout (returning scroll-indicator span)
+# - v1.5.24 moved agent_monitoring/monitors/go/agent_monitoring -> monitors/go/core
 OPTIONAL_SYMBOLS: dict[str, str] = {
+    "isMonitorEnabledCore": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/core/core.isMonitorEnabled",
+    "isMonitorEnabled": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/agent_monitoring.isMonitorEnabled",
     "pendingLineLayout": "google3/third_party/jetski/cli/model/model.(*ConversationModel).pendingLineLayout",
     "pendingLineView": "google3/third_party/jetski/cli/model/model.(*ConversationModel).pendingLineView",
     "glamourStyle": "google3/third_party/jetski/cli/render/render.glamourStyle",

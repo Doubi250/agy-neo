@@ -5,22 +5,22 @@ The CLI system prompt, section by section, in the order the model receives it (`
 | # | Section | Source | Status | Chars sent (stock → now) |
 | ---: | :--- | :--- | :--- | ---: |
 | 1 | `identity` | `identity.tmpl` | Google's, unchanged | 272 |
-| 2 | `artifacts` | [`artifacts.tmpl`](./system_prompts/artifacts.tmpl) | **Removed** (empty file; identical to v1.5.22) | 3,504 → 0 |
+| 2 | `artifacts` | [`artifacts.tmpl`](./system_prompts/artifacts.tmpl) | **Removed** (empty file) | 3,504 → 0 |
 | 3 | `conversation_transcript` | `conversation_transcript.tmpl` | Google's, unchanged | 441 |
-| 4 | `guidelines` | [`guidelines.tmpl`](./system_prompts/guidelines.tmpl) | **Removed** (empty file; identical to v1.5.22) | 1,067 → 0 |
+| 4 | `guidelines` | [`guidelines.tmpl`](./system_prompts/guidelines.tmpl) | **Removed** (empty file) | 1,067 → 0 |
 | 5 | `work_efficiently` | Go (`mixins.(*WorkEfficientlySection)`) | **Removed** (binary `work-efficiently` group; suppressed in OAuth & Gateway even when `AGY_CLI_WORK_EFFICIENTLY=true`) | 0 / 949 → 0 |
-| 6 | `communication_style` | [`communication_style.tmpl`](./system_prompts/communication_style.tmpl) | **Rewritten** (identical to v1.5.22) | 412 → 123 |
-| 7 | `slash_commands` | [`slash_commands.tmpl`](./system_prompts/slash_commands.tmpl) | **Removed** (empty file; identical to v1.5.22) | 1,182 → 0 |
+| 6 | `communication_style` | [`communication_style.tmpl`](./system_prompts/communication_style.tmpl) | **Rewritten** (drops concise bias, keeps GFM/links/hub branches) | 412 → 123 |
+| 7 | `slash_commands` | [`slash_commands.tmpl`](./system_prompts/slash_commands.tmpl) | **Removed** (empty file) | 1,182 → 0 |
 | 8 | `messaging` | Go | read-only | 851 |
 | 9 | `mcp_servers` | Go + your MCP config | read-only | 810 |
 | 10 | `subagents` | Go + agent config | read-only | 1,767 |
-| 11 | `skills` | [`skills.tmpl`](./system_prompts/skills.tmpl) + skill list | **Rewritten** (identical to v1.5.22; filters `agy-customizations` / `antigravity-guide` and compacts the wording, keeping `conversations`, `run-workflow`, `swarm_monitor`, `swarm_pane`, and user skills) | 3,898 → 2,831 |
+| 11 | `skills` | [`skills.tmpl`](./system_prompts/skills.tmpl) + skill list | **Rewritten** (filters `agy-customizations` / `antigravity-guide` and compacts wording; keeps `conversations`, `run-workflow`, `swarm_monitor`, `swarm_pane`, and user skills) | 3,898 → 2,831 |
 | 12 | `user_rules` | Go + your `AGENTS.md` | read-only | 1,774 |
 | 13 | `cli_overrides` | Go (forbids `sidecar://` links and desktop UI references) | read-only | 338 |
 | 14 | `user_information` | Go + session | read-only | 424 |
 | | **Total** | | **13–14 sections → 10 sections** | **17,157 (18,146 w/ `work_efficiently`) → 9,958** |
 
-Upstream `v1.5.23` keeps every embedded prompt template byte-for-byte identical to `v1.5.22`, so all 5 overridden templates carry over with the same `stock_sha256` digests and slot sizes.
+Every embedded `.tmpl` file, the rendered stock system prompt, and all 18 tool schemas (`tools.json`) in `agy v1.5.23` are byte-identical to `v1.5.22`. All 5 overridden templates carry over unchanged with identical `stock_sha256` digests. The `skills` column above reflects the 3 user skills installed in `~/.gemini/config/skills/` (`audio-inspect`, `visual-inspect`, `vivid-writing`). Our binary `work-efficiently` group (`mixins.(*WorkEfficientlySection).ShouldInclude` → `false`, `prehooks.newWorkEfficientlyReminderHook.func1` → `(nil, nil)`) suppresses both `<work_efficiently>` and the single-tool-turn reminder hook unconditionally across all auth modes and env settings.
 
 `ephemeral_message`, `function_call`, `persistent_context`, `test_funcmap` and `helpers/async_termination_rule` are system prompt templates the CLI never renders; they stay Google's.
 
