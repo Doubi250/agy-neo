@@ -9,3 +9,6 @@ dist/
 # Google's originals, captured from the binary for local review; never published.
 templates/*/stock/
 templates/*/go_generated.md
+
+# Downloaded stock releases for upgrade rehearsal; never published.
+releases/
