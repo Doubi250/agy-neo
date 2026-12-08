@@ -45,7 +45,15 @@ def detect_local_version() -> tuple[str | None, str | None]:
     for cand in candidates:
         if cand.is_file():
             try:
-                res = subprocess.run([str(cand), "--version"], capture_output=True, text=True, timeout=10, check=False)
+                res = subprocess.run(
+                    [str(cand), "--version"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                    check=False,
+                )
                 m = re.search(r"\b(\d+\.\d+\.\d+)\b", (res.stdout or "") + "\n" + (res.stderr or ""))
                 if m:
                     return str(cand), m.group(1)
@@ -56,22 +64,25 @@ def detect_local_version() -> tuple[str | None, str | None]:
 
 def download_and_verify(url: str, dest: pathlib.Path, expected_sha512: str, timeout: float = 180.0) -> str:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dest.with_name(f".{dest.name}.dl.tmp")
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.dl.tmp")
     h = hashlib.sha512()
     req = urllib.request.Request(url, headers={"User-Agent": "agy-neo-win/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
-        while True:
-            chunk = resp.read(1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-            out.write(chunk)
-    actual = h.hexdigest().lower()
-    if expected_sha512 and actual != expected_sha512.lower():
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+                out.write(chunk)
+        actual = h.hexdigest().lower()
+        if expected_sha512 and actual != expected_sha512.lower():
+            raise RuntimeError(f"SHA-512 mismatch: expected {expected_sha512}, got {actual}")
+        os.replace(tmp, dest)
+        return actual
+    except Exception:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"SHA-512 mismatch: expected {expected_sha512}, got {actual}")
-    os.replace(tmp, dest)
-    return actual
+        raise
 
 
 def main() -> int:

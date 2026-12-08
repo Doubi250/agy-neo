@@ -689,6 +689,8 @@ def disassemble_failed_groups(
                     ],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=25,
                     check=False,
                 )

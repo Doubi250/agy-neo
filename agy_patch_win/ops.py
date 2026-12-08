@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
 import json
 import os
 import pathlib
@@ -10,6 +12,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import uuid
+from typing import Iterator
 
 from .paths import (
     AGY_NEO_CONF_SOURCE,
@@ -35,6 +40,90 @@ def resolve_default_binary() -> pathlib.Path:
     return DEFAULT_BINARIES[0]
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if process `pid` is currently alive."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = ctypes.c_uint32(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok and code.value == 259)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _binary_lock(binary: pathlib.Path, timeout: float = 10.0) -> Iterator[None]:
+    """Acquire an exclusive inter-process PID lock alongside `binary`."""
+    lock_path = binary.with_name(f".{binary.name}.patch.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, f"{os.getpid()}\n{time.time()}\n".encode("ascii"))
+            finally:
+                os.close(fd)
+            break
+        except FileExistsError:
+            try:
+                first_line = lock_path.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+                holder_pid = int(first_line)
+            except Exception:
+                holder_pid = -1
+            if holder_pid > 0 and _is_pid_alive(holder_pid):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"Another patch/revert process (PID {holder_pid}) holds lock {lock_path}")
+                time.sleep(0.05)
+                continue
+            try:
+                lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Timed out waiting for stale lock {lock_path}")
+            time.sleep(0.01)
+    try:
+        yield
+    finally:
+        lock_path.unlink(missing_ok=True)
+
+
+def _unique_tmp(target: pathlib.Path, tag: str) -> pathlib.Path:
+    """Return a process-unique temporary path alongside `target`."""
+    return target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.{tag}.tmp")
+
+
+def _atomic_replace_binary(tmp_path: pathlib.Path, target: pathlib.Path) -> None:
+    """Atomically replace `target` with `tmp_path`, cleaning up on error."""
+    try:
+        os.replace(tmp_path, target)
+    except PermissionError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Cannot replace {target}: file is in use by a running process "
+            f"(exit all antigravity-cli / agy sessions and retry). Original error: {exc}"
+        ) from exc
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def detect_binary_version(binary: pathlib.Path) -> str:
     """Detect the agy version by running `<binary> --version`, falling back to filename tag."""
     try:
@@ -42,6 +131,8 @@ def detect_binary_version(binary: pathlib.Path) -> str:
             [str(binary), "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=15,
             check=False,
         )
@@ -72,22 +163,46 @@ def _sync_harness() -> None:
         AGY_NEO_CONF_TARGET.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(AGY_NEO_CONF_SOURCE, AGY_NEO_CONF_TARGET)
 
-    # 2. Skills (copy as real files — never symlinks)
+    # 2. Skills (copy as real files — never symlinks; prune stale files)
     if SKILLS_SOURCE_DIR.is_dir():
         SKILLS_TARGET_DIR.mkdir(parents=True, exist_ok=True)
         for skill_dir in SKILLS_SOURCE_DIR.iterdir():
-            if not skill_dir.is_dir():
+            if not skill_dir.is_dir() or skill_dir.is_symlink():
                 continue
+            skill_root = skill_dir.resolve()
             dst_dir = SKILLS_TARGET_DIR / skill_dir.name
             if dst_dir.is_symlink():
                 dst_dir.unlink()
             dst_dir.mkdir(parents=True, exist_ok=True)
+            expected_rels: set[pathlib.Path] = set()
             for item in skill_dir.rglob("*"):
-                if item.is_file():
-                    rel = item.relative_to(skill_dir)
-                    dst_file = dst_dir / rel
-                    dst_file.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(item, dst_file)
+                if item.is_symlink() or not item.is_file():
+                    continue
+                try:
+                    if not item.resolve().is_relative_to(skill_root):
+                        continue
+                except OSError:
+                    continue
+                rel = item.relative_to(skill_dir)
+                expected_rels.add(rel)
+                dst_file = dst_dir / rel
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(item, dst_file)
+            for root_str, dirnames, filenames in os.walk(dst_dir, topdown=False):
+                root_path = pathlib.Path(root_str)
+                for fn in filenames:
+                    fp = root_path / fn
+                    if fp.relative_to(dst_dir) not in expected_rels:
+                        fp.unlink(missing_ok=True)
+                for dn in dirnames:
+                    dp = root_path / dn
+                    try:
+                        if dp.is_symlink():
+                            dp.unlink()
+                        elif not any(dp.iterdir()):
+                            dp.rmdir()
+                    except OSError:
+                        pass
 
     # 3. PreToolUse audio-read-guard hook
     if HOOK_SCRIPT_SOURCE.is_file():
@@ -120,9 +235,13 @@ def _sync_harness() -> None:
             ],
         }
         HOOKS_TARGET_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = HOOKS_TARGET_PATH.with_suffix(".tmp")
-        tmp.write_text(json.dumps(hooks_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.replace(tmp, HOOKS_TARGET_PATH)
+        tmp = _unique_tmp(HOOKS_TARGET_PATH, "hooks")
+        try:
+            tmp.write_text(json.dumps(hooks_obj, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, HOOKS_TARGET_PATH)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def set_context_window(value: str) -> None:
@@ -147,39 +266,60 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True, allow_degraded:
     """Apply configured patch groups from clean `.orig` backup onto `binary`."""
     if not binary.is_file():
         raise RuntimeError(f"Binary not found: {binary}")
-    version = detect_binary_version(binary)
-    backup = backup_path_for(binary, version)
+    with _binary_lock(binary):
+        version = detect_binary_version(binary)
+        backup = backup_path_for(binary, version)
+        if backup.resolve() == binary.resolve():
+            raise RuntimeError(f"Refusing to patch backup file directly: {binary}")
 
-    if not backup.is_file():
-        raw = binary.read_bytes()
-        # Validate clean stock binary before saving `.orig`
-        resolve_patch_plan(raw, version, strict=True, allow_degraded=allow_degraded)
-        tmp_bak = backup.with_suffix(".tmp")
-        tmp_bak.write_bytes(raw)
-        os.replace(tmp_bak, backup)
-        print(f"Created clean backup: {backup}")
-    else:
-        raw = backup.read_bytes()
+        if not backup.is_file():
+            raw = binary.read_bytes()
+            # Validate clean stock binary before saving `.orig`
+            pre_sites, _, _ = resolve_patch_plan(raw, version, strict=True, allow_degraded=allow_degraded)
+            non_stock = [s.name for s in pre_sites if site_state(raw, s) != "stock"]
+            if non_stock:
+                raise RuntimeError(
+                    f"Refusing to create clean backup {backup}: {binary} is not stock "
+                    f"({len(non_stock)}/{len(pre_sites)} sites non-stock, e.g. {non_stock[0]}). "
+                    f"Restore a clean stock binary first."
+                )
+            tmp_bak = _unique_tmp(backup, "orig")
+            tmp_bak.write_bytes(raw)
+            _atomic_replace_binary(tmp_bak, backup)
+            print(f"Created clean backup: {backup}")
+        else:
+            raw = backup.read_bytes()
 
-    sites, applied_groups, skipped = resolve_patch_plan(
-        raw, version, strict=True, allow_degraded=allow_degraded
-    )
-    buf = bytearray(raw)
-    pe = parse_pe(buf)
-    text_sec = pe.section(".text")
-    text_max_off = text_sec.raw_ptr + text_sec.vsize
-    for site in sites:
-        buf[site.offset : site.offset + len(site.patched)] = site.patched
-        site_end = site.offset + len(site.patched)
-        if text_sec.raw_ptr <= site.offset and site_end <= text_sec.raw_ptr + text_sec.raw_size:
-            if site_end > text_max_off:
-                text_max_off = site_end
-    expand_section_vsize(buf, pe, ".text", text_max_off)
-    stripped = strip_authenticode_and_checksum(buf, pe)
+        sites, applied_groups, skipped = resolve_patch_plan(
+            raw, version, strict=True, allow_degraded=allow_degraded
+        )
+        buf = bytearray(raw)
+        pe = parse_pe(buf)
+        text_sec = pe.section(".text")
+        text_max_off = text_sec.raw_ptr + text_sec.vsize
+        for site in sites:
+            buf[site.offset : site.offset + len(site.patched)] = site.patched
+            site_end = site.offset + len(site.patched)
+            if text_sec.raw_ptr <= site.offset and site_end <= text_sec.raw_ptr + text_sec.raw_size:
+                if site_end > text_max_off:
+                    text_max_off = site_end
+        expand_section_vsize(buf, pe, ".text", text_max_off)
+        stripped = strip_authenticode_and_checksum(buf, pe)
 
-    tmp_out = binary.with_name(f".{binary.name}.patched.tmp")
-    tmp_out.write_bytes(buf)
-    os.replace(tmp_out, binary)
+        tmp_out = _unique_tmp(binary, "patched")
+        tmp_out.write_bytes(buf)
+        _atomic_replace_binary(tmp_out, binary)
+
+        written = binary.read_bytes()
+        failed = [s.name for s in sites if site_state(written, s) != "patched"]
+        if failed:
+            tmp_rb = _unique_tmp(binary, "rollback")
+            shutil.copy2(backup, tmp_rb)
+            _atomic_replace_binary(tmp_rb, binary)
+            raise RuntimeError(
+                f"Post-apply verification failed ({len(failed)}/{len(sites)} sites not patched, "
+                f"e.g. {failed[0]}); restored clean backup {backup}"
+            )
 
     if sync_harness:
         _sync_harness()
@@ -198,16 +338,42 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True, allow_degraded:
     return 0
 
 
-def revert_patch(binary: pathlib.Path) -> int:
+def find_backup_for_revert(binary: pathlib.Path, explicit_backup: pathlib.Path | None = None) -> pathlib.Path:
+    """Locate the `.orig` backup for `binary` without requiring `binary` to execute."""
+    if explicit_backup is not None:
+        if not explicit_backup.is_file():
+            raise RuntimeError(f"Backup not found: {explicit_backup}")
+        return explicit_backup
+
+    try:
+        version = detect_binary_version(binary)
+    except RuntimeError:
+        version = None
+
+    if version is not None:
+        cand = backup_path_for(binary, version)
+        if cand.is_file() and cand.resolve() != binary.resolve():
+            return cand
+
+    matches = sorted(
+        p for p in binary.parent.glob(f"{binary.name}.v*.orig") if p.is_file() and p.resolve() != binary.resolve()
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        listed = ", ".join(str(m) for m in matches)
+        raise RuntimeError(f"Multiple backups found for {binary}; specify --backup <path>: {listed}")
+    raise RuntimeError(f"Backup not found for {binary} (no {binary.name}.v*.orig in {binary.parent})")
+
+
+def revert_patch(binary: pathlib.Path, backup: pathlib.Path | None = None) -> int:
     """Restore `binary` from its `.orig` backup."""
-    version = detect_binary_version(binary)
-    backup = backup_path_for(binary, version)
-    if not backup.is_file():
-        raise RuntimeError(f"Backup not found: {backup}")
-    tmp_out = binary.with_name(f".{binary.name}.revert.tmp")
-    shutil.copy2(backup, tmp_out)
-    os.replace(tmp_out, binary)
-    print(f"Reverted {binary} from {backup} (sha256={sha256_file(binary)})")
+    with _binary_lock(binary):
+        bak = find_backup_for_revert(binary, explicit_backup=backup)
+        tmp_out = _unique_tmp(binary, "revert")
+        shutil.copy2(bak, tmp_out)
+        _atomic_replace_binary(tmp_out, binary)
+    print(f"Reverted {binary} from {bak} (sha256={sha256_file(binary)})")
     return 0
 
 
@@ -274,6 +440,7 @@ def main(description: str | None = None) -> int:
     mode.add_argument("--apply", action="store_true", help="Apply all patch groups from clean backup")
     mode.add_argument("--revert", action="store_true", help="Restore stock binary from backup")
     ap.add_argument("--binary", type=pathlib.Path, default=None, help="Target antigravity-cli.exe path")
+    ap.add_argument("--backup", type=pathlib.Path, default=None, help="Explicit .orig backup path for --revert")
     ap.add_argument("--set-window", metavar="SPEC", help="Set AUTO_COMPACT_WINDOW in agy-neo.conf (e.g. 512K, 800K, 80%%)")
     ap.add_argument("--no-sync", action="store_true", help="Skip syncing skills, hook, and agy-neo.conf on --apply")
     ap.add_argument(
@@ -293,5 +460,5 @@ def main(description: str | None = None) -> int:
     if args.apply:
         return apply_patch(binary, sync_harness=not args.no_sync, allow_degraded=args.allow_degraded)
     if args.revert:
-        return revert_patch(binary)
+        return revert_patch(binary, backup=args.backup)
     return print_status(binary, verbose=args.verbose)

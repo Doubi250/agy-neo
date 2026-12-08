@@ -15,15 +15,19 @@ import sys
 import tempfile
 import threading
 import time
+import unittest.mock
 import uuid
 
 from agy_patch_win.ops import (
+    _binary_lock,
     apply_patch,
     detect_binary_version,
+    find_backup_for_revert,
     resolve_default_binary,
     revert_patch,
     site_state,
 )
+from agy_patch_win.paths import backup_path_for
 from agy_patch_win.pe import parse_pe, sha256_file
 from agy_patch_win.registry import GROUP_SPECS, plan_patch_groups, resolve_patch_sites
 from agy_patch_win.x64 import PatchSite
@@ -101,8 +105,75 @@ def verify_degradation_plan() -> None:
     print("[OK] core/cosmetic tiering & degradation unit tests passed (4 cases)")
 
 
+def verify_ops_safety() -> None:
+    """Run hermetic unit tests for backup naming, lock recovery, stock purity, and no-exec revert."""
+    assert backup_path_for(pathlib.Path("antigravity-cli.exe.v1.5.25.orig"), "1.5.25") == pathlib.Path(
+        "antigravity-cli.exe.v1.5.25.orig"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="agy-ops-test-") as td:
+        td_path = pathlib.Path(td)
+        exe = td_path / "antigravity-cli.exe"
+        exe.write_bytes(b"NOT_A_PE_BINARY")
+        bak25 = td_path / "antigravity-cli.exe.v1.5.25.orig"
+        bak25.write_bytes(b"STOCK_25")
+
+        # 1. Revert lookup succeeds without executing corrupted binary
+        assert find_backup_for_revert(exe) == bak25
+
+        # 2. Ambiguous multiple backups fail unless --backup is given
+        bak24 = td_path / "antigravity-cli.exe.v1.5.24.orig"
+        bak24.write_bytes(b"STOCK_24")
+        try:
+            find_backup_for_revert(exe)
+            raise AssertionError("Expected RuntimeError when multiple backups exist")
+        except RuntimeError as exc:
+            assert "--backup" in str(exc), exc
+        assert find_backup_for_revert(exe, explicit_backup=bak24) == bak24
+
+        # 3. Lock blocks concurrent acquirer and recovers stale dead-PID lock
+        with _binary_lock(exe, timeout=1.0):
+            try:
+                with _binary_lock(exe, timeout=0.1):
+                    raise AssertionError("Expected _binary_lock to fail while held by live PID")
+            except RuntimeError:
+                pass
+        lock_file = exe.with_name(f".{exe.name}.patch.lock")
+        lock_file.write_text("999999\n0\n", encoding="utf-8")
+        with _binary_lock(exe, timeout=1.0):
+            assert lock_file.is_file()
+        assert not lock_file.exists()
+
+        # 4. apply_patch refuses to save non-stock binary as clean .orig backup
+        non_stock_exe = td_path / "patched-only.exe"
+        non_stock_exe.write_bytes(b"\xc3")
+        dummy_site = PatchSite("dummy", "dummy:site", 0x140001000, 0, b"\x90", b"\xc3")
+        with (
+            unittest.mock.patch("agy_patch_win.ops.detect_binary_version", return_value="1.5.25"),
+            unittest.mock.patch(
+                "agy_patch_win.ops.resolve_patch_plan",
+                return_value=((dummy_site,), ("dummy",), {}),
+            ),
+        ):
+            try:
+                apply_patch(non_stock_exe, sync_harness=False)
+                raise AssertionError("Expected apply_patch to reject non-stock backup creation")
+            except RuntimeError as exc:
+                assert "not stock" in str(exc), exc
+        assert not (td_path / "patched-only.exe.v1.5.25.orig").exists()
+    print("[OK] ops safety unit tests passed (4 cases)")
+
+
 def _run_exe_check(binary: pathlib.Path, args: list[str], expect_version: str | None = None) -> None:
-    res = subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=20, check=False)
+    res = subprocess.run(
+        [str(binary), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"{binary.name} {' '.join(args)} failed (rc={res.returncode}): {res.stderr}")
     if expect_version is not None:
@@ -177,6 +248,8 @@ def verify_wire_loopback(
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -227,7 +300,8 @@ def probe_binary(src_binary: pathlib.Path, in_place: bool = False, *, wire: bool
         if in_place:
             target = src_binary
         else:
-            target = pathlib.Path(td) / src_binary.name
+            clean_name = re.sub(r"\.v\d+\.\d+\.\d+\.orig$", "", src_binary.name) or src_binary.name
+            target = pathlib.Path(td) / clean_name
             shutil.copy2(src_binary, target)
 
         orig_sha = sha256_file(target)
@@ -252,13 +326,16 @@ def probe_binary(src_binary: pathlib.Path, in_place: bool = False, *, wire: bool
         p_ok = sum(1 for s in patched_sites if site_state(patched_data, s) == "patched")
         if p_ok != len(patched_sites):
             raise RuntimeError(f"Post-apply check failed: {p_ok}/{len(patched_sites)} patched")
+        sha_after_first = sha256_file(target)
         print(f"[OK] Post-apply state verified: {p_ok}/{len(patched_sites)} patched, stock=0, unknown=0")
 
         # 3. Idempotent re-apply
         assert apply_patch(target, sync_harness=False) == 0
         sha_after_reapply = sha256_file(target)
-        if sha_after_reapply != sha256_file(target):
-            raise RuntimeError("Idempotent re-apply altered binary")
+        if sha_after_reapply != sha_after_first:
+            raise RuntimeError(
+                f"Idempotent re-apply altered binary: first={sha_after_first[:16]}, reapply={sha_after_reapply[:16]}"
+            )
         print("[OK] Idempotent re-apply verified")
 
         # 4. Runtime execution checks (--version, --help, optional loopback wire)
@@ -284,6 +361,8 @@ def probe_binary(src_binary: pathlib.Path, in_place: bool = False, *, wire: bool
             [sys.executable, "-X", "utf8", str(pathlib.Path(__file__).resolve().parent / "patch_agy.py"), "--status", "--binary", str(target)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         if status_proc.returncode != 0 or not re.search(r"Status\s*:\s*stock\b", status_proc.stdout):
@@ -302,6 +381,7 @@ def main() -> int:
 
     verify_audio_guard()
     verify_degradation_plan()
+    verify_ops_safety()
     if args.wire_only:
         binary = args.binary or resolve_default_binary()
         info = verify_wire_loopback(binary)

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
 import datetime as _dt
 import json
 import os
@@ -50,23 +51,36 @@ FORBIDDEN_UPSTREAM_PREFIXES: tuple[str, ...] = (
     "templates/v1.5.20/",
     "templates/v1.5.21/",
     "templates/v1.5.22/",
+    "skills/",
+    "hooks/",
+    "consult_gemini/",
+    ".github/",
+    "upstream_state.json",
+    "AGENTS.md",
+    "README.md",
+    "README.win.md",
 )
 
 
-def check_allowed_modifications(paths: list[str]) -> list[str]:
-    """Return any modified paths that violate upstream macOS/stock-template immutability rules."""
+def check_allowed_modifications(paths: list[str], *, target_version: str | None = None) -> list[str]:
+    """Return any modified paths that violate upstream immutability or allowlist rules."""
+    allowed_prefixes = ("agy_patch_win/", f"templates/v{target_version}/") if target_version else ()
+    allowed_exact = {"sync_upstream.py", "probe_agy_win.py"} if target_version else set()
     violations: list[str] = []
     for raw_p in paths:
         norm = raw_p.replace("\\", "/").strip()
         if not norm:
             continue
+        matched_forbidden = False
         for prefix in FORBIDDEN_UPSTREAM_PREFIXES:
-            if prefix.endswith("/") and norm.startswith(prefix):
+            if (prefix.endswith("/") and norm.startswith(prefix)) or (not prefix.endswith("/") and norm == prefix):
                 violations.append(norm)
+                matched_forbidden = True
                 break
-            if not prefix.endswith("/") and norm == prefix:
-                violations.append(norm)
-                break
+        if matched_forbidden or not target_version:
+            continue
+        if norm not in allowed_exact and not any(norm.startswith(p) for p in allowed_prefixes):
+            violations.append(norm)
     return violations
 
 
@@ -90,15 +104,23 @@ def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "nt":
-        res = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        return str(pid) in (res.stdout or "")
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = ctypes.c_uint32(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
         return True
     except OSError:
         return False
@@ -221,6 +243,8 @@ def build_claude_command(
         "-p",
         "--permission-mode",
         "bypassPermissions",
+        "--tools",
+        "Read,Edit,Write,Glob,Grep,Bash",
         "--strict-mcp-config",
         "--output-format",
         "json",
@@ -246,7 +270,16 @@ def _parse_porcelain_paths(status_stdout: str) -> list[str]:
 
 
 def _run_checked(cmd: list[str], *, cwd: pathlib.Path, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False)
+    res = subprocess.run(
+        cmd,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
     if res.returncode != 0:
         raise RuntimeError(
             f"Command failed (rc={res.returncode}): {' '.join(cmd)}\n"
@@ -255,14 +288,14 @@ def _run_checked(cmd: list[str], *, cwd: pathlib.Path, timeout: int = 120) -> su
     return res
 
 
-def _verify_worktree(wt_dir: pathlib.Path, isolated_bin: pathlib.Path) -> list[str]:
+def _verify_worktree(wt_dir: pathlib.Path, isolated_bin: pathlib.Path, *, version: str | None = None) -> list[str]:
     status_res = _run_checked(["git", "status", "--porcelain"], cwd=wt_dir, timeout=30)
     changed = _parse_porcelain_paths(status_res.stdout)
     if not changed:
         raise RuntimeError("Headless Claude made no file modifications in the worktree.")
-    forbidden = check_allowed_modifications(changed)
+    forbidden = check_allowed_modifications(changed, target_version=version)
     if forbidden:
-        raise RuntimeError(f"Forbidden untouched upstream files modified by Claude: {forbidden}")
+        raise RuntimeError(f"Disallowed files modified by Claude: {forbidden}")
 
     _run_checked(
         [
@@ -308,8 +341,40 @@ def collect_diagnostic_markdown(clean_bin: pathlib.Path) -> tuple[str, str, str]
 def run_self_tests() -> int:
     """Run hermetic unit tests for lockfile, cooldown, forbidden-path guard, and prompt builder."""
     assert check_allowed_modifications(["agy_patch_win/cortex.py", "templates/v1.5.24/README.md"]) == []
-    bad = check_allowed_modifications(["agy_patch/cortex.py", "probe_agy.py", "agy_patch_win/pe.py"])
-    assert bad == ["agy_patch/cortex.py", "probe_agy.py"], bad
+    bad = check_allowed_modifications(
+        [
+            "agy_patch/cortex.py",
+            "probe_agy.py",
+            "agy_patch_win/pe.py",
+            "skills/visual-inspect/SKILL.md",
+            ".github/workflows/ci-win64.yml",
+            "upstream_state.json",
+            "consult_gemini/hub.py",
+        ]
+    )
+    assert bad == [
+        "agy_patch/cortex.py",
+        "probe_agy.py",
+        "skills/visual-inspect/SKILL.md",
+        ".github/workflows/ci-win64.yml",
+        "upstream_state.json",
+        "consult_gemini/hub.py",
+    ], bad
+    allow_check = check_allowed_modifications(
+        [
+            "agy_patch_win/cortex.py",
+            "templates/v1.5.25/README.md",
+            "sync_upstream.py",
+            "probe_agy_win.py",
+            "templates/v1.5.24/README.md",
+            "notes.txt",
+        ],
+        target_version="1.5.25",
+    )
+    assert allow_check == ["templates/v1.5.24/README.md", "notes.txt"], allow_check
+
+    assert _is_pid_alive(os.getpid()) is True
+    assert _is_pid_alive(999999) is False
 
     assert _parse_porcelain_paths(" M agy_patch_win/keepalive.py\n?? templates/v1.5.24/README.md\nR  a -> b\n") == [
         "agy_patch_win/keepalive.py",
@@ -327,6 +392,7 @@ def run_self_tests() -> int:
     assert (
         "--permission-mode" in cmd
         and "bypassPermissions" in cmd
+        and "--tools" in cmd
         and "--strict-mcp-config" in cmd
         and "--model" in cmd
         and "2.50" in cmd
@@ -435,8 +501,22 @@ def main() -> int:
             raise RuntimeError(f"Primary git repo not found at {repo}")
 
         shutil.copy2(clean_bin, isolated_bin)
-        subprocess.run(["git", "-C", str(repo), "fetch", "origin", "main"], capture_output=True, text=True, check=False)
-        ref_check = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "origin/main"], capture_output=True, text=True, check=False)
+        subprocess.run(
+            ["git", "-C", str(repo), "fetch", "origin", "main"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        ref_check = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "origin/main"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         base_ref = "origin/main" if ref_check.returncode == 0 else "HEAD"
 
         wt_dir = pathlib.Path(tempfile.gettempdir()) / f"agy-neo-heal-{version}-{uuid.uuid4().hex[:6]}"
@@ -450,6 +530,7 @@ def main() -> int:
             capture_output=True,
             text=True,
             encoding="utf-8",
+            errors="replace",
             timeout=args.timeout,
             check=False,
         )
@@ -465,9 +546,14 @@ def main() -> int:
         if claude_res.returncode != 0:
             raise RuntimeError(f"Headless Claude exited with {claude_res.returncode} (see {json_log})")
 
-        changed_files = _verify_worktree(wt_dir, isolated_bin)
+        changed_files = _verify_worktree(wt_dir, isolated_bin, version=version)
 
-        _run_checked(["git", "add", "-A"], cwd=wt_dir, timeout=30)
+        _run_checked(["git", "add", "--", *changed_files], cwd=wt_dir, timeout=30)
+        cached_res = _run_checked(["git", "diff", "--cached", "--name-only"], cwd=wt_dir, timeout=30)
+        staged_files = [ln.strip() for ln in cached_res.stdout.splitlines() if ln.strip()]
+        staged_violations = check_allowed_modifications(staged_files, target_version=version)
+        if staged_violations:
+            raise RuntimeError(f"Disallowed staged modifications by Claude: {staged_violations}")
         _run_checked(["git", "commit", "-m", f"fix(win64): auto-heal agy v{version} patches via headless Claude"], cwd=wt_dir, timeout=30)
         _run_checked(["git", "push", "-u", "origin", branch], cwd=wt_dir, timeout=60)
 

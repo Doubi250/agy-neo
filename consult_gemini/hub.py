@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hmac
 import json
 import os
 import pathlib
@@ -152,7 +153,10 @@ class ConsultHubDaemon:
             if not line:
                 return
             req = json.loads(line.decode("utf-8", "replace"))
-            if self._auth_token is not None and req.get("token") != self._auth_token:
+            req_token = req.get("token")
+            if self._auth_token is not None and (
+                not isinstance(req_token, str) or not hmac.compare_digest(req_token, self._auth_token)
+            ):
                 await send_event({"event": "result", "ok": False, "error": "unauthorized hub client"})
                 return
             op = req.get("op")

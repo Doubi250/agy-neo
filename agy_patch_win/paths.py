@@ -40,7 +40,10 @@ META_CACHE_PATH = CACHE_DIR / "meta-cache.json"
 
 def backup_path_for(binary: pathlib.Path, version: str) -> pathlib.Path:
     """Return the version-pinned `.orig` backup path beside `binary`."""
-    return binary.with_name(f"{binary.name}.v{version}.orig")
+    suffix = f".v{version}.orig"
+    if binary.name.endswith(suffix):
+        return binary
+    return binary.with_name(f"{binary.name}{suffix}")
 
 
 def load_meta_cache() -> dict[str, dict]:

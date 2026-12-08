@@ -43,10 +43,10 @@ def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
-            return False
+            return ctypes.get_last_error() == 5
         try:
             code = ctypes.c_uint32(0)
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
@@ -204,12 +204,16 @@ def prepare_acp_app_data_dir(gemini_dir: pathlib.Path = DEFAULT_GEMINI_DIR) -> p
     current = {}
     if settings_path.exists():
         try:
-            current = json.loads(settings_path.read_text())
+            current = json.loads(settings_path.read_text(encoding="utf-8"))
         except Exception:
+            try:
+                shutil.copy2(settings_path, settings_path.with_suffix(".json.corrupt"))
+            except OSError:
+                pass
             current = {}
     merged = {**current, **desired}
     if merged != current:
-        settings_path.write_text(json.dumps(merged, indent=2) + "\n")
+        settings_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     return acp_dir
 
 
