@@ -200,10 +200,57 @@ Diagnose the failure from the upstream ARM64 reference diff and the annotated x6
 """
 
 
-def build_ci_claude_command(claude_exe: str, *, max_budget_usd: float) -> list[str]:
+def resolve_claude_invocation() -> list[str]:
+    """Resolve the Claude CLI invocation prefix, bypassing `.cmd` wrappers on Windows."""
+    exe = shutil.which("claude.exe")
+    if exe:
+        return [exe]
+    cmd = shutil.which("claude") or shutil.which("claude.cmd")
+    if not cmd:
+        return []
+    cmd_path = pathlib.Path(cmd)
+    if cmd_path.suffix.lower() in {".cmd", ".bat"}:
+        for base_dir in (cmd_path.resolve().parent, cmd_path.parent):
+            cli_js = base_dir / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+            if cli_js.is_file():
+                node_exe = (
+                    shutil.which("node.exe")
+                    or shutil.which("node")
+                    or (str(base_dir / "node.exe") if (base_dir / "node.exe").is_file() else None)
+                )
+                if node_exe:
+                    return [node_exe, os.fspath(cli_js)]
+    return [cmd]
+
+
+def extract_safe_claude_meta(raw_stdout: str) -> str:
+    """Extract only safe non-content metadata fields from Claude JSON output."""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return "meta=empty"
+    data = None
+    for candidate in (text, text.splitlines()[-1].strip()):
+        try:
+            parsed = json.loads(candidate)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            data = parsed
+            break
+    if data is None:
+        return "meta=non_json"
+    safe_keys = ("subtype", "is_error", "num_turns", "terminal_reason", "duration_ms")
+    parts = [f"{k}={data[k]}" for k in safe_keys if k in data]
+    if not parts:
+        return "meta=none"
+    return redact_secrets(" ".join(parts))
+
+
+def build_ci_claude_command(claude_cmd_prefix: str | list[str], *, max_budget_usd: float) -> list[str]:
     """Build the non-interactive `claude` CLI command accepting the prompt on stdin."""
+    prefix = [claude_cmd_prefix] if isinstance(claude_cmd_prefix, str) else list(claude_cmd_prefix)
     return [
-        claude_exe,
+        *prefix,
         "-p",
         "--permission-mode",
         "bypassPermissions",
@@ -431,7 +478,38 @@ def run_self_tests() -> int:
     for forbidden_tok in ("gateway.example.invalid", "sk-dummy-token-987654", "dummy-code-model"):
         assert forbidden_tok not in pr_body
 
-    print("[OK] ci_ai_repair.py self-tests passed (redact_secrets, hardened_env, onboarding, cmd, prompt, sanitized_pr)")
+    with tempfile.TemporaryDirectory() as td:
+        tmp = pathlib.Path(td)
+        (tmp / "claude.cmd").write_text("@echo off\n", encoding="utf-8")
+        (tmp / "node.exe").write_bytes(b"")
+        cli_js = tmp / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+        cli_js.parent.mkdir(parents=True, exist_ok=True)
+        cli_js.write_text("console.log('ok');\n", encoding="utf-8")
+        old_path = os.environ.get("PATH", "")
+        try:
+            os.environ["PATH"] = td
+            inv = resolve_claude_invocation()
+        finally:
+            os.environ["PATH"] = old_path
+        assert len(inv) == 2 and inv[1].endswith("cli.js"), f"Unexpected invocation: {inv}"
+        assert build_ci_claude_command(inv, max_budget_usd=5.0)[:2] == inv
+
+    sample_out = json.dumps({
+        "subtype": "success",
+        "is_error": False,
+        "num_turns": 6,
+        "terminal_reason": "completed",
+        "duration_ms": 1234,
+        "result": "SECRET_BODY sk-dummy-token-987654",
+        "errors": ["should not appear"],
+        "modelUsage": {"dummy-code-model": {"inputTokens": 10}},
+    })
+    meta = extract_safe_claude_meta(sample_out)
+    assert "subtype=success" in meta and "num_turns=6" in meta
+    for forbidden in ("SECRET_BODY", "sk-dummy-token-987654", "should not appear", "modelUsage", "dummy-code-model"):
+        assert forbidden not in meta
+
+    print("[OK] ci_ai_repair.py self-tests passed (redact_secrets, hardened_env, onboarding, resolve, meta, cmd, prompt, sanitized_pr)")
     return 0
 
 
@@ -442,7 +520,7 @@ def main() -> int:
     ap.add_argument("--pr-body-out", type=pathlib.Path, help="Write sanitized PR body Markdown to this path.")
     ap.add_argument("--upstream-base", default="main", help="Base ref for upstream diff (default: main).")
     ap.add_argument("--upstream-head", default="upstream/main", help="Head ref for upstream diff (default: upstream/main).")
-    ap.add_argument("--max-budget-usd", type=float, default=3.0, help="Claude --max-budget-usd cap (default: 3.0).")
+    ap.add_argument("--max-budget-usd", type=float, default=5.0, help="Claude --max-budget-usd cap (default: 5.0).")
     ap.add_argument("--timeout", type=int, default=600, help="Claude execution timeout in seconds (default: 600).")
     ap.add_argument("--dry-run", action="store_true", help="Collect sanitized diagnostics and exit without invoking Claude.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
@@ -491,14 +569,14 @@ def main() -> int:
             print(f"[DRY-RUN] Target: v{version} ({bin_sha[:12]}), prompt_chars={len(prompt)}")
             return 0
 
-        claude_exe = shutil.which("claude.exe") or shutil.which("claude") or shutil.which("claude.cmd")
-        if not claude_exe:
+        claude_prefix = resolve_claude_invocation()
+        if not claude_prefix:
             print("[ERR] `claude` CLI not found on PATH.", file=sys.stderr)
             return 1
 
         ensure_claude_onboarding_file()
         child_env = build_claude_child_env()
-        claude_cmd = build_ci_claude_command(claude_exe, max_budget_usd=args.max_budget_usd)
+        claude_cmd = build_ci_claude_command(claude_prefix, max_budget_usd=args.max_budget_usd)
 
         t0 = time.monotonic()
         res = subprocess.run(
@@ -514,8 +592,9 @@ def main() -> int:
             check=False,
         )
         elapsed = time.monotonic() - t0
+        meta = extract_safe_claude_meta(res.stdout or "")
         # Privacy: never print raw Claude stdout/stderr to CI logs
-        print(f"[INFO] Claude process finished (rc={res.returncode}, elapsed={elapsed:.1f}s)")
+        print(f"[INFO] Claude process finished (rc={res.returncode}, elapsed={elapsed:.1f}s, {meta})")
         if res.returncode != 0:
             print(f"[ERR] Headless Claude exited with {res.returncode}.", file=sys.stderr)
             return 1

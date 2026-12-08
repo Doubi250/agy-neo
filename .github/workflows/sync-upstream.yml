@@ -388,6 +388,7 @@ jobs:
           ANTHROPIC_BASE_URL: ${{ secrets.AI_REPAIR_BASE_URL }}
           ANTHROPIC_AUTH_TOKEN: ${{ secrets.AI_REPAIR_API_KEY }}
           ANTHROPIC_MODEL: ${{ secrets.AI_REPAIR_MODEL }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           python -X utf8 ci_ai_repair.py `
             --binary "$env:RUNNER_TEMP\antigravity-cli.exe" `
