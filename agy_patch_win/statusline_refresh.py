@@ -8,6 +8,7 @@ from . import disasm
 from .pe import PEInfo
 from .x64 import (
     PatchSite,
+    decode_jcc_target,
     decode_rel32,
     encode_call_rel32,
     encode_jcc_rel8,
@@ -103,10 +104,422 @@ def _extract_lastrun_offsets(
     raise RuntimeError("StatusLineRunner.Run: unexpected time.Time load sequence before time.Since")
 
 
+def _build_idle_refresh_gate(
+    gate_va: int,
+    target_va: int,
+    m_sp: int,
+    runner_off: int,
+    wall_off: int,
+    ext_off: int,
+    loc_off: int,
+    time_since_va: int,
+    trigger_va: int,
+) -> bytes:
+    """Assemble the 70-byte 15s idle statusline refresh gate jumping to `target_va`."""
+    # Assemble gate (70B, zero stack-arg calls):
+    #   0:  mov rax, [rsp + m_sp]              (8B)
+    #   8:  mov rax, [rax + runner_off]        (7B)
+    #  15:  test rax, rax                      (3B)
+    #  18:  je done                            (2B) -> jumps to byte 65 (`jmp target_va`)
+    #  20:  mov rbx, [rax + ext_off]           (4B)
+    #  24:  mov rcx, [rax + loc_off]           (4B)
+    #  28:  mov rax, [rax + wall_off]          (4B)
+    #  32:  call time.Since                    (5B)
+    #  37:  movabs rcx, 15s (0x37e11d600)      (10B)
+    #  47:  cmp rax, rcx                       (3B)
+    #  50:  jl done                            (2B) -> jumps to byte 65 (`jmp target_va`)
+    #  52:  mov rax, [rsp + m_sp]              (8B)
+    #  60:  call triggerStatusLineUpdate       (5B)
+    #  65:  jmp target_va                      (5B)
+    done_va = gate_va + 65
+    patch = bytearray()
+    patch += b"\x48\x8b\x84\x24" + struct.pack("<I", m_sp)
+    patch += b"\x48\x8b\x80" + struct.pack("<I", runner_off)
+    patch += b"\x48\x85\xc0"
+    patch += encode_jcc_rel8(gate_va + 18, done_va, 0x4)  # je
+    patch += b"\x48\x8b\x58" + bytes([ext_off])
+    patch += b"\x48\x8b\x48" + bytes([loc_off])
+    patch += b"\x48\x8b\x40" + bytes([wall_off])
+    patch += encode_call_rel32(gate_va + 32, time_since_va)
+    patch += b"\x48\xb9" + struct.pack("<Q", IDLE_REFRESH_NS)
+    patch += b"\x48\x39\xc8"
+    patch += encode_jcc_rel8(gate_va + 50, done_va, 0xC)  # jl
+    patch += b"\x48\x8b\x84\x24" + struct.pack("<I", m_sp)
+    patch += encode_call_rel32(gate_va + 60, trigger_va)
+    patch += encode_jmp_rel32(done_va, target_va)
+    return bytes(patch)
+
+
+def _unique_val(hits: list[int], label: str) -> int:
+    if len(hits) != 1:
+        raise RuntimeError(f"userInputLoop (reworked): expected 1 {label}, got {len(hits)}")
+    return hits[0]
+
+
+def _resolve_site_15_ticker_gate(
+    data: bytes | bytearray,
+    pe: PEInfo,
+    funcs: dict[str, tuple[int, int]],
+    runner_off: int,
+    wall_off: int,
+    ext_off: int,
+    loc_off: int,
+    time_since_va: int,
+    trigger_va: int,
+) -> tuple[PatchSite, ...]:
+    """Resolve `statusline-refresh` on reworked (v1.5.26+) `userInputLoop` via ticker -> selectgo -> twin."""
+    u_bounds = funcs["userInputLoop"]
+    u_start, u_end = u_bounds
+    new_ticker_va = pe.off_to_va(funcs["timeNewTicker"][0]) if "timeNewTicker" in funcs else None
+    selectgo_va = pe.off_to_va(funcs["selectgo"][0]) if "selectgo" in funcs else None
+    if selectgo_va is None:
+        raise RuntimeError("userInputLoop (reworked): missing required symbol `runtime.selectgo`")
+
+    if disasm.HAS_ICED_X86:
+        non_nop = [(off, insn) for off, insn in disasm.decode_function(data, pe, u_bounds) if not disasm.is_nop_insn(insn)]
+
+        # 2. Ticker slot: `mov eax, 0x1dcd6500` + `call time.NewTicker` + `mov [rsp+T], rax`
+        tick_hits: list[tuple[int, int]] = []
+        for i in range(min(len(non_nop) - 2, 60)):
+            _, i0 = non_nop[i]
+            off1, i1 = non_nop[i + 1]
+            _, i2 = non_nop[i + 2]
+            if (
+                i0.mnemonic == disasm.Mnemonic.MOV
+                and i0.op0_kind == disasm.OpKind.REGISTER
+                and i0.op0_register == disasm.Register.EAX
+                and i0.op1_kind == disasm.OpKind.IMMEDIATE32
+                and i0.immediate(1) == 500_000_000
+                and i1.mnemonic == disasm.Mnemonic.CALL
+                and i1.op0_kind == disasm.OpKind.NEAR_BRANCH64
+                and (new_ticker_va is None or i1.near_branch_target == new_ticker_va)
+                and i2.mnemonic == disasm.Mnemonic.MOV
+                and i2.op0_kind == disasm.OpKind.MEMORY
+                and i2.memory_base == disasm.Register.RSP
+                and i2.op1_kind == disasm.OpKind.REGISTER
+                and i2.op1_register == disasm.Register.RAX
+            ):
+                disp = struct.unpack("<q", struct.pack("<Q", i2.memory_displacement))[0]
+                tick_hits.append((i, disp))
+        if len(tick_hits) != 1:
+            raise RuntimeError(f"userInputLoop (reworked): expected 1 500ms time.NewTicker setup, got {len(tick_hits)}")
+        tick_idx, tick_slot = tick_hits[0]
+
+        # 1. Manager slot: unique `mov [rsp+M], rax` in prologue before ticker setup
+        mgr_hits: list[int] = []
+        for _, insn in non_nop[:tick_idx]:
+            if (
+                insn.mnemonic == disasm.Mnemonic.MOV
+                and insn.op0_kind == disasm.OpKind.MEMORY
+                and insn.memory_base == disasm.Register.RSP
+                and insn.op1_kind == disasm.OpKind.REGISTER
+                and insn.op1_register == disasm.Register.RAX
+            ):
+                mgr_hits.append(struct.unpack("<q", struct.pack("<Q", insn.memory_displacement))[0])
+        mgr_slot = _unique_val(mgr_hits, "prologue `mov [rsp+M], rax` manager slot")
+
+        # 3. Ticker.C: `mov reg, [rsp+tick_slot]; mov reg, [reg]; mov [rsp+C], reg`
+        chan_hits: list[int] = []
+        for i in range(len(non_nop) - 2):
+            _, i0 = non_nop[i]
+            _, i1 = non_nop[i + 1]
+            _, i2 = non_nop[i + 2]
+            if (
+                i0.mnemonic == disasm.Mnemonic.MOV
+                and i0.op0_kind == disasm.OpKind.REGISTER
+                and i0.op0_register in disasm.GPR64_REGS
+                and i0.op1_kind == disasm.OpKind.MEMORY
+                and i0.memory_base == disasm.Register.RSP
+                and struct.unpack("<q", struct.pack("<Q", i0.memory_displacement))[0] == tick_slot
+                and i1.mnemonic == disasm.Mnemonic.MOV
+                and i1.op0_kind == disasm.OpKind.REGISTER
+                and i1.op0_register == i0.op0_register
+                and i1.op1_kind == disasm.OpKind.MEMORY
+                and i1.memory_base == i0.op0_register
+                and i1.memory_index == disasm.Register.NONE
+                and struct.unpack("<q", struct.pack("<Q", i1.memory_displacement))[0] == 0
+                and i2.mnemonic == disasm.Mnemonic.MOV
+                and i2.op0_kind == disasm.OpKind.MEMORY
+                and i2.memory_base == disasm.Register.RSP
+                and i2.op1_kind == disasm.OpKind.REGISTER
+                and i2.op1_register == i0.op0_register
+            ):
+                chan_hits.append(struct.unpack("<q", struct.pack("<Q", i2.memory_displacement))[0])
+        chan_slot = _unique_val(chan_hits, f"Ticker.C load for slot {hex(tick_slot)}")
+
+        # 4. Case slot: `mov reg, [rsp+chan_slot]; mov [rsp+E], reg`
+        case_hits: list[int] = []
+        for i in range(len(non_nop) - 1):
+            _, i0 = non_nop[i]
+            _, i1 = non_nop[i + 1]
+            if (
+                i0.mnemonic == disasm.Mnemonic.MOV
+                and i0.op0_kind == disasm.OpKind.REGISTER
+                and i0.op0_register in disasm.GPR64_REGS
+                and i0.op1_kind == disasm.OpKind.MEMORY
+                and i0.memory_base == disasm.Register.RSP
+                and struct.unpack("<q", struct.pack("<Q", i0.memory_displacement))[0] == chan_slot
+                and i1.mnemonic == disasm.Mnemonic.MOV
+                and i1.op0_kind == disasm.OpKind.MEMORY
+                and i1.memory_base == disasm.Register.RSP
+                and i1.op1_kind == disasm.OpKind.REGISTER
+                and i1.op1_register == i0.op0_register
+            ):
+                case_hits.append(struct.unpack("<q", struct.pack("<Q", i1.memory_displacement))[0])
+        case_slot = _unique_val(case_hits, f"select-case store for channel slot {hex(chan_slot)}")
+
+        # 5. selectgo: find unique call where `lea rax, [rsp+base]` and `nsends + nrecvs` encompass `case_slot`
+        sel_cands: list[tuple[int, int, int]] = []
+        for i, (off, insn) in enumerate(non_nop):
+            if (
+                insn.mnemonic == disasm.Mnemonic.CALL
+                and insn.op0_kind == disasm.OpKind.NEAR_BRANCH64
+                and insn.near_branch_target == selectgo_va
+            ):
+                base: int | None = None
+                nsends: int | None = None
+                nrecvs: int | None = None
+                nrecvs_from_edi = False
+                for _, prev in reversed(non_nop[max(0, i - 12) : i]):
+                    if (
+                        base is None
+                        and prev.mnemonic == disasm.Mnemonic.LEA
+                        and prev.op0_kind == disasm.OpKind.REGISTER
+                        and prev.op0_register == disasm.Register.RAX
+                        and prev.op1_kind == disasm.OpKind.MEMORY
+                        and prev.memory_base == disasm.Register.RSP
+                    ):
+                        base = struct.unpack("<q", struct.pack("<Q", prev.memory_displacement))[0]
+                    elif nsends is None and prev.op0_kind == disasm.OpKind.REGISTER and prev.op0_register in (disasm.Register.EDI, disasm.Register.RDI):
+                        if prev.mnemonic == disasm.Mnemonic.XOR and prev.op1_kind == disasm.OpKind.REGISTER and prev.op1_register == prev.op0_register:
+                            nsends = 0
+                        elif prev.mnemonic == disasm.Mnemonic.MOV and prev.op1_kind in (disasm.OpKind.IMMEDIATE32, disasm.OpKind.IMMEDIATE64):
+                            nsends = int(prev.immediate(1))
+                    elif nrecvs is None and not nrecvs_from_edi and prev.op0_kind == disasm.OpKind.REGISTER and prev.op0_register in (disasm.Register.ESI, disasm.Register.RSI):
+                        if prev.mnemonic == disasm.Mnemonic.XOR and prev.op1_kind == disasm.OpKind.REGISTER and prev.op1_register == prev.op0_register:
+                            nrecvs = 0
+                        elif prev.mnemonic == disasm.Mnemonic.MOV and prev.op1_kind in (disasm.OpKind.IMMEDIATE32, disasm.OpKind.IMMEDIATE64):
+                            nrecvs = int(prev.immediate(1))
+                        elif prev.mnemonic == disasm.Mnemonic.MOV and prev.op1_kind == disasm.OpKind.REGISTER and prev.op1_register in (disasm.Register.EDI, disasm.Register.RDI):
+                            nrecvs_from_edi = True
+                if nrecvs is None and nrecvs_from_edi and nsends is not None:
+                    nrecvs = nsends
+                if base is not None and nsends is not None and nrecvs is not None:
+                    total = nsends + nrecvs
+                    if 1 <= total <= 64 and (case_slot - base) % 16 == 0 and 0 <= (case_slot - base) // 16 < total:
+                        sel_cands.append((i, off, (case_slot - base) // 16))
+        if len(sel_cands) != 1:
+            raise RuntimeError(f"userInputLoop (reworked): expected 1 selectgo with ticker case in range, got {sel_cands}")
+        sel_idx, _, case_index = sel_cands[0]
+
+        # 6. Dispatch: `cmp rax, const` + `je <handler>` for `case_index` and `case_index + 1`
+        def _dispatch(const: int) -> int:
+            tgts: list[int] = []
+            for j in range(sel_idx + 1, len(non_nop) - 1):
+                _, c_ins = non_nop[j]
+                _, j_ins = non_nop[j + 1]
+                if (
+                    c_ins.mnemonic == disasm.Mnemonic.CMP
+                    and c_ins.op0_kind == disasm.OpKind.REGISTER
+                    and c_ins.op0_register == disasm.Register.RAX
+                    and c_ins.op1_kind in (disasm.OpKind.IMMEDIATE8TO64, disasm.OpKind.IMMEDIATE32TO64, disasm.OpKind.IMMEDIATE32)
+                    and c_ins.immediate(1) == const
+                    and j_ins.mnemonic == disasm.Mnemonic.JE
+                ):
+                    tgts.append(j_ins.near_branch_target)
+            return _unique_val(tgts, f"dispatch for case {const}")
+
+        handler_va = _dispatch(case_index)
+        twin_va = _dispatch(case_index + 1)
+    else:
+        # Pure-stdlib x86-64 fallback when iced-x86 is absent
+        tick_pat = b"\xb8\x00\x65\xcd\x1d\xe8"
+        tick_hits_fb: list[tuple[int, int]] = []
+        for p in find_all(data, tick_pat, (u_start, min(u_end, u_start + 0x180))):
+            if p + 18 <= u_end and data[p + 10 : p + 14] == b"\x48\x89\x84\x24":
+                tgt = decode_rel32(data, p + 5, pe.off_to_va(p + 5), 0xE8)
+                if new_ticker_va is None or tgt == new_ticker_va:
+                    tick_hits_fb.append((p, struct.unpack_from("<I", data, p + 14)[0]))
+        if len(tick_hits_fb) != 1:
+            raise RuntimeError(f"userInputLoop (reworked): expected 1 500ms time.NewTicker setup, got {len(tick_hits_fb)}")
+        tick_mov_off, tick_slot = tick_hits_fb[0]
+
+        mgr_hits_fb = [
+            struct.unpack_from("<I", data, p + 4)[0]
+            for p in find_all(data, b"\x48\x89\x84\x24", (u_start, tick_mov_off))
+        ]
+        mgr_slot = _unique_val(mgr_hits_fb, "prologue `mov [rsp+M], rax` manager slot")
+
+        # Ticker.C: `mov r, [rsp+tick_slot]` (7/8B) + `mov r, [r]` (3B, non-rbp/r12/r13) + `mov [rsp+C], r` (8B)
+        tick_b = struct.pack("<I", tick_slot)
+        chan_hits_fb: list[int] = []
+        for p in range(u_start, u_end - 19):
+            if data[p] in (0x48, 0x4C) and data[p + 1] == 0x8B and (data[p + 2] & 0xC7) == 0x84 and data[p + 3] == 0x24 and data[p + 4 : p + 8] == tick_b:
+                rex_bit = 1 if data[p] == 0x4C else 0
+                reg_low = (data[p + 2] >> 3) & 7
+                if reg_low in (4, 5):
+                    continue
+                exp_rex2 = 0x4D if rex_bit else 0x48
+                exp_modrm2 = (reg_low << 3) | reg_low
+                if (
+                    data[p + 8 : p + 11] == bytes([exp_rex2, 0x8B, exp_modrm2])
+                    and data[p + 11 : p + 15] == bytes([data[p], 0x89, data[p + 2], 0x24])
+                ):
+                    chan_hits_fb.append(struct.unpack_from("<I", data, p + 15)[0])
+        chan_slot = _unique_val(chan_hits_fb, f"Ticker.C load for slot {hex(tick_slot)}")
+
+        chan_b = struct.pack("<I", chan_slot)
+        case_hits_fb: list[int] = []
+        for p in range(u_start, u_end - 16):
+            if (
+                data[p] in (0x48, 0x4C)
+                and data[p + 1] == 0x8B
+                and (data[p + 2] & 0xC7) == 0x84
+                and data[p + 3] == 0x24
+                and data[p + 4 : p + 8] == chan_b
+                and data[p + 8 : p + 12] == bytes([data[p], 0x89, data[p + 2], 0x24])
+            ):
+                case_hits_fb.append(struct.unpack_from("<I", data, p + 12)[0])
+        case_slot = _unique_val(case_hits_fb, f"select-case store for channel slot {hex(chan_slot)}")
+
+        sel_cands_fb: list[tuple[int, int]] = []
+        for call_off in find_calls_to(data, pe, u_bounds, selectgo_va):
+            win = bytes(data[max(u_start, call_off - 48) : call_off])
+            base_fb: int | None = None
+            idx_lea = win.rfind(b"\x48\x8d\x84\x24")
+            if idx_lea != -1 and idx_lea + 8 <= len(win):
+                base_fb = struct.unpack_from("<I", win, idx_lea + 4)[0]
+            nsends_fb: int | None = None
+            if b"\x31\xff" in win or b"\x48\x31\xff" in win:
+                nsends_fb = 0
+            else:
+                i_bf = win.rfind(b"\xbf")
+                if i_bf != -1 and i_bf + 5 <= len(win):
+                    nsends_fb = struct.unpack_from("<I", win, i_bf + 1)[0]
+            nrecvs_fb: int | None = None
+            if b"\x31\xf6" in win or b"\x48\x31\xf6" in win:
+                nrecvs_fb = 0
+            elif b"\x89\xfe" in win and nsends_fb is not None:
+                nrecvs_fb = nsends_fb
+            else:
+                i_be = win.rfind(b"\xbe")
+                if i_be != -1 and i_be + 5 <= len(win):
+                    nrecvs_fb = struct.unpack_from("<I", win, i_be + 1)[0]
+            if base_fb is not None and nsends_fb is not None and nrecvs_fb is not None:
+                total_fb = nsends_fb + nrecvs_fb
+                if 1 <= total_fb <= 64 and (case_slot - base_fb) % 16 == 0 and 0 <= (case_slot - base_fb) // 16 < total_fb:
+                    sel_cands_fb.append((call_off, (case_slot - base_fb) // 16))
+        if len(sel_cands_fb) != 1:
+            raise RuntimeError(f"userInputLoop (reworked): expected 1 selectgo with ticker case in range, got {sel_cands_fb}")
+        sel_off, case_index = sel_cands_fb[0]
+
+        def _dispatch_fb(const: int) -> int:
+            pats = [b"\x48\x3d" + struct.pack("<I", const)]
+            if -128 <= const <= 127:
+                pats.append(b"\x48\x83\xf8" + struct.pack("<b", const))
+            tgts: list[int] = []
+            for pat in pats:
+                for cp in find_all(data, pat, (sel_off, u_end)):
+                    jp = cp + len(pat)
+                    dec = decode_jcc_target(data, jp, pe.off_to_va(jp))
+                    if dec is not None and dec[0] == 0x4:  # je
+                        tgts.append(dec[2])
+            return _unique_val(tgts, f"dispatch for case {const}")
+
+        handler_va = _dispatch_fb(case_index)
+        twin_va = _dispatch_fb(case_index + 1)
+
+    handler_off = pe.va_to_off(handler_va)
+    twin_off = pe.va_to_off(twin_va)
+    gate_core = _build_idle_refresh_gate(
+        handler_va, twin_va, mgr_slot, runner_off, wall_off, ext_off, loc_off, time_since_va, trigger_va
+    )
+
+    if bytes(data[handler_off : handler_off + len(gate_core)]) == gate_core:
+        end_scan = handler_off + len(gate_core)
+        while end_scan < u_end and data[end_scan] == 0x90:
+            end_scan += 1
+        handler_len = end_scan - handler_off
+        if not (70 <= handler_len <= 160):
+            raise RuntimeError(f"userInputLoop (reworked): unexpected patched handler span {handler_len}B")
+        patched = gate_core + nops(handler_len - len(gate_core))
+        original: bytes | None = None
+    else:
+        if disasm.HAS_ICED_X86:
+            def _decode_case_block(start_off: int, label: str) -> tuple[int, list[tuple[str, int] | bytes]]:
+                shape: list[tuple[str, int] | bytes] = []
+                end_off: int | None = None
+                for off, insn in disasm.decode_function(data, pe, (start_off, min(u_end, start_off + 200))):
+                    if disasm.is_nop_insn(insn):
+                        continue
+                    if insn.mnemonic in (disasm.Mnemonic.CALL, disasm.Mnemonic.JMP) and insn.op0_kind == disasm.OpKind.NEAR_BRANCH64:
+                        shape.append((str(insn.mnemonic), insn.near_branch_target))
+                    else:
+                        shape.append(bytes(data[off : off + insn.len]))
+                    if insn.mnemonic == disasm.Mnemonic.JMP:
+                        end_off = off + insn.len
+                        break
+                if end_off is None:
+                    raise RuntimeError(f"userInputLoop (reworked): could not find trailing jmp in {label}")
+                return end_off, shape
+
+            handler_end, handler_shape = _decode_case_block(handler_off, f"case {case_index}")
+            _, twin_shape = _decode_case_block(twin_off, f"twin case {case_index + 1}")
+            handler_len = handler_end - handler_off
+            if handler_shape != twin_shape:
+                raise RuntimeError(
+                    f"userInputLoop (reworked): case {case_index} handler {hex(handler_va)} and twin {hex(twin_va)} differ"
+                )
+            for off, insn in disasm.decode_function(data, pe, u_bounds):
+                if insn.op0_kind in (disasm.OpKind.NEAR_BRANCH64, disasm.OpKind.NEAR_BRANCH32, disasm.OpKind.NEAR_BRANCH16):
+                    tgt = insn.near_branch_target
+                    if handler_va < tgt < handler_va + handler_len:
+                        raise RuntimeError(
+                            f"userInputLoop (reworked): branch at {hex(pe.off_to_va(off))} lands inside handler interior ({hex(tgt)})"
+                        )
+        else:
+            def _find_case_jmp_end(start_off: int) -> tuple[int, int] | None:
+                for scan in range(start_off + 40, min(u_end, start_off + 160) - 4):
+                    tgt = decode_rel32(data, scan, pe.off_to_va(scan), 0xE9)
+                    if tgt is not None and pe.off_to_va(u_start) < tgt < pe.off_to_va(u_end):
+                        return scan + 5, tgt
+                return None
+
+            h_res = _find_case_jmp_end(handler_off)
+            t_res = _find_case_jmp_end(twin_off)
+            if h_res is None or t_res is None or h_res[1] != t_res[1]:
+                raise RuntimeError("userInputLoop (reworked): could not match handler/twin tail jump (stdlib)")
+            handler_end = h_res[0]
+            twin_end = t_res[0]
+            handler_len = handler_end - handler_off
+            mgr_load = b"\x48\x8b\x84\x24" + struct.pack("<I", mgr_slot)
+            if mgr_load not in data[twin_off:twin_end]:
+                raise RuntimeError("userInputLoop (reworked): twin handler missing manager load (stdlib)")
+
+        if len(gate_core) > handler_len:
+            raise RuntimeError(f"userInputLoop (reworked): gate ({len(gate_core)}B) exceeds {handler_len}B")
+        mgr_load = b"\x48\x8b\x84\x24" + struct.pack("<I", mgr_slot)
+        if mgr_load not in data[handler_off:handler_end]:
+            raise RuntimeError(f"userInputLoop (reworked): case {case_index} handler does not load manager from [rsp+{hex(mgr_slot)}]")
+        patched = gate_core + nops(handler_len - len(gate_core))
+        original = bytes(data[handler_off:handler_end])
+
+    return (
+        PatchSite(
+            "statusline-refresh",
+            "store.(*Manager).userInputLoop -> 15s idle statusline refresh",
+            handler_va,
+            handler_off,
+            original,
+            patched,
+        ),
+    )
+
+
 def _resolve_statusline_refresh_sites(
     data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
 ) -> tuple[PatchSite, ...]:
-    """Convert the duplicate idle select case in `userInputLoop` into a 15s statusline refresh."""
+    """Convert the duplicate idle select case (or reworked ticker case) in `userInputLoop` into a 15s statusline refresh."""
     u_bounds = funcs["userInputLoop"]
     t_bounds = funcs["triggerStatusLineUpdate"]
     r_bounds = funcs["StatusLineRunnerRun"]
@@ -201,48 +614,21 @@ def _resolve_statusline_refresh_sites(
         while end_scan < u_bounds[1] and not (data[end_scan] == 0x90 and data[end_scan + 1 : end_scan + 5] == b"\x48\x8b\x84\x24"):
             end_scan += 1
         blk2_size = (end_scan + 1) - blk2_off
+    elif len(hits) == 0:
+        return _resolve_site_15_ticker_gate(
+            data, pe, funcs, runner_off, wall_off, ext_off, loc_off, time_since_va, trigger_va
+        )
     else:
         raise RuntimeError(f"userInputLoop: expected 1 or 2 idle select hits, found {len(hits)}")
 
     blk1_va = pe.off_to_va(blk1_off)
     blk2_va = pe.off_to_va(blk2_off)
-
-    # Assemble blk2 (fits comfortably in ~70B <= 94B, zero stack-arg calls):
-    #   0:  mov rax, [rsp + m_sp]              (8B)
-    #   8:  mov rax, [rax + runner_off]        (7B)
-    #  15:  test rax, rax                      (3B)
-    #  18:  je done                            (2B) -> jumps to byte 65 (`jmp blk1_va`)
-    #  20:  mov rbx, [rax + ext_off]           (4B)
-    #  24:  mov rcx, [rax + loc_off]           (4B)
-    #  28:  mov rax, [rax + wall_off]          (4B)
-    #  32:  call time.Since                    (5B)
-    #  37:  movabs rcx, 15s (0x37e11d600)      (10B)
-    #  47:  cmp rax, rcx                       (3B)
-    #  50:  jl done                            (2B) -> jumps to byte 65 (`jmp blk1_va`)
-    #  52:  mov rax, [rsp + m_sp]              (8B)
-    #  60:  call triggerStatusLineUpdate       (5B)
-    #  65:  jmp blk1_va                        (5B)
-    #  70:  nop * (blk2_size - 70)
-    done_va = blk2_va + 65
-    patch = bytearray()
-    patch += b"\x48\x8b\x84\x24" + struct.pack("<I", m_sp)
-    patch += b"\x48\x8b\x80" + struct.pack("<I", runner_off)
-    patch += b"\x48\x85\xc0"
-    patch += encode_jcc_rel8(blk2_va + 18, done_va, 0x4)  # je
-    patch += b"\x48\x8b\x58" + bytes([ext_off])
-    patch += b"\x48\x8b\x48" + bytes([loc_off])
-    patch += b"\x48\x8b\x40" + bytes([wall_off])
-    patch += encode_call_rel32(blk2_va + 32, time_since_va)
-    patch += b"\x48\xb9" + struct.pack("<Q", IDLE_REFRESH_NS)
-    patch += b"\x48\x39\xc8"
-    patch += encode_jcc_rel8(blk2_va + 50, done_va, 0xC)  # jl
-    patch += b"\x48\x8b\x84\x24" + struct.pack("<I", m_sp)
-    patch += encode_call_rel32(blk2_va + 60, trigger_va)
-    patch += encode_jmp_rel32(done_va, blk1_va)
-    if len(patch) > blk2_size:
-        raise RuntimeError(f"userInputLoop: patched blk2 ({len(patch)}B) exceeds {blk2_size}B")
-    patch += nops(blk2_size - len(patch))
-    patched = bytes(patch)
+    gate = _build_idle_refresh_gate(
+        blk2_va, blk1_va, m_sp, runner_off, wall_off, ext_off, loc_off, time_since_va, trigger_va
+    )
+    if len(gate) > blk2_size:
+        raise RuntimeError(f"userInputLoop: patched blk2 ({len(gate)}B) exceeds {blk2_size}B")
+    patched = gate + nops(blk2_size - len(gate))
 
     return (
         PatchSite(

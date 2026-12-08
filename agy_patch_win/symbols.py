@@ -22,7 +22,11 @@ WIN_EXTRA_SYMBOLS: dict[str, str] = {
 }
 
 TARGET_SYMBOLS: dict[str, str] = {**UPSTREAM_TARGET_SYMBOLS, **WIN_EXTRA_SYMBOLS}
-OPTIONAL_SYMBOLS: dict[str, str] = dict(UPSTREAM_OPTIONAL_SYMBOLS)
+OPTIONAL_SYMBOLS: dict[str, str] = {
+    **UPSTREAM_OPTIONAL_SYMBOLS,
+    "selectgo": "runtime.selectgo",
+    "timeNewTicker": "time.NewTicker",
+}
 
 
 def all_known_symbols() -> dict[str, str]:

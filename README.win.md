@@ -27,7 +27,7 @@ Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/a
 | `statusline-refresh` | Adds a 15s idle ticker in `userInputLoop` for live countdown telemetry |
 | `cache-keepalive` | Preserves gateway `SessionId`, routes gateway requests through `keepAlives`, skips subagents/placeholder models, NOPs `trimLastBlock` cave, honors `AGY_CACHE_MAX_TOUCHES`, and exports 52-bit telemetry to `StatusLineData.CacheKeepalive` |
 | `tui-brand` | Changes the TUI top banner & UI title from `"Antigravity CLI"` to `"Antigravity Neo"` as an immediate visual indicator that patches are loaded |
-| `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.5.25`) |
+| `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.5.26`) |
 
 > **Note**: All 22 upstream binary patch groups are active (`excluded_groups = []`). Only upstream shell helpers (`statusline.sh`, `title.sh`) are omitted because live telemetry (`↻N XmYYs` / `↻N cool` / `✗cache`) is rendered directly by `agy-powerline` via `$cache`.
 
