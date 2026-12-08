@@ -81,8 +81,13 @@ jobs:
           $probedBinary = "false"
 
           if ($hasTemplates) {
-            python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
-            python -X utf8 sync_upstream.py --apply --wire --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --report $reportPath
+            $manifestJsonPath = "$env:RUNNER_TEMP\win64-manifest.json"
+            $dlJson = python -X utf8 check_agy_update_win.py --json --download "$env:RUNNER_TEMP\antigravity-cli.exe"
+            if ($LASTEXITCODE -ne 0) {
+              throw "check_agy_update_win.py --download failed with exit code $LASTEXITCODE"
+            }
+            $dlJson | Set-Content -Path $manifestJsonPath -Encoding utf8
+            python -X utf8 sync_upstream.py --apply --wire --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --manifest-json $manifestJsonPath --require-win64-metadata --report $reportPath
             $rc = $LASTEXITCODE
             $probedBinary = "true"
           } else {

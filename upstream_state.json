@@ -4,6 +4,12 @@
   "sync_mode": "upstream_first",
   "synced_commit": "665394fbef213cae792579bc23a7a7f90be37056",
   "latest_verified_agy_version": "1.5.25",
+  "latest_verified_win64": {
+    "version": "1.5.25",
+    "build": "4542227695927296",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.25-4542227695927296/windows-x64/cli_windows_x64.exe",
+    "sha512": "e1fed5a7e87a1235822a3714f898481bffa0597be98fa72bc6b1fce7e31930daf1b0d47c1d6ba949202d8853862551b3c9ab382d7c935a7af0e1d0bbc646f2e5"
+  },
   "tracked_groups": [
     "context-window",
     "auto-update",

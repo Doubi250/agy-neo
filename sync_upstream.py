@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ast
 import bisect
+import hashlib
 import json
 import os
 import pathlib
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+import check_agy_update_win
 import probe_agy_win as probe_agy
 from agy_patch_win import prompt_templates
 from agy_patch_win.disasm import (
@@ -737,6 +739,66 @@ def disassemble_failed_groups(
     return diagnostics
 
 
+def validate_verified_win64_state(state: dict[str, Any]) -> None:
+    """Validate `latest_verified_win64` schema and consistency with `latest_verified_agy_version`."""
+    meta = state.get("latest_verified_win64")
+    if not isinstance(meta, dict):
+        raise AssertionError("upstream_state.json missing latest_verified_win64 object")
+    ver = str(meta.get("version") or "")
+    build = str(meta.get("build") or "")
+    url = str(meta.get("url") or "")
+    sha512 = str(meta.get("sha512") or "")
+    expected_ver = str(state.get("latest_verified_agy_version") or "")
+    if not ver or ver != expected_ver:
+        raise AssertionError(
+            f"latest_verified_win64.version ({ver!r}) != latest_verified_agy_version ({expected_ver!r})"
+        )
+    if not build.isdigit():
+        raise AssertionError(f"latest_verified_win64.build must be numeric: {build!r}")
+    if f"antigravity-cli/{ver}-{build}/" not in url:
+        raise AssertionError(f"latest_verified_win64.url does not match version/build: {url!r}")
+    if not re.fullmatch(r"[0-9a-f]{128}", sha512):
+        raise AssertionError(f"latest_verified_win64.sha512 must be 128 lowercase hex chars: {sha512!r}")
+
+
+def resolve_verified_win64_metadata(
+    version: str,
+    raw: bytes | bytearray,
+    manifest_info: dict[str, Any] | None = None,
+) -> dict[str, str] | None:
+    """Resolve and verify official Windows x64 download metadata matching `raw` and `version`."""
+    actual_sha512 = hashlib.sha512(raw).hexdigest().lower()
+    if manifest_info is None:
+        try:
+            manifest_info = check_agy_update_win.fetch_manifest()
+        except (OSError, urllib.error.URLError, RuntimeError, ValueError, json.JSONDecodeError):
+            return None
+    if not isinstance(manifest_info, dict):
+        return None
+    m_ver = str(manifest_info.get("version") or manifest_info.get("latest_version") or "").strip()
+    m_url = str(manifest_info.get("url") or "").strip()
+    m_build = str(manifest_info.get("build") or "").strip()
+    if not m_build and m_url:
+        m = check_agy_update_win.VERSION_RE.search(m_url)
+        if m:
+            m_build = m.group(2)
+    m_sha512 = str(manifest_info.get("sha512") or "").strip().lower()
+    if m_ver != version:
+        return None
+    if not m_build.isdigit():
+        return None
+    if f"antigravity-cli/{version}-{m_build}/" not in m_url:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{128}", m_sha512) or m_sha512 != actual_sha512:
+        return None
+    return {
+        "version": version,
+        "build": m_build,
+        "url": m_url,
+        "sha512": m_sha512,
+    }
+
+
 def inspect_binary(
     binary: pathlib.Path,
     state: dict[str, Any],
@@ -744,6 +806,8 @@ def inspect_binary(
     apply: bool = False,
     allow_ahead_of_upstream: bool = False,
     wire: bool = False,
+    manifest_info: dict[str, Any] | None = None,
+    require_win64_metadata: bool = False,
 ) -> dict[str, Any]:
     """Check binary compatibility, auto-promote identical prompt templates, and verify x64 resolution."""
     if not binary.is_file():
@@ -792,17 +856,29 @@ def inspect_binary(
 
     try:
         sites = resolve_patch_sites(raw, version, strict=True)
+        win64_warning: str | None = None
         if apply:
             probe_agy.probe_binary(binary, in_place=False, wire=wire)
             state["latest_verified_agy_version"] = version
-        return {
+            win64_meta = resolve_verified_win64_metadata(version, raw, manifest_info=manifest_info)
+            if win64_meta is not None:
+                state["latest_verified_win64"] = win64_meta
+            elif (state.get("latest_verified_win64") or {}).get("version") != version:
+                win64_warning = (
+                    f"Verified v{version}, but official Windows x64 manifest metadata could not be matched/verified; "
+                    "keeping previous latest_verified_win64 so Scoop release gate stays on the last verified version."
+                )
+        out_res: dict[str, Any] = {
             "status": "verified",
             "binary": str(binary),
             "version": version,
             "promotion": promo,
             "site_count": len(sites),
-            "needs_human": False,
+            "needs_human": bool(win64_warning and require_win64_metadata),
         }
+        if win64_warning:
+            out_res["win64_metadata_warning"] = win64_warning
+        return out_res
     except Exception as exc:
         funcs = locate_symbols(raw, pe)
         groups = resolve_site_groups(raw, version, strict=True, pe=pe, funcs=funcs)
@@ -865,6 +941,8 @@ def render_markdown_report(result: dict[str, Any]) -> str:
                 lines.append(f"  - Failed group `{grp}`: `{err}`")
         elif bi.get("site_count") is not None:
             lines.append(f"- **Verified sites**: `{bi['site_count']}`")
+        if bi.get("win64_metadata_warning"):
+            lines.append(f"- **Warning**: {bi['win64_metadata_warning']}")
         diagnostics = bi.get("diagnostics") or []
         if diagnostics:
             lines.append("")
@@ -1108,7 +1186,45 @@ GROUP_SPECS = (
     ok_ns, _ = is_arch_port_change_inherited("agy_patch/pending.py", old_p, new_non_shared)
     assert not ok_ns, "non-shared constant change must require manual port"
 
-    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first, ast_inherited)")
+    validate_verified_win64_state(state)
+    sample_raw = b"win64-verified-binary-payload"
+    sample_sha512 = hashlib.sha512(sample_raw).hexdigest()
+    sample_url = "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.99-987654321/windows-x64/cli_windows_x64.exe"
+    meta_latest_key = resolve_verified_win64_metadata(
+        "1.5.99",
+        sample_raw,
+        manifest_info={"latest_version": "1.5.99", "build": "987654321", "url": sample_url, "sha512": sample_sha512.upper()},
+    )
+    assert meta_latest_key == {
+        "version": "1.5.99",
+        "build": "987654321",
+        "url": sample_url,
+        "sha512": sample_sha512,
+    }, meta_latest_key
+    meta_ver_key = resolve_verified_win64_metadata(
+        "1.5.99",
+        sample_raw,
+        manifest_info={"version": "1.5.99", "url": sample_url, "sha512": sample_sha512},
+    )
+    assert meta_ver_key == meta_latest_key, meta_ver_key
+    assert (
+        resolve_verified_win64_metadata(
+            "1.5.98",
+            sample_raw,
+            manifest_info={"version": "1.5.99", "build": "987654321", "url": sample_url, "sha512": sample_sha512},
+        )
+        is None
+    )
+    assert (
+        resolve_verified_win64_metadata(
+            "1.5.99",
+            sample_raw,
+            manifest_info={"version": "1.5.99", "build": "987654321", "url": sample_url, "sha512": "0" * 128},
+        )
+        is None
+    )
+
+    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first, ast_inherited, win64_release_gate)")
     return 0
 
 
@@ -1125,6 +1241,16 @@ def main() -> int:
     )
     ap.add_argument("--report", type=pathlib.Path, help="Write Markdown summary report to this path.")
     ap.add_argument("--wire", action="store_true", help="Run loopback wire behavioral check when probing binary with --apply.")
+    ap.add_argument(
+        "--manifest-json",
+        type=pathlib.Path,
+        help="Optional JSON metadata saved from `check_agy_update_win.py --json` for `latest_verified_win64`.",
+    )
+    ap.add_argument(
+        "--require-win64-metadata",
+        action="store_true",
+        help="Treat failure to verify/update `latest_verified_win64` during `--apply` as needing attention (exit 2).",
+    )
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
     args = ap.parse_args()
@@ -1135,6 +1261,11 @@ def main() -> int:
     state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
     before_state = json.dumps(state, sort_keys=True)
     result: dict[str, Any] = {"needs_human": False}
+    manifest_info = (
+        json.loads(args.manifest_json.read_text(encoding="utf-8"))
+        if args.manifest_json is not None
+        else None
+    )
 
     if not args.skip_upstream:
         up = inspect_upstream(state, apply=args.apply)
@@ -1150,6 +1281,8 @@ def main() -> int:
             apply=args.apply,
             allow_ahead_of_upstream=args.allow_ahead_of_upstream,
             wire=args.wire,
+            manifest_info=manifest_info,
+            require_win64_metadata=args.require_win64_metadata,
         )
         result["binary"] = bi
         if bi["needs_human"]:
