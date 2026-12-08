@@ -239,15 +239,18 @@ jobs:
         id: repair_gate
         if: always()
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_AI_REPAIR: ${{ inputs.run_ai_repair }}
         run: |
           $cExit = '${{ steps.classify.outputs.sync_exit }}'
           $sExit = '${{ steps.sync.outputs.sync_exit }}'
           $probed = '${{ steps.sync.outputs.probed_binary }}'
-          $manualRequested = '${{ github.event_name == ''workflow_dispatch'' && inputs.run_ai_repair }}'
+          $manualRequested = ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:RUN_AI_REPAIR -eq 'true')
           $needsAi = 'false'
           if ($cExit -eq '3' -and $sExit -eq '2' -and $probed -eq 'true') {
             $needsAi = 'true'
-          } elseif ($manualRequested -eq 'true' -and ($cExit -eq '2' -or $sExit -eq '2')) {
+          } elseif ($manualRequested -and ($cExit -eq '2' -or $sExit -eq '2')) {
             $needsAi = 'true'
           }
           $ver = ''
