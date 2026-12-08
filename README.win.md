@@ -65,7 +65,9 @@ python -X utf8 sync_upstream.py --binary D:\ProgramData\Scoop\apps\agy-neo\curre
 - **Scoop release gate (`latest_verified_win64` in [`upstream_state.json`](./upstream_state.json)) & manual repair helper ([`auto_heal_claude.py`](./auto_heal_claude.py))**:
   - `upstream_state.json` records `latest_verified_win64` (`version`, `build`, `url`, `sha512`) only after `upstream_first` and `probe_agy_win.py --wire` succeed; `Doubi250/scoop-local` gates `checkver`/`autoupdate` on this field so unadapted upstream releases are never pushed prematurely.
   - `auto_heal_claude.py` remains available for manual, opt-in invocation in an isolated Git worktree (it is no longer auto-triggered during Scoop `post_install`).
-- **Automation** (`.github/workflows/sync-upstream.yml`): runs every 12h on `windows-latest`, merges clean `upstream/main` updates, opens and auto-merges PR `auto/sync-upstream` after CI checks + `--wire` behavioral verification pass, or opens/updates an `[Upstream Sync] Manual x64 adaptation needed` Issue when exit code `2` or a merge conflict occurs.
+- **Automation & privacy-hardened AI repair (`ai-repair` Environment)** (`.github/workflows/sync-upstream.yml`, [`ci_ai_repair.py`](./ci_ai_repair.py)):
+  - Runs every 12h on `windows-latest`, merges clean `upstream/main` or `--wire`-verified ARM64-only updates into `main`.
+  - When a `win64_trial` fails `--wire` (or when `workflow_dispatch` enables `run_ai_repair`), the `ai-repair` job runs under the `ai-repair` GitHub Environment (required reviewer approval, `main`-only deployment policy, Environment Secrets for API base URL/key/model, stripped GitHub tokens from AI subprocess env, redacted logs/PR body), verifies `168/168 --wire`, and opens a review PR without auto-merging.
 
 ## Harness & Companion Components
 

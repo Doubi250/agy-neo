@@ -25,7 +25,7 @@ jobs:
       - name: Compile-check Windows Python modules
         shell: pwsh
         run: |
-          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py auto_heal_claude.py
+          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py auto_heal_claude.py ci_ai_repair.py
 
       - name: Run non-binary hook, sync, and consult_gemini IPC checks
         shell: pwsh
@@ -33,6 +33,7 @@ jobs:
           python -X utf8 probe_agy_win.py --guards-only
           python -X utf8 sync_upstream.py --self-test
           python -X utf8 auto_heal_claude.py --self-test
+          python -X utf8 ci_ai_repair.py --self-test
           python -X utf8 -c @'
           import json, subprocess, sys
           msgs = [
