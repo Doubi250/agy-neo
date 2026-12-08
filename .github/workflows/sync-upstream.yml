@@ -184,18 +184,19 @@ jobs:
             git commit -m $commitMsg
           }
           git push --force-with-lease origin auto/sync-upstream
-          $prNum = gh pr list --head auto/sync-upstream --state open --json number --jq '.[0].number'
+          $repoFlag = '${{ github.repository }}'
+          $prNum = gh pr list -R $repoFlag --head auto/sync-upstream --state open --json number --jq '.[0].number'
           if ($prNum) {
-            gh pr edit $prNum --body-file "$env:RUNNER_TEMP\sync-report.md" 2>&1 | Out-String
+            gh pr edit $prNum -R $repoFlag --body-file "$env:RUNNER_TEMP\sync-report.md" 2>&1 | Out-String
           } else {
-            gh pr create --base main --head auto/sync-upstream --title "chore(sync): auto-sync upstream & agy update" --body-file "$env:RUNNER_TEMP\sync-report.md" 2>&1 | Out-String
+            gh pr create -R $repoFlag --base main --head auto/sync-upstream --title "chore(sync): auto-sync upstream & agy update" --body-file "$env:RUNNER_TEMP\sync-report.md" 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0) {
-              $prNum = gh pr list --head auto/sync-upstream --state open --json number --jq '.[0].number'
+              $prNum = gh pr list -R $repoFlag --head auto/sync-upstream --state open --json number --jq '.[0].number'
             }
           }
           $merged = $false
           if ($prNum) {
-            gh pr merge $prNum --merge --delete-branch 2>&1 | Out-String
+            gh pr merge $prNum -R $repoFlag --merge --delete-branch 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0) {
               $merged = $true
             }
@@ -219,20 +220,21 @@ jobs:
           if (Test-Path "$env:RUNNER_TEMP\sync-report.md") {
             Get-Content "$env:RUNNER_TEMP\sync-report.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
-          $hasIssues = (gh repo view --json hasIssuesEnabled --jq '.hasIssuesEnabled' 2>$null | Out-String).Trim()
+          $repoFlag = '${{ github.repository }}'
+          $hasIssues = (gh repo view -R $repoFlag --json hasIssuesEnabled --jq '.hasIssuesEnabled' 2>$null | Out-String).Trim()
           if ($hasIssues -ne 'true') {
             Write-Host "::warning::Manual x64 adaptation required (repository Issues are disabled; see Job Summary for full report)."
             exit 0
           }
-          gh label create upstream-sync --force --description "Upstream sync needs manual x64 porting" --color d93f0b
+          gh label create upstream-sync -R $repoFlag --force --description "Upstream sync needs manual x64 porting" --color d93f0b
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to create or update label 'upstream-sync'"
           }
-          $issueNum = gh issue list --label upstream-sync --state open --json number --jq '.[0].number'
+          $issueNum = gh issue list -R $repoFlag --label upstream-sync --state open --json number --jq '.[0].number'
           if ($issueNum) {
-            gh issue edit $issueNum --body-file "$env:RUNNER_TEMP\sync-report.md"
+            gh issue edit $issueNum -R $repoFlag --body-file "$env:RUNNER_TEMP\sync-report.md"
           } else {
-            gh issue create --title "[Upstream Sync] Manual x64 adaptation needed" --label upstream-sync --body-file "$env:RUNNER_TEMP\sync-report.md"
+            gh issue create -R $repoFlag --title "[Upstream Sync] Manual x64 adaptation needed" --label upstream-sync --body-file "$env:RUNNER_TEMP\sync-report.md"
           }
 
       - name: Evaluate AI repair gate
@@ -415,9 +417,10 @@ jobs:
           git commit -m "fix(win64): ai-assisted x64 adaptation for agy v$ver"
           git push --force-with-lease origin $branch
 
-          $prNum = gh pr list --head $branch --state open --json number --jq '.[0].number'
+          $repoFlag = '${{ github.repository }}'
+          $prNum = gh pr list -R $repoFlag --head $branch --state open --json number --jq '.[0].number'
           if ($prNum) {
-            gh pr edit $prNum --title "fix(win64): ai-assisted x64 adaptation for agy v$ver" --body-file $prBody
+            gh pr edit $prNum -R $repoFlag --title "fix(win64): ai-assisted x64 adaptation for agy v$ver" --body-file $prBody
           } else {
-            gh pr create --base main --head $branch --title "fix(win64): ai-assisted x64 adaptation for agy v$ver" --body-file $prBody
+            gh pr create -R $repoFlag --base main --head $branch --title "fix(win64): ai-assisted x64 adaptation for agy v$ver" --body-file $prBody
           }
