@@ -212,6 +212,56 @@ def is_arch_port_change_inherited(path: str, old_src: str, new_src: str) -> tupl
     return False, "logic or non-shared definitions changed"
 
 
+SITE_OFFSET_RE = re.compile(r"\s*@\+0x[0-9a-fA-F]+")
+HARD_BLOCK_ARCH_FILES: set[str] = {"agy_patch/ops.py"}
+
+
+def normalize_site_shape_key(key: str) -> str:
+    """Strip volatile `@+0x...` instruction offsets from a `site_shapes.json` key."""
+    return SITE_OFFSET_RE.sub("", key).strip()
+
+
+def diff_normalized_site_shape_keys(
+    old_shapes: dict[str, Any], new_shapes: dict[str, Any]
+) -> tuple[list[str], list[str]]:
+    """Return `(added_norm_keys, removed_norm_keys)` between two `site_shapes.json` mappings."""
+    old_norm = {normalize_site_shape_key(k) for k in old_shapes}
+    new_norm = {normalize_site_shape_key(k) for k in new_shapes}
+    return sorted(new_norm - old_norm), sorted(old_norm - new_norm)
+
+
+def classify_win64_trial_eligibility(
+    buckets: dict[str, list[dict[str, str]]],
+    *,
+    added_groups: list[str],
+    removed_groups: list[str],
+    added_site_keys: list[str],
+    removed_site_keys: list[str],
+    shapes_check_ok: bool = True,
+) -> tuple[bool, str]:
+    """Return `(True, reason)` iff upstream `arch_port_needed` edits are eligible for Windows `--wire` trial."""
+    arch_items = buckets.get("arch_port_needed", [])
+    if not arch_items:
+        return False, "no arch_port_needed changes"
+    if buckets.get("manual_review") or buckets.get("unknown"):
+        return False, "manual_review or unknown files also changed"
+    if added_groups or removed_groups:
+        return False, f"PatchGroup set changed (+{added_groups}, -{removed_groups})"
+    if not shapes_check_ok:
+        return False, "could not verify site_shapes.json semantic diff"
+    if added_site_keys or removed_site_keys:
+        return False, f"normalized site_shapes.json keys changed (+{len(added_site_keys)}, -{len(removed_site_keys)})"
+    for item in arch_items:
+        if item.get("status") != "modified":
+            return False, f"arch_port_needed file {item.get('path')} has non-modified status {item.get('status')!r}"
+        if item.get("path") in HARD_BLOCK_ARCH_FILES:
+            return False, f"hard-blocked file {item.get('path')} modified"
+    return (
+        True,
+        "ARM64 resolver-only changes with unchanged PatchGroups and normalized site_shapes keys; eligible for Windows --wire trial",
+    )
+
+
 def parse_upstream_groups(registry_py_text: str) -> list[str]:
     """Extract GroupSpec names from upstream `agy_patch/registry.py`."""
     names: list[str] = []
@@ -414,11 +464,14 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
         "unknown": [],
     }
     registry_changed = False
+    site_shapes_changed = False
     for f in files:
         fname = f["filename"]
         status = f.get("status", "modified")
         if fname == "agy_patch/registry.py":
             registry_changed = True
+        if fname == "site_shapes.json":
+            site_shapes_changed = True
         cat = classify_path(fname, policy)
         entry = {"path": fname, "status": status}
         if f.get("previous_filename"):
@@ -436,17 +489,53 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
         buckets[cat].append(entry)
 
     new_groups: list[str] = []
+    added_groups: list[str] = []
+    removed_groups: list[str] = []
     if registry_changed:
+        old_reg_raw = http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{synced}/agy_patch/registry.py").decode(
+            "utf-8", "replace"
+        )
         reg_raw = http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{head_sha}/agy_patch/registry.py").decode(
             "utf-8", "replace"
         )
-        for grp in parse_upstream_groups(reg_raw):
+        old_group_set = set(parse_upstream_groups(old_reg_raw))
+        new_group_list = parse_upstream_groups(reg_raw)
+        new_group_set = set(new_group_list)
+        added_groups = sorted(new_group_set - old_group_set)
+        removed_groups = sorted(old_group_set - new_group_set)
+        for grp in new_group_list:
             if grp not in known_groups:
                 new_groups.append(grp)
 
+    added_site_keys: list[str] = []
+    removed_site_keys: list[str] = []
+    shapes_check_ok = True
+    if site_shapes_changed and buckets["arch_port_needed"]:
+        try:
+            old_shapes = json.loads(
+                http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{synced}/site_shapes.json").decode("utf-8", "replace")
+            )
+            new_shapes = json.loads(
+                http_get_bytes(f"https://raw.githubusercontent.com/{repo}/{head_sha}/site_shapes.json").decode("utf-8", "replace")
+            )
+            if not isinstance(old_shapes, dict) or not isinstance(new_shapes, dict):
+                raise ValueError("site_shapes.json must be a JSON object")
+            added_site_keys, removed_site_keys = diff_normalized_site_shape_keys(old_shapes, new_shapes)
+        except Exception:
+            shapes_check_ok = False
+
+    trial_eligible, trial_reason = classify_win64_trial_eligibility(
+        buckets,
+        added_groups=added_groups or new_groups,
+        removed_groups=removed_groups,
+        added_site_keys=added_site_keys,
+        removed_site_keys=removed_site_keys,
+        shapes_check_ok=shapes_check_ok,
+    )
+
     applied_files: list[str] = []
     removed_direct: list[dict[str, str]] = []
-    if apply:
+    if apply and not trial_eligible:
         for item in buckets["direct_sync"]:
             rel = item["path"]
             dest = ROOT / rel
@@ -461,13 +550,20 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
 
     if removed_direct:
         buckets["manual_review"].extend(removed_direct)
+        trial_eligible = False
+        trial_reason = "removed direct_sync files require manual review"
 
-    blocking = bool(buckets["manual_review"] or buckets["arch_port_needed"] or buckets["unknown"] or new_groups)
+    blocking = bool(buckets["manual_review"] or buckets["arch_port_needed"] or buckets["unknown"] or new_groups or removed_groups)
     if apply and not blocking:
         state["synced_commit"] = head_sha
 
+    status_str = (
+        "win64_trial_eligible"
+        if trial_eligible
+        else ("needs_manual_port" if blocking else ("synced" if apply else "auto_sync_available"))
+    )
     return {
-        "status": "needs_manual_port" if blocking else ("synced" if apply else "auto_sync_available"),
+        "status": status_str,
         "synced_commit": state["synced_commit"],
         "head_commit": head_sha,
         "head_message": head_msg,
@@ -479,6 +575,12 @@ def inspect_upstream(state: dict[str, Any], *, apply: bool = False) -> dict[str,
         "buckets": buckets,
         "applied_files": applied_files,
         "new_upstream_groups": new_groups,
+        "added_groups": added_groups,
+        "removed_groups": removed_groups,
+        "added_site_keys": added_site_keys,
+        "removed_site_keys": removed_site_keys,
+        "win64_trial_eligible": trial_eligible,
+        "win64_trial_reason": trial_reason,
         "needs_human": blocking,
     }
 
@@ -912,6 +1014,14 @@ def render_markdown_report(result: dict[str, Any]) -> str:
             lines.append(f"- **Auto-synced files**: {', '.join(f'`{p}`' for p in up['applied_files'])}")
         if up.get("new_upstream_groups"):
             lines.append(f"- **New upstream PatchGroups**: {', '.join(f'`{g}`' for g in up['new_upstream_groups'])}")
+        if up.get("removed_groups"):
+            lines.append(f"- **Removed upstream PatchGroups**: {', '.join(f'`{g}`' for g in up['removed_groups'])}")
+        if up.get("added_site_keys"):
+            lines.append(f"- **Added normalized `site_shapes.json` keys**: {', '.join(f'`{k}`' for k in up['added_site_keys'])}")
+        if up.get("removed_site_keys"):
+            lines.append(f"- **Removed normalized `site_shapes.json` keys**: {', '.join(f'`{k}`' for k in up['removed_site_keys'])}")
+        if up.get("win64_trial_eligible"):
+            lines.append(f"- **Windows `--wire` trial eligibility**: `True` ({up.get('win64_trial_reason', '')})")
         for bucket in ("auto_inherited", "arch_port_needed", "manual_review", "unknown"):
             items = up.get("buckets", {}).get(bucket, [])
             if items:
@@ -1224,7 +1334,90 @@ GROUP_SPECS = (
         is None
     )
 
-    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first, ast_inherited, win64_release_gate)")
+    # Verify normalized site_shapes diff & win64 trial eligibility
+    assert normalize_site_shape_key("render.RenderSubagentItem @+0x68 -> `⋆`") == "render.RenderSubagentItem -> `⋆`"
+    shapes_v23 = {
+        "render.RenderSubagentItem @+0x68 -> `⋆`": ["abc"],
+        "render.statusMarker @+0x104 -> `⋆`": ["def"],
+    }
+    shapes_v25 = {
+        "render.RenderSubagentItem @+0x70 -> `⋆`": ["abc"],
+        "render.statusMarker @+0x10c -> `⋆`": ["def"],
+    }
+    assert diff_normalized_site_shape_keys(shapes_v23, shapes_v25) == ([], [])
+    shapes_new_site = {
+        **shapes_v25,
+        "modelapiccpa.(*keepAlives).stopLocked -> clear stale telemetry": ["123"],
+    }
+    assert diff_normalized_site_shape_keys(shapes_v25, shapes_new_site) == (
+        ["modelapiccpa.(*keepAlives).stopLocked -> clear stale telemetry"],
+        [],
+    )
+
+    trial_buckets = {
+        "direct_sync": [{"path": "templates/v1.5.26/prompt_overrides.json", "status": "added"}],
+        "auto_inherited": [],
+        "manual_review": [],
+        "arch_port_needed": [{"path": "agy_patch/tui_styles.py", "status": "modified"}],
+        "ignored": [],
+        "unknown": [],
+    }
+    ok_trial, _ = classify_win64_trial_eligibility(
+        trial_buckets, added_groups=[], removed_groups=[], added_site_keys=[], removed_site_keys=[]
+    )
+    assert ok_trial is True
+    assert (
+        classify_win64_trial_eligibility(
+            {**trial_buckets, "arch_port_needed": [{"path": "agy_patch/ops.py", "status": "modified"}]},
+            added_groups=[],
+            removed_groups=[],
+            added_site_keys=[],
+            removed_site_keys=[],
+        )[0]
+        is False
+    )
+    assert (
+        classify_win64_trial_eligibility(
+            trial_buckets,
+            added_groups=["auto-resume"],
+            removed_groups=[],
+            added_site_keys=[],
+            removed_site_keys=[],
+        )[0]
+        is False
+    )
+    assert (
+        classify_win64_trial_eligibility(
+            trial_buckets,
+            added_groups=[],
+            removed_groups=[],
+            added_site_keys=["new.site -> x"],
+            removed_site_keys=[],
+        )[0]
+        is False
+    )
+    assert (
+        classify_win64_trial_eligibility(
+            {**trial_buckets, "manual_review": [{"path": "skills/new/SKILL.md", "status": "added"}]},
+            added_groups=[],
+            removed_groups=[],
+            added_site_keys=[],
+            removed_site_keys=[],
+        )[0]
+        is False
+    )
+    assert (
+        classify_win64_trial_eligibility(
+            {**trial_buckets, "arch_port_needed": [{"path": "agy_patch/new_mod.py", "status": "added"}]},
+            added_groups=[],
+            removed_groups=[],
+            added_site_keys=[],
+            removed_site_keys=[],
+        )[0]
+        is False
+    )
+
+    print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first, ast_inherited, win64_release_gate, win64_trial_gate)")
     return 0
 
 
@@ -1251,6 +1444,11 @@ def main() -> int:
         action="store_true",
         help="Treat failure to verify/update `latest_verified_win64` during `--apply` as needing attention (exit 2).",
     )
+    ap.add_argument(
+        "--accept-win64-trial",
+        action="store_true",
+        help="Allow `win64_trial_eligible` upstream ARM64-only changes to advance `synced_commit` iff `--apply --wire` Windows verification succeeds.",
+    )
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
     args = ap.parse_args()
@@ -1267,12 +1465,14 @@ def main() -> int:
         else None
     )
 
+    up: dict[str, Any] | None = None
     if not args.skip_upstream:
         up = inspect_upstream(state, apply=args.apply)
         result["upstream"] = up
         if up["needs_human"]:
             result["needs_human"] = True
 
+    bi: dict[str, Any] | None = None
     if not args.skip_binary:
         binary = args.binary or resolve_default_binary()
         bi = inspect_binary(
@@ -1288,6 +1488,22 @@ def main() -> int:
         if bi["needs_human"]:
             result["needs_human"] = True
 
+    trial_exit = False
+    if up is not None and up.get("win64_trial_eligible"):
+        if args.apply and args.accept_win64_trial and not args.skip_binary and args.wire and bi is not None:
+            if bi.get("status") == "verified" and not bi.get("needs_human"):
+                state["synced_commit"] = up["head_commit"]
+                up["status"] = "synced_via_win64_trial"
+                up["synced_commit"] = up["head_commit"]
+                up["needs_human"] = False
+                result["needs_human"] = False
+            else:
+                result["needs_human"] = True
+        elif args.skip_binary:
+            trial_exit = True
+        else:
+            result["needs_human"] = True
+
     if args.apply and json.dumps(state, sort_keys=True) != before_state:
         STATE_PATH.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -1301,6 +1517,8 @@ def main() -> int:
     else:
         print(md)
 
+    if trial_exit:
+        return 3
     return 2 if result["needs_human"] else 0
 
 

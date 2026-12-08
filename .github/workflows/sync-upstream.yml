@@ -41,15 +41,16 @@ jobs:
           $reportPath = "$env:RUNNER_TEMP\sync-report.md"
           python -X utf8 sync_upstream.py --skip-binary --report $reportPath
           $rc = $LASTEXITCODE
-          if ($rc -ne 0 -and $rc -ne 2) {
+          if ($rc -notin @(0, 2, 3)) {
             throw "sync_upstream.py failed unexpectedly with exit code $rc"
           }
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          $win64Trial = if ($rc -eq 3) { "true" } else { "false" }
           $mergeConflict = "false"
-          if ($rc -eq 0) {
+          if ($rc -eq 0 -or $rc -eq 3) {
             $ahead = [int](git rev-list --count HEAD..upstream/main)
             if ($ahead -gt 0) {
               git checkout -B auto/sync-upstream
@@ -73,6 +74,7 @@ jobs:
                   git merge --abort 2>$null
                   git checkout main
                   $mergeConflict = "true"
+                  $win64Trial = "false"
                   $rc = 2
                   Add-Content -Path $reportPath -Value "`n## Merge Conflict`nAutomatic merge from ``upstream/main`` produced conflicts and needs manual resolution."
                 }
@@ -81,16 +83,18 @@ jobs:
           }
 
           "sync_exit=$rc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "win64_trial=$win64Trial" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "merge_conflict=$mergeConflict" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Check official Windows binary & apply metadata state
         id: sync
-        if: steps.classify.outputs.sync_exit == '0'
+        if: steps.classify.outputs.sync_exit == '0' || steps.classify.outputs.sync_exit == '3'
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          $win64Trial = '${{ steps.classify.outputs.win64_trial }}'
           $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
           $ver = $info.latest_version
           $hasTemplates = Test-Path "templates\v$ver"
@@ -103,13 +107,29 @@ jobs:
               throw "check_agy_update_win.py --download failed with exit code $LASTEXITCODE"
             }
             $dlJson | Set-Content -Path $manifestJsonPath -Encoding utf8
-            python -X utf8 sync_upstream.py --apply --wire --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --manifest-json $manifestJsonPath --require-win64-metadata --report $reportPath
+            $syncArgs = @(
+              '-X', 'utf8', 'sync_upstream.py',
+              '--apply', '--wire',
+              '--binary', "$env:RUNNER_TEMP\antigravity-cli.exe",
+              '--manifest-json', $manifestJsonPath,
+              '--require-win64-metadata',
+              '--report', $reportPath
+            )
+            if ($win64Trial -eq 'true') {
+              $syncArgs += '--accept-win64-trial'
+            }
+            python @syncArgs
             $rc = $LASTEXITCODE
             $probedBinary = "true"
           } else {
-            python -X utf8 sync_upstream.py --apply --skip-binary --report $reportPath
-            $rc = $LASTEXITCODE
-            Add-Content -Path $reportPath -Value "`n## Official Windows Binary`n- Latest official ``v$ver`` is ahead of upstream-tracked templates (``upstream_first``); waiting for ``appautomaton/agy-neo``."
+            if ($win64Trial -eq 'true') {
+              $rc = 2
+              Add-Content -Path $reportPath -Value "`n## Windows Trial Deferred`n- Upstream ARM64-only edits are trial-eligible, but official ``v$ver`` has no matching ``templates/v$ver/`` yet; deferring merge until matching templates exist."
+            } else {
+              python -X utf8 sync_upstream.py --apply --skip-binary --report $reportPath
+              $rc = $LASTEXITCODE
+              Add-Content -Path $reportPath -Value "`n## Official Windows Binary`n- Latest official ``v$ver`` is ahead of upstream-tracked templates (``upstream_first``); waiting for ``appautomaton/agy-neo``."
+            }
           }
 
           if ($rc -ne 0 -and $rc -ne 2) {
@@ -124,7 +144,7 @@ jobs:
           "has_changes=$hasChanges" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Verify, push PR, and auto-merge on clean adaptation
-        if: steps.classify.outputs.sync_exit == '0' && steps.sync.outputs.sync_exit == '0' && steps.sync.outputs.has_changes == 'true'
+        if: (steps.classify.outputs.sync_exit == '0' || steps.classify.outputs.sync_exit == '3') && steps.sync.outputs.sync_exit == '0' && steps.sync.outputs.has_changes == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -145,7 +165,12 @@ jobs:
           }
           if (git status --porcelain) {
             git add -A
-            git commit -m "chore(sync): auto-sync upstream and Windows binary support"
+            $commitMsg = if ('${{ steps.classify.outputs.win64_trial }}' -eq 'true') {
+              "chore(sync): auto-sync upstream via verified win64 --wire trial"
+            } else {
+              "chore(sync): auto-sync upstream and Windows binary support"
+            }
+            git commit -m $commitMsg
           }
           git push --force-with-lease origin auto/sync-upstream
           $prNum = gh pr list --head auto/sync-upstream --state open --json number --jq '.[0].number'

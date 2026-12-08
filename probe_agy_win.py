@@ -29,7 +29,14 @@ from agy_patch_win.ops import (
 )
 from agy_patch_win.paths import backup_path_for
 from agy_patch_win.pe import parse_pe, sha256_file
-from agy_patch_win.registry import GROUP_SPECS, plan_patch_groups, resolve_patch_sites
+from agy_patch_win.registry import (
+    GROUP_SPECS,
+    GroupSpec,
+    apply_symbol_aliases,
+    inherit_upstream_symbol_aliases,
+    plan_patch_groups,
+    resolve_patch_sites,
+)
 from agy_patch_win.x64 import PatchSite
 from hooks.audio_read_guard import evaluate_payload
 
@@ -162,6 +169,63 @@ def verify_ops_safety() -> None:
                 assert "not stock" in str(exc), exc
         assert not (td_path / "patched-only.exe.v1.5.25.orig").exists()
     print("[OK] ops safety unit tests passed (4 cases)")
+
+
+def verify_upstream_alias_inheritance() -> None:
+    """Run hermetic unit tests for inheriting upstream `any_of` symbol aliases."""
+    win_auto_resume = GroupSpec(
+        name="auto-resume",
+        required=("interruptedConversationIDs",),
+        any_of=(),
+        resolve=lambda d, p, f, v, s: (),
+    )
+    win_monitors = GroupSpec(
+        name="tool-monitors",
+        required=(),
+        any_of=(("isMonitorEnabledCore", "isMonitorEnabled"),),
+        resolve=lambda d, p, f, v, s: (),
+    )
+    win_keepalive = GroupSpec(
+        name="cache-keepalive",
+        required=("ccpaGenerate",),
+        any_of=((("buildGatewayHTTPRequest",), ("StreamGenerateContentFromGateway", "GenerateContentFromGateway")),),
+        resolve=lambda d, p, f, v, s: (),
+    )
+    up_specs = (
+        GroupSpec(
+            name="auto-resume",
+            required=(),
+            any_of=(("interruptedConversationIDsV2", "interruptedConversationIDs"),),
+            resolve=lambda d, p, f, v, s: (),
+        ),
+        GroupSpec(
+            name="tool-monitors",
+            required=(),
+            any_of=(("isMonitorEnabledV3", "isMonitorEnabledCore", "isMonitorEnabled"),),
+            resolve=lambda d, p, f, v, s: (),
+        ),
+        win_keepalive,
+    )
+
+    enriched, aliases = inherit_upstream_symbol_aliases((win_auto_resume, win_monitors, win_keepalive), up_specs)
+
+    # 1. Promoting a required symbol to any_of and binding fallback alias when new upstream symbol resolves
+    assert enriched[0].required == (), enriched[0]
+    assert enriched[0].any_of == (("interruptedConversationIDsV2", "interruptedConversationIDs"),), enriched[0]
+    eff_resume = apply_symbol_aliases(win_auto_resume, {"interruptedConversationIDsV2": (0x100, 0x120)}, aliases["auto-resume"])
+    assert eff_resume["interruptedConversationIDs"] == (0x100, 0x120), eff_resume
+
+    # 2. Extending an existing any_of tuple and preserving native hits without overwriting
+    assert enriched[1].any_of == (("isMonitorEnabledV3", "isMonitorEnabledCore", "isMonitorEnabled"),), enriched[1]
+    eff_v3 = apply_symbol_aliases(win_monitors, {"isMonitorEnabledV3": (0x200, 0x220)}, aliases["tool-monitors"])
+    assert eff_v3["isMonitorEnabledCore"] == (0x200, 0x220) and eff_v3["isMonitorEnabled"] == (0x200, 0x220), eff_v3
+    eff_native = apply_symbol_aliases(win_monitors, {"isMonitorEnabled": (0x300, 0x320)}, aliases["tool-monitors"])
+    assert "isMonitorEnabledCore" not in eff_native, eff_native
+
+    # 3. Compound tuple-of-tuples any_of (e.g. cache-keepalive) stays untouched
+    assert enriched[2].any_of == win_keepalive.any_of, enriched[2]
+    assert "cache-keepalive" not in aliases, aliases
+    print("[OK] upstream symbol-alias inheritance unit tests passed (3 cases)")
 
 
 def _run_exe_check(binary: pathlib.Path, args: list[str], expect_version: str | None = None) -> None:
@@ -382,6 +446,7 @@ def main() -> int:
     verify_audio_guard()
     verify_degradation_plan()
     verify_ops_safety()
+    verify_upstream_alias_inheritance()
     if args.wire_only:
         binary = args.binary or resolve_default_binary()
         info = verify_wire_loopback(binary)
