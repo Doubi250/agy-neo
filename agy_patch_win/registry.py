@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Callable, NamedTuple
 
+from agy_patch.registry import GROUP_SPECS as UPSTREAM_GROUP_SPECS
+
 from .cortex import (
     _resolve_auto_resume_sites,
     _resolve_auto_update_sites,
@@ -48,7 +50,7 @@ class GroupSpec(NamedTuple):
     depends_on: tuple[str, ...] = ()
 
 
-GROUP_SPECS: tuple[GroupSpec, ...] = (
+_BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
     GroupSpec(
         name="context-window",
         required=(
@@ -335,6 +337,118 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
 )
 
+def inherit_upstream_symbol_aliases(
+    win_specs: tuple[GroupSpec, ...],
+    upstream_specs: tuple[object, ...],
+) -> tuple[tuple[GroupSpec, ...], dict[str, tuple[tuple[str, ...], ...]]]:
+    """Inherit single-symbol `any_of` alias tuples from upstream `GROUP_SPECS` when they overlap a Windows group."""
+    up_aliases_by_group: dict[str, list[tuple[str, ...]]] = {}
+    for uspec in upstream_specs:
+        uname = getattr(uspec, "name", "")
+        uany = getattr(uspec, "any_of", ())
+        single_tuples = [
+            alts
+            for alts in uany
+            if isinstance(alts, tuple) and len(alts) >= 2 and all(isinstance(k, str) for k in alts)
+        ]
+        if uname and single_tuples:
+            up_aliases_by_group[uname] = single_tuples
+
+    enriched: list[GroupSpec] = []
+    alias_map: dict[str, tuple[tuple[str, ...], ...]] = {}
+    for spec in win_specs:
+        up_list = up_aliases_by_group.get(spec.name, ())
+        if not up_list:
+            enriched.append(spec)
+            continue
+
+        new_req = list(spec.required)
+        new_any: list[tuple[str | tuple[str, ...], ...]] = list(spec.any_of)
+        group_aliases: list[tuple[str, ...]] = []
+        changed = False
+
+        for up_alts in up_list:
+            up_set = set(up_alts)
+            hit_req = any(k in up_set for k in new_req)
+            matched_indices = [
+                idx
+                for idx, entry in enumerate(new_any)
+                if isinstance(entry, tuple)
+                and all(isinstance(k, str) for k in entry)
+                and any(k in up_set for k in entry)
+            ]
+            if not hit_req and not matched_indices:
+                continue
+
+            if hit_req:
+                new_req = [k for k in new_req if k not in up_set]
+
+            existing_keys: list[str] = []
+            for idx in matched_indices:
+                for k in new_any[idx]:
+                    if isinstance(k, str):
+                        existing_keys.append(k)
+            merged = tuple(dict.fromkeys((*up_alts, *existing_keys)))
+            if matched_indices:
+                first_idx = matched_indices[0]
+                for idx in reversed(matched_indices[1:]):
+                    new_any.pop(idx)
+                new_any[first_idx] = merged
+            else:
+                new_any.append(merged)
+            group_aliases.append(merged)
+            changed = True
+
+        if changed:
+            enriched.append(spec._replace(required=tuple(new_req), any_of=tuple(new_any)))
+        else:
+            enriched.append(spec)
+        if group_aliases:
+            alias_map[spec.name] = tuple(group_aliases)
+
+    return tuple(enriched), alias_map
+
+
+def apply_symbol_aliases(
+    win_spec: GroupSpec,
+    resolved_funcs: dict[str, tuple[int, int]],
+    alias_groups: tuple[tuple[str, ...], ...],
+) -> dict[str, tuple[int, int]]:
+    """Bind missing Windows-native symbol keys when an inherited upstream alias resolved instead."""
+    if not alias_groups:
+        return resolved_funcs
+
+    native_req = set(win_spec.required)
+    native_any_keys = {
+        k
+        for g in win_spec.any_of
+        if isinstance(g, tuple) and all(isinstance(x, str) for x in g)
+        for k in g
+    }
+    effective: dict[str, tuple[int, int]] | None = None
+
+    for alts in alias_groups:
+        present = next((k for k in alts if k in resolved_funcs), None)
+        if present is None:
+            continue
+        native_overlap = [k for k in alts if k in native_req or k in native_any_keys]
+        need_bind = any(k in native_req and k not in resolved_funcs for k in alts) or (
+            bool(native_overlap) and not any(k in resolved_funcs for k in native_overlap)
+        )
+        if not need_bind:
+            continue
+        if effective is None:
+            effective = dict(resolved_funcs)
+        val = resolved_funcs[present]
+        for k in alts:
+            if k not in effective:
+                effective[k] = val
+
+    return resolved_funcs if effective is None else effective
+
+
+GROUP_SPECS, GROUP_SYMBOL_ALIASES = inherit_upstream_symbol_aliases(_BASE_GROUP_SPECS, UPSTREAM_GROUP_SPECS)
+_BASE_SPEC_MAP: dict[str, GroupSpec] = {spec.name: spec for spec in _BASE_GROUP_SPECS}
 GROUP_REQUIRED_SYMBOLS: dict[str, tuple[str, ...]] = {spec.name: spec.required for spec in GROUP_SPECS}
 GROUP_SPEC_MAP: dict[str, GroupSpec] = {spec.name: spec for spec in GROUP_SPECS}
 
@@ -354,7 +468,12 @@ def resolve_site_groups(
     for spec in GROUP_SPECS:
         try:
             require_symbols(resolved_funcs, spec.required, spec.any_of)
-            out[spec.name] = spec.resolve(data, pe_info, resolved_funcs, version, strict)
+            effective_funcs = apply_symbol_aliases(
+                _BASE_SPEC_MAP[spec.name],
+                resolved_funcs,
+                GROUP_SYMBOL_ALIASES.get(spec.name, ()),
+            )
+            out[spec.name] = spec.resolve(data, pe_info, effective_funcs, version, strict)
         except Exception as exc:
             out[spec.name] = exc
     return out
