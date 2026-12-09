@@ -273,7 +273,7 @@ jobs:
     if: github.ref == 'refs/heads/main' && needs.sync-upstream.outputs.needs_ai_repair == 'true'
     runs-on: windows-latest
     environment: ai-repair
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: write
       pull-requests: write
@@ -396,7 +396,7 @@ jobs:
             --binary "$env:RUNNER_TEMP\antigravity-cli.exe" `
             --manifest-json "$env:RUNNER_TEMP\win64-manifest.json" `
             --pr-body-out "$env:RUNNER_TEMP\ai-pr-body.md" `
-            --timeout 600
+            --timeout 900
 
       - name: Commit and open review PR (never auto-merged)
         if: steps.sec.outputs.ready == 'true' && steps.prep.outputs.can_repair == 'true'

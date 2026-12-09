@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import pathlib
@@ -18,8 +19,11 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 import sync_upstream
+from agy_patch import symbols as upstream_symbols
+from agy_patch_win import disasm as win_disasm, registry as win_registry
 from agy_patch_win.ops import detect_binary_version
-from agy_patch_win.pe import sha256_file
+from agy_patch_win.pe import parse_pe, sha256_file
+from agy_patch_win.symbols import all_known_symbols, locate_symbols
 from auto_heal_claude import _parse_porcelain_paths, check_allowed_modifications
 
 ROOT = pathlib.Path(__file__).resolve().parent
@@ -31,6 +35,10 @@ STRIPPED_ENV_KEYS: tuple[str, ...] = (
     "GITHUB_API_URL",
     "ACTIONS_RUNTIME_TOKEN",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "GITHUB_ENV",
+    "GITHUB_OUTPUT",
+    "GITHUB_PATH",
+    "GITHUB_STEP_SUMMARY",
 )
 
 MODEL_SLOT_ENV_KEYS: tuple[str, ...] = (
@@ -92,7 +100,11 @@ def redact_secrets(
     return out
 
 
-def build_claude_child_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+def build_claude_child_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    isolated_binary: pathlib.Path | None = None,
+) -> dict[str, str]:
     """Create a hardened subprocess environment for headless Claude Code."""
     src = os.environ if base_env is None else base_env
     child = dict(src)
@@ -100,7 +112,17 @@ def build_claude_child_env(base_env: Mapping[str, str] | None = None) -> dict[st
         child.pop(key, None)
 
     child["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    child["DISABLE_AUTOUPDATER"] = "1"
+    child["DISABLE_TELEMETRY"] = "1"
+    child["DISABLE_ERROR_REPORTING"] = "1"
+    child["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"] = "1"
     child["API_TIMEOUT_MS"] = child.get("API_TIMEOUT_MS") or "600000"
+    child["BASH_DEFAULT_TIMEOUT_MS"] = child.get("BASH_DEFAULT_TIMEOUT_MS") or "180000"
+    child["BASH_MAX_TIMEOUT_MS"] = child.get("BASH_MAX_TIMEOUT_MS") or "300000"
+    child["PYTHONUTF8"] = "1"
+    child["PYTHONIOENCODING"] = "utf-8"
+    if isolated_binary is not None:
+        child["AGY_ISOLATED_BINARY"] = str(isolated_binary)
 
     model = (child.get("ANTHROPIC_MODEL") or "").strip()
     if model:
@@ -133,9 +155,10 @@ def collect_upstream_diff(
     repo_dir: pathlib.Path,
     base_ref: str = "main",
     head_ref: str = "upstream/main",
-    max_chars: int = 24000,
+    max_chars: int = 28000,
 ) -> str:
-    """Collect bounded `git diff <base_ref>..<head_ref> -- agy_patch/` from the public repo."""
+    """Collect bounded upstream `agy_patch/` and `site_shapes.json` diffs from the public repo."""
+    patch_budget = max(4000, max_chars - 4000)
     res = subprocess.run(
         ["git", "-C", str(repo_dir), "diff", f"{base_ref}..{head_ref}", "--", "agy_patch/"],
         capture_output=True,
@@ -146,13 +169,157 @@ def collect_upstream_diff(
         check=False,
     )
     if res.returncode != 0:
-        return "(Upstream `agy_patch/` diff unavailable)"
-    text = (res.stdout or "").strip()
-    if not text:
-        return "(No `agy_patch/` changes between base and upstream head)"
-    if len(text) > max_chars:
-        return text[:max_chars] + f"\n... (truncated at {max_chars} chars)"
-    return text
+        patch_text = "(Upstream `agy_patch/` diff unavailable)"
+    else:
+        raw_patch = (res.stdout or "").strip()
+        if not raw_patch:
+            patch_text = "(No `agy_patch/` changes between base and upstream head)"
+        elif len(raw_patch) > patch_budget:
+            patch_text = raw_patch[:patch_budget] + f"\n... (truncated at {patch_budget} chars)"
+        else:
+            patch_text = raw_patch
+
+    shapes_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "diff", f"{base_ref}..{head_ref}", "--", "site_shapes.json"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    if shapes_res.returncode == 0:
+        shapes_raw = (shapes_res.stdout or "").strip()
+        if shapes_raw:
+            shapes_cap = 4000
+            if len(shapes_raw) > shapes_cap:
+                shapes_raw = shapes_raw[:shapes_cap] + f"\n... (truncated at {shapes_cap} chars)"
+            return f"{patch_text}\n\n# site_shapes.json diff\n{shapes_raw}"
+    return patch_text
+
+
+def resolve_group_source_file(spec: Any, repo_root: pathlib.Path = ROOT) -> str | None:
+    """Resolve the `agy_patch_win/*.py` file implementing `spec.resolve` without hardcoding."""
+    code = getattr(getattr(spec, "resolve", None), "__code__", None)
+    if code is None:
+        return None
+    reg_ns = vars(win_registry)
+    root_resolved = repo_root.resolve()
+    for name in getattr(code, "co_names", ()):
+        obj = reg_ns.get(name)
+        if not callable(obj):
+            continue
+        mod_name = getattr(obj, "__module__", "") or ""
+        if not mod_name.startswith("agy_patch_win."):
+            continue
+        src = inspect.getsourcefile(obj)
+        if not src:
+            continue
+        try:
+            return pathlib.Path(src).resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            return pathlib.Path(src).as_posix()
+    return None
+
+
+def _flatten_spec_symbols(spec: Any) -> list[str]:
+    out: list[str] = []
+    for sym in getattr(spec, "required", ()):
+        out.append(str(sym))
+    for alt in getattr(spec, "any_of", ()):
+        if isinstance(alt, (tuple, list)):
+            out.extend(str(item) for item in alt)
+        else:
+            out.append(str(alt))
+    return list(dict.fromkeys(out))
+
+
+def collect_failing_group_context(
+    binary: pathlib.Path,
+    failed_groups: Mapping[str, str],
+    *,
+    max_groups: int = 3,
+    max_calls_per_func: int = 80,
+) -> str:
+    """Pre-compute failing group source files and CALL-site indexes inside target Go functions."""
+    if not failed_groups:
+        return ""
+    raw = binary.read_bytes()
+    pe = parse_pe(raw)
+    funcs = locate_symbols(raw, pe)
+    sym_map = win_disasm.build_va_to_symbol_map(raw, pe) if (win_disasm.HAS_ICED_X86 and pe.nfunc > 0) else {}
+    spec_map = {s.name: s for s in win_registry.GROUP_SPECS}
+
+    up_keys = set(upstream_symbols.TARGET_SYMBOLS) | set(upstream_symbols.OPTIONAL_SYMBOLS)
+    win_keys = set(all_known_symbols())
+    missing_from_win = sorted(up_keys - win_keys)
+
+    lines: list[str] = []
+    if missing_from_win:
+        lines.append(f"- **Upstream symbol keys missing in `agy_patch_win/symbols.py`**: {', '.join(missing_from_win)}")
+
+    for grp, err in list(failed_groups.items())[:max_groups]:
+        spec = spec_map.get(grp)
+        src_file = resolve_group_source_file(spec) if spec is not None else None
+        tier = spec.tier if spec is not None else "unknown"
+        all_syms = _flatten_spec_symbols(spec) if spec is not None else []
+        present = [s for s in all_syms if s in funcs]
+        missing = [s for s in all_syms if s not in funcs]
+
+        lines.append(f"### Group `{grp}` (tier=`{tier}`)")
+        lines.append(f"- **Windows resolver module**: `{src_file or 'unknown'}`")
+        lines.append(f"- **Error**: `{err}`")
+        if present:
+            lines.append(f"- **Resolved symbols**: {', '.join(f'`{s}`' for s in present)}")
+        if missing:
+            lines.append(f"- **Unresolved symbols**: {', '.join(f'`{s}`' for s in missing)}")
+
+        err_lower = err.lower()
+        prioritized = sorted(present, key=lambda s: (0 if s.lower() in err_lower else 1))
+        for sym_name in prioritized[:2]:
+            s_off, e_off = funcs[sym_name]
+            va_s = pe.off_to_va(s_off)
+            va_e = pe.off_to_va(e_off)
+            lines.append(f"- **Function `{sym_name}`**: off=`0x{s_off:x}..0x{e_off:x}`, va=`0x{va_s:x}..0x{va_e:x}`, size=`{e_off - s_off}` bytes")
+            if not win_disasm.HAS_ICED_X86:
+                lines.append("  - `(iced-x86 unavailable; CALL index skipped)`")
+                continue
+            call_lines: list[str] = []
+            for off, insn in win_disasm.decode_function(raw, pe, (s_off, e_off)):
+                if insn.mnemonic == win_disasm.Mnemonic.CALL and insn.op0_kind == win_disasm.OpKind.NEAR_BRANCH64:
+                    tva = insn.near_branch_target
+                    callee = sym_map.get(tva) or hex(tva)
+                    call_lines.append(f"  - `off=0x{off:x} va=0x{insn.ip:x} -> {callee}`")
+            if len(call_lines) > max_calls_per_func:
+                lines.extend(call_lines[:max_calls_per_func])
+                lines.append(f"  - `... ({len(call_lines) - max_calls_per_func} more CALL sites truncated)`")
+            elif call_lines:
+                lines.extend(call_lines)
+            else:
+                lines.append("  - `(no direct NEAR_BRANCH64 CALL instructions)`")
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def build_ci_system_prompt() -> str:
+    """Build the concise x86-64 binary patching system playbook appended to Claude."""
+    return """You are a senior Go Windows PE32+ x86-64 binary patching engineer fixing `Doubi250/agy-neo`. Follow this strict anti-thrashing playbook:
+
+1. Orient fast (1-2 turns): Read ONLY the failing `agy_patch_win/*.py` module(s) listed in the user prompt (plus `agy_patch_win/symbols.py` or `agy_patch_win/x64.py` only if adding symbols or encoders). Do NOT waste turns reading unrelated modules.
+2. Disassemble surgically (2-4 turns): Use `python -X utf8 -c "..."` or ONE temporary inspection script in `$env:TEMP` (never create scratch files inside the git repository) to slice targeted VA ranges around the pre-computed CALL sites instead of dumping whole large functions.
+3. Follow Go Windows x86-64 invariants:
+   - Keep full backward compatibility with older versions (`templates/v1.5.25` and earlier).
+   - Keep `not disasm.HAS_ICED_X86` pure-stdlib fallback returning the exact same `(off, orig, patch)` sites; verify both modes agree.
+   - Add any newly needed Go/runtime symbols only to `OPTIONAL_SYMBOLS` in `agy_patch_win/symbols.py` (never `TARGET_SYMBOLS`, so older binaries never fail globally).
+   - Anchor instructions, stack frame/slot offsets, and register allocation dynamically — never hardcode binary file offsets or VAs.
+   - Verify exact x86-64 instruction boundaries, branch-target isolation (no external `Jcc`/`JMP` landing inside an overwritten span), `JMP rel8`/`rel32` and RIP-relative displacements (`target_va - (insn_va + insn_len)`), `0x90` NOP padding, and Go ABI (`R14` holds goroutine `g` — never clobber).
+4. Fast inner loop first: Test resolver logic and dual-engine parity (`HAS_ICED_X86=True` vs `False`) in ~2s via `resolve_patch_plan(raw, version, strict=True)` before running the slower `--wire` verification.
+5. Finish cleanly: Run the required verification commands (targeting ONLY `$env:AGY_ISOLATED_BINARY`), verify `git status --short` lists ONLY allowed modified files (remove any stray temporary files in the repo), and conclude immediately.
+
+Hard prohibitions:
+- NEVER modify `agy_patch/*`, `skills/*`, `hooks/*`, `.github/*`, `upstream_state.json`, `README*`, `AGENTS.md`, `probe_agy.py`, `capture_prompt.py`, `check_agy_update.py`, `prompt_templates.py`, `statusline.sh`, `title.sh`, `site_shapes.json`, or `templates/v1.5.11..v1.5.22`.
+- NEVER run `git commit`, `git push`, `git checkout`, or `gh`."""
 
 
 def build_ci_repair_prompt(
@@ -162,18 +329,29 @@ def build_ci_repair_prompt(
     isolated_binary: pathlib.Path,
     upstream_diff: str,
     diagnostic_markdown: str,
+    failing_context: str = "",
 ) -> str:
     """Construct a public-repo-only prompt for headless Claude Code inside CI."""
     diff_section = upstream_diff.strip() or "(No upstream agy_patch/ diff)"
     diag_section = diagnostic_markdown.strip() or "(No diagnostics captured)"
+    context_section = failing_context.strip() or "(No pre-computed CALL index available)"
     return f"""You are repairing Windows PE32+ x86-64 binary patch resolution for `Doubi250/agy-neo` in an ephemeral CI workspace.
 
 ## Failure Context
 - **Target `antigravity-cli.exe` version**: `v{version}`
 - **Stock binary SHA-256**: `{binary_sha}`
-- **Isolated stock binary path for testing**: `{isolated_binary}`
+- **Isolated stock binary path (`$env:AGY_ISOLATED_BINARY`)**: `{isolated_binary}`
 
-## Upstream `appautomaton/agy-neo` Reference Diff (`agy_patch/`)
+## Pre-Computed Failing Group Map & CALL-Site Index
+{context_section}
+
+## Quick Python Inspection & Parity Recipes (run via `python -X utf8 -c "..."`)
+- **Slice annotated disassembly for any VA range `[va_lo, va_hi)`**:
+  `import os; from agy_patch_win import disasm, pe; raw=open(os.environ['AGY_ISOLATED_BINARY'],'rb').read(); p=pe.parse_pe(raw); print(disasm.format_annotated_disassembly(raw, p, (p.va_to_off(0xVA_LO), p.va_to_off(0xVA_HI)), max_lines=120))`
+- **Fast 2s dual-engine parity & resolver check (`HAS_ICED_X86=True` vs `False`)**:
+  `import os; from agy_patch_win import disasm, registry; raw=open(os.environ['AGY_ISOLATED_BINARY'],'rb').read(); a,_,_=registry.resolve_patch_plan(raw,'{version}',strict=True); disasm.HAS_ICED_X86=False; b,_,_=registry.resolve_patch_plan(raw,'{version}',strict=True); assert [(s.off,bytes(s.orig),bytes(s.patch)) for s in a]==[(s.off,bytes(s.orig),bytes(s.patch)) for s in b]; print('OK', len(a))`
+
+## Upstream `appautomaton/agy-neo` Reference Diff (`agy_patch/` + `site_shapes.json`)
 ```diff
 {diff_section}
 ```
@@ -181,22 +359,16 @@ def build_ci_repair_prompt(
 ## P2 + P3 Automated Windows Diagnostic Report
 {diag_section}
 
-## Strict Constraints & Workflow
-1. Read `AGENTS.md` in this workspace first and follow every convention.
-2. **Forbidden files (DO NOT MODIFY)**:
-   - Never touch `agy_patch/*`, `skills/*`, `hooks/*`, `.github/*`, `upstream_state.json`, `README*`, `AGENTS.md`, `probe_agy.py`, `capture_prompt.py`, `check_agy_update.py`, `prompt_templates.py`, `statusline.sh`, `title.sh`, `site_shapes.json`, or `templates/v1.5.11..v1.5.22`.
-   - Only modify `agy_patch_win/` (or `probe_agy_win.py` / `sync_upstream.py` if strictly necessary).
-   - Keep `not disasm.HAS_ICED_X86` pure-stdlib fallback paths working identically.
-3. **Safety**:
-   - ONLY test against `{isolated_binary}`.
-   - Do NOT run `git commit`, `git push`, `git checkout`, or `gh`. The CI pipeline handles verification, staging, and opening a review PR.
-4. **Required verification before concluding**:
+## Strict Constraints & Mandatory Final Verification
+1. Read `AGENTS.md` and the failing module(s) named above first; respect all forbidden-file rules (`DO NOT MODIFY` upstream files, `.github/*`, `upstream_state.json`, or `README*`).
+2. ONLY test against `{isolated_binary}` (`$env:AGY_ISOLATED_BINARY`); do NOT run `git commit`, `git push`, `git checkout`, or `gh`.
+3. Run these 4 verification commands before finishing:
    - `python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py auto_heal_claude.py ci_ai_repair.py`
    - `python -X utf8 probe_agy_win.py --guards-only`
    - `python -X utf8 sync_upstream.py --self-test`
    - `python -X utf8 probe_agy_win.py --wire --binary "{isolated_binary}"`
 
-Diagnose the failure from the upstream ARM64 reference diff and the annotated x64 disassembly above, implement the cleanest minimal Windows x64 fix, run all 4 verification commands, and summarize what you changed.
+Diagnose the failure from the CALL-site index, upstream ARM64 reference diff, and x64 disassembly, implement the cleanest minimal Windows x64 fix (preserving old versions and `HAS_ICED_X86=False` parity), verify all checks, and summarize your edits.
 """
 
 
@@ -246,10 +418,15 @@ def extract_safe_claude_meta(raw_stdout: str) -> str:
     return redact_secrets(" ".join(parts))
 
 
-def build_ci_claude_command(claude_cmd_prefix: str | list[str], *, max_budget_usd: float) -> list[str]:
+def build_ci_claude_command(
+    claude_cmd_prefix: str | list[str],
+    *,
+    max_budget_usd: float | None = None,
+    append_system_prompt: str | None = None,
+) -> list[str]:
     """Build the non-interactive `claude` CLI command accepting the prompt on stdin."""
     prefix = [claude_cmd_prefix] if isinstance(claude_cmd_prefix, str) else list(claude_cmd_prefix)
-    return [
+    cmd = [
         *prefix,
         "-p",
         "--permission-mode",
@@ -259,10 +436,13 @@ def build_ci_claude_command(claude_cmd_prefix: str | list[str], *, max_budget_us
         "--strict-mcp-config",
         "--output-format",
         "json",
-        "--max-budget-usd",
-        f"{max_budget_usd:.2f}",
         "--no-session-persistence",
     ]
+    if max_budget_usd is not None and max_budget_usd > 0:
+        cmd.extend(["--max-budget-usd", f"{max_budget_usd:.2f}"])
+    if append_system_prompt:
+        cmd.extend(["--append-system-prompt", append_system_prompt])
+    return cmd
 
 
 def render_sanitized_pr_body(
@@ -435,10 +615,15 @@ def run_self_tests() -> int:
         assert leaked not in redacted, f"Secret leaked in redacted string: {leaked}"
     assert "[REDACTED]" in redacted
 
-    child_env = build_claude_child_env(fake_env)
+    dummy_bin = pathlib.Path(r"C:\Temp\antigravity-cli.exe")
+    child_env = build_claude_child_env(fake_env, isolated_binary=dummy_bin)
     for stripped in STRIPPED_ENV_KEYS:
         assert stripped not in child_env, f"{stripped} must be removed from Claude child env"
     assert child_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"
+    assert child_env["DISABLE_AUTOUPDATER"] == "1"
+    assert child_env["PYTHONUTF8"] == "1"
+    assert child_env["BASH_DEFAULT_TIMEOUT_MS"] == "180000"
+    assert child_env["AGY_ISOLATED_BINARY"] == str(dummy_bin)
     assert child_env["ANTHROPIC_AUTH_TOKEN"] == "sk-dummy-token-987654"
     for slot in MODEL_SLOT_ENV_KEYS:
         assert child_env[slot] == "dummy-code-model", f"{slot} not mapped"
@@ -448,23 +633,37 @@ def run_self_tests() -> int:
         cfg = ensure_claude_onboarding_file(hp)
         assert json.loads(cfg.read_text(encoding="utf-8")) == {"hasCompletedOnboarding": True}
 
-    cmd = build_ci_claude_command("claude", max_budget_usd=3.0)
+    cmd_unlimited = build_ci_claude_command("claude", max_budget_usd=None, append_system_prompt="SYS")
     assert (
-        "--permission-mode" in cmd
-        and "bypassPermissions" in cmd
-        and "--strict-mcp-config" in cmd
-        and "--no-session-persistence" in cmd
-        and "3.00" in cmd
+        "--permission-mode" in cmd_unlimited
+        and "bypassPermissions" in cmd_unlimited
+        and "--strict-mcp-config" in cmd_unlimited
+        and "--no-session-persistence" in cmd_unlimited
+        and "--max-budget-usd" not in cmd_unlimited
+        and "--append-system-prompt" in cmd_unlimited
+        and "SYS" in cmd_unlimited
     )
+    cmd_capped = build_ci_claude_command("claude", max_budget_usd=5.0)
+    assert "--max-budget-usd" in cmd_capped and "5.00" in cmd_capped
+
+    sys_prompt = build_ci_system_prompt()
+    for tok in ("HAS_ICED_X86", "OPTIONAL_SYMBOLS", "R14", "NEVER modify"):
+        assert tok in sys_prompt, f"Missing {tok!r} in system prompt"
+    for forbidden_tok in ("gateway.example.invalid", "sk-dummy-token-987654", "dummy-code-model"):
+        assert forbidden_tok not in sys_prompt.lower()
+
+    statusline_spec = next(s for s in win_registry.GROUP_SPECS if s.name == "statusline-refresh")
+    assert resolve_group_source_file(statusline_spec) == "agy_patch_win/statusline_refresh.py"
 
     prompt = build_ci_repair_prompt(
         version="1.5.26",
         binary_sha="deadbeef" * 8,
-        isolated_binary=pathlib.Path(r"C:\Temp\antigravity-cli.exe"),
+        isolated_binary=dummy_bin,
         upstream_diff="diff --git a/agy_patch/tui_styles.py b/agy_patch/tui_styles.py\n+pass",
         diagnostic_markdown="# Report\n```asm\nmov rax, rcx\n```",
+        failing_context="### Group `statusline-refresh`\n- **Windows resolver module**: `agy_patch_win/statusline_refresh.py`",
     )
-    for tok in ("v1.5.26", "agy_patch/tui_styles.py", "DO NOT MODIFY", "--wire --binary"):
+    for tok in ("v1.5.26", "agy_patch/tui_styles.py", "DO NOT MODIFY", "--wire --binary", "agy_patch_win/statusline_refresh.py"):
         assert tok in prompt, f"Missing {tok!r} in prompt"
 
     pr_body = render_sanitized_pr_body(
@@ -520,8 +719,8 @@ def main() -> int:
     ap.add_argument("--pr-body-out", type=pathlib.Path, help="Write sanitized PR body Markdown to this path.")
     ap.add_argument("--upstream-base", default="main", help="Base ref for upstream diff (default: main).")
     ap.add_argument("--upstream-head", default="upstream/main", help="Head ref for upstream diff (default: upstream/main).")
-    ap.add_argument("--max-budget-usd", type=float, default=5.0, help="Claude --max-budget-usd cap (default: 5.0).")
-    ap.add_argument("--timeout", type=int, default=600, help="Claude execution timeout in seconds (default: 600).")
+    ap.add_argument("--max-budget-usd", type=float, default=None, help="Optional Claude --max-budget-usd cap (default: unlimited).")
+    ap.add_argument("--timeout", type=int, default=900, help="Claude execution timeout in seconds (default: 900).")
     ap.add_argument("--dry-run", action="store_true", help="Collect sanitized diagnostics and exit without invoking Claude.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
     args = ap.parse_args()
@@ -558,15 +757,20 @@ def main() -> int:
         isolated_bin = pathlib.Path(td) / f"antigravity-cli.exe.v{version}.orig"
         shutil.copy2(binary, isolated_bin)
 
+        failing_ctx = collect_failing_group_context(isolated_bin, bi.get("failed_groups") or {})
         prompt = build_ci_repair_prompt(
             version=version,
             binary_sha=bin_sha,
             isolated_binary=isolated_bin,
             upstream_diff=upstream_diff,
             diagnostic_markdown=diag_md,
+            failing_context=failing_ctx,
         )
         if args.dry_run:
-            print(f"[DRY-RUN] Target: v{version} ({bin_sha[:12]}), prompt_chars={len(prompt)}")
+            print(
+                f"[DRY-RUN] Target: v{version} ({bin_sha[:12]}), "
+                f"prompt_chars={len(prompt)}, failing_ctx_chars={len(failing_ctx)}"
+            )
             return 0
 
         claude_prefix = resolve_claude_invocation()
@@ -575,29 +779,55 @@ def main() -> int:
             return 1
 
         ensure_claude_onboarding_file()
-        child_env = build_claude_child_env()
-        claude_cmd = build_ci_claude_command(claude_prefix, max_budget_usd=args.max_budget_usd)
+        child_env = build_claude_child_env(isolated_binary=isolated_bin)
+        claude_cmd = build_ci_claude_command(
+            claude_prefix,
+            max_budget_usd=args.max_budget_usd,
+            append_system_prompt=build_ci_system_prompt(),
+        )
 
         t0 = time.monotonic()
-        res = subprocess.run(
-            claude_cmd,
-            input=prompt,
-            cwd=ROOT,
-            env=child_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=args.timeout,
-            check=False,
-        )
-        elapsed = time.monotonic() - t0
-        meta = extract_safe_claude_meta(res.stdout or "")
-        # Privacy: never print raw Claude stdout/stderr to CI logs
-        print(f"[INFO] Claude process finished (rc={res.returncode}, elapsed={elapsed:.1f}s, {meta})")
-        if res.returncode != 0:
-            print(f"[ERR] Headless Claude exited with {res.returncode}.", file=sys.stderr)
-            return 1
+        claude_rc: int | None = None
+        timed_out = False
+        try:
+            res = subprocess.run(
+                claude_cmd,
+                input=prompt,
+                cwd=ROOT,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=args.timeout,
+                check=False,
+            )
+            elapsed = time.monotonic() - t0
+            claude_rc = res.returncode
+            meta = extract_safe_claude_meta(res.stdout or "")
+            # Privacy: never print raw Claude stdout/stderr to CI logs
+            print(f"[INFO] Claude process finished (rc={claude_rc}, elapsed={elapsed:.1f}s, {meta})")
+        except subprocess.TimeoutExpired:
+            elapsed = time.monotonic() - t0
+            timed_out = True
+            print(f"[WARN] Claude timed out after {elapsed:.1f}s (limit={args.timeout}s)")
+
+        status_res = _run_checked(["git", "status", "--porcelain"], cwd=ROOT, timeout=30)
+        changed = _parse_porcelain_paths(status_res.stdout)
+        print(f"[INFO] Workspace modified files ({len(changed)}): {', '.join(changed) if changed else '(none)'}")
+
+        abnormal = timed_out or (claude_rc != 0)
+        if abnormal:
+            forbidden = check_allowed_modifications(changed, target_version=version) if changed else ["(no edits)"]
+            if not changed or forbidden:
+                print(
+                    f"[ERR] Headless Claude exited abnormally (timed_out={timed_out}, rc={claude_rc}) without verifiable edits.",
+                    file=sys.stderr,
+                )
+                return 1
+            print(
+                "[WARN] Claude exited abnormally, but allowed files were modified; running independent verification anyway..."
+            )
 
         try:
             staged = verify_and_finalize(
