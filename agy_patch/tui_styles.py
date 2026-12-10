@@ -10,6 +10,7 @@ from .asm import (
     NOP,
     VM_BASE,
     PatchSite,
+    _adrp_add_at,
     _calls_to,
     _decode_sp_add,
     _decode_x27_sp_add,
@@ -443,31 +444,102 @@ def _resolve_palette_and_typography_sites(
     # 12 & 13. types.init ("terminal" palette) ->
     #   Site 12: palette[+0x020] (Spinner shimmer & TUI Selector) from ANSI "12" to nil (Primary Foreground)
     #   Site 13: palette[+0x040] (User prompt) from ANSI "4" to nil (Primary Foreground)
-    s12_base = find_unique_anchor(
-        data,
-        funcs["typesInit"],
-        bytes.fromhex("a30080d25f7c81a85f7c81a85f7c81a85f7c81a8630400d163ffffb5"),
-        "Site 12 (types.init terminal palette[+0x020])",
-    )
-    w_pal_base = word(s12_base - 0x20)
-    if w_pal_base & 0xFFC003FF != 0x910003E2:  # add x2, sp, #pal_base
-        raise RuntimeError("types.init: terminal palette zero-loop no longer opens with `add x2, sp, #imm`")
-    pal_base = (w_pal_base >> 10) & 0xFFF
+    ti_start, ti_end = funcs["typesInit"]
+    zero_loop_pat = bytes.fromhex("a30080d25f7c81a85f7c81a85f7c81a85f7c81a8630400d163ffffb5")
+    s12_zero = data.find(zero_loop_pat, ti_start, ti_end)
+    if s12_zero != -1:
+        if data.find(zero_loop_pat, s12_zero + 1, ti_end) != -1:
+            raise RuntimeError("Ambiguous anchor for Site 12 (types.init terminal palette[+0x020])")
+        s12_base = s12_zero + len(zero_loop_pat)
+        w_pal_base = word(s12_base - 0x20)
+        if w_pal_base & 0xFFC003FF != 0x910003E2:  # add x2, sp, #pal_base
+            raise RuntimeError("types.init: terminal palette zero-loop no longer opens with `add x2, sp, #imm`")
+        pal_base = (w_pal_base >> 10) & 0xFFF
 
-    def _find_pal_store(field_off: int, label: str) -> int:
-        want = 0x910003FB | ((pal_base + field_off) << 10)  # add x27, sp, #(pal_base + field_off)
-        hits = [
-            o + 4
-            for o in range(s12_base, min(s12_base + 0x80, funcs["typesInit"][1] - 4), 4)
-            if word(o) == want and word(o + 4) in (0xA9000F62, 0xA9007F7F)
+        def _find_pal_store(field_off: int, label: str) -> int:
+            want = 0x910003FB | ((pal_base + field_off) << 10)  # add x27, sp, #(pal_base + field_off)
+            hits = [
+                o + 4
+                for o in range(s12_base, min(s12_base + 0x80, ti_end - 4), 4)
+                if word(o) == want and word(o + 4) in (0xA9000F62, 0xA9007F7F)
+            ]
+            if len(hits) != 1:
+                raise RuntimeError(f"Expected 1 match for {label}, got {len(hits)}")
+            return hits[0]
+
+        s12_off = _find_pal_store(0x20, "Site 12 (types.init terminal palette[+0x020])")
+        s13_off = _find_pal_store(0x40, "Site 13 (types.init terminal palette[+0x040])")
+        s12_orig = s13_orig = bytes.fromhex("620f00a9")
+        s12_patched = s13_patched = bytes.fromhex("7f7f00a9")
+    else:
+        # v1.5.28+: Go writes SchemeColors directly into runtime.mapassign("terminal") without a stack zero-loop.
+        # Null out the `lipgloss.Color("12")` (Accent, +0x20) and `lipgloss.Color("4")` (UserFg, +0x40) calls before
+        # their stack spills (setting both itab and data to nil cleanly before both write-barrier and direct paths).
+        lc_off = funcs["lipglossColor"][0]
+        term_assigns: list[int] = []
+        for o in range(ti_start + 8, ti_end - 4, 4):
+            if (word(o) >> 26) == 0x25 and (va := _adrp_add_at(data, o - 8, 2)) is not None:
+                hdr_off = va - VM_BASE
+                if 0 <= hdr_off <= len(data) - 16:
+                    s_va, s_len = struct.unpack_from("<QQ", data, hdr_off)
+                    s_off = s_va - VM_BASE
+                    if s_len == 8 and 0 <= s_off <= len(data) - 8 and bytes(data[s_off : s_off + 8]) == b"terminal":
+                        term_assigns.append(o)
+        if len(term_assigns) != 1:
+            raise RuntimeError(f"types.init: expected 1 mapassign for 'terminal' scheme, found {len(term_assigns)}")
+        ma_off = term_assigns[0]
+        nil_color = bytes.fromhex("e0031faae1031faa1f2003d51f2003d5")  # mov x0, xzr; mov x1, xzr; nop; nop
+
+        def _is_color_call(call_site: int, expected: bytes) -> bool:
+            if bytes(data[call_site : call_site + 16]) == nil_color:
+                return True
+            if (word(call_site + 12) >> 26) != 0x25 or branch_target(word(call_site + 12), call_site + 12) != lc_off:
+                return False
+            s_va = _adrp_add_at(data, call_site, 0)
+            if s_va is None:
+                return False
+            s_off = s_va - VM_BASE
+            w_len = word(call_site + 8)
+            exp_len_insn = {1: 0xB24003E1, 2: 0xB27F03E1}.get(len(expected))
+            return (
+                w_len == exp_len_insn
+                and 0 <= s_off <= len(data) - len(expected)
+                and bytes(data[s_off : s_off + len(expected)]) == expected
+            )
+
+        # Anchor on Border = lipgloss.Color("8") which sits untouched directly between Accent ("12") and UserFg ("4").
+        border_calls = [
+            o - 12
+            for o in range(max(ti_start + 12, ma_off - 0x220), ma_off, 4)
+            if (word(o) >> 26) == 0x25
+            and branch_target(word(o), o) == lc_off
+            and _is_color_call(o - 12, b"8")
+            and o - 12 >= ti_start + 0x18
+            and _is_color_call(o - 12 - 0x18, b"12")
+            and _is_color_call(o - 12 + 0x18, b"4")
         ]
-        if len(hits) != 1:
-            raise RuntimeError(f"Expected 1 match for {label}, got {len(hits)}")
-        return hits[0]
-
-    s12_off = _find_pal_store(0x20, "Site 12 (types.init terminal palette[+0x020])")
+        if len(border_calls) != 1:
+            raise RuntimeError(f"types.init: expected 1 terminal Color('12')/Color('8')/Color('4') triad, found {len(border_calls)}")
+        b_site = border_calls[0]
+        s12_off, s13_off = b_site - 0x18, b_site + 0x18
+        # Verify the spilled itab slots actually feed SchemeColors+0x20 (stp _, reg, [x0, #0x18]) and +0x40 ([x0, #0x38]).
+        for site_off, stp_imm, label in ((s12_off, 0x18, "Site 12 (+0x20)"), (s13_off, 0x38, "Site 13 (+0x40)")):
+            sp_itab = _sp_slot(word(site_off + 16), 0xF90003E0)
+            sp_data = _sp_slot(word(site_off + 20), 0xF90003E0)
+            if sp_itab is None or sp_itab[0] != 0 or sp_data is None or sp_data[0] != 1:
+                raise RuntimeError(f"types.init: unexpected spill pair after {label}")
+            want_ldr = 0xF94003E0 | ((sp_itab[1] // 8) << 10)
+            matched_store = any(
+                (word(j) & 0xFFFFFFE0) == want_ldr
+                and (word(j + 4) & 0xFFFFFFE0) == (0xA9000000 | ((stp_imm // 8) << 15) | ((word(j) & 0x1F) << 10))
+                for j in range(ma_off + 4, min(ti_end - 4, ma_off + 0x260), 4)
+            )
+            if not matched_store:
+                raise RuntimeError(f"types.init: could not verify {label} spill [sp, #{hex(sp_itab[1])}] -> [x0, #{hex(stp_imm + 8)}]")
+        s12_orig = _recoverable(data, s12_off, nil_color)
+        s13_orig = _recoverable(data, s13_off, nil_color)
+        s12_patched = s13_patched = nil_color
     s12_va = VM_BASE + s12_off
-    s13_off = _find_pal_store(0x40, "Site 13 (types.init terminal palette[+0x040])")
     s13_va = VM_BASE + s13_off
 
     # 14. render.resolveStyles ("terminal" scheme) -> mouse selection highlight uses native Reverse (\x1b[7m)
@@ -864,16 +936,16 @@ def _resolve_palette_and_typography_sites(
             name="types.init -> terminal palette[+0x020] (Spinner & TUI Selector) nil (Primary Fg)",
             va=s12_va,
             offset=s12_off,
-            original=bytes.fromhex("620f00a9"),
-            patched=bytes.fromhex("7f7f00a9"),
+            original=s12_orig,
+            patched=s12_patched,
         ),
         PatchSite(
             domain="palette-typography",
             name="types.init -> terminal palette[+0x040] (User prompt) nil (Primary Fg)",
             va=s13_va,
             offset=s13_off,
-            original=bytes.fromhex("620f00a9"),
-            patched=bytes.fromhex("7f7f00a9"),
+            original=s13_orig,
+            patched=s13_patched,
         ),
         PatchSite(
             domain="palette-typography",

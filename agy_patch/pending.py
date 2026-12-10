@@ -582,6 +582,17 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     def base_load(o: int, n_nops: int) -> bytes:
         return encode_b(VM_BASE + o, light_va) + NOP * n_nops
 
+    la_ldp_sp_direct = 0xA9400FE2 | (((0x8 + PALETTE_DIM) // 8) << 15)  # ldp x2, x3, [sp, #0x138]
+    dims_v28 = [
+        o
+        for o in range(la[0] + 4, la[1] - 0x30, 4)
+        if (word(o - 4) >> 26) == 0x25  # bl types.PaletteForScheme / SchemeColors
+        and (word(o) == la_ldp_sp_direct or branch_target(word(o), o) == light_va - VM_BASE)
+        and any(
+            word(j) == 0xB4000042 and word(j + 4) == 0xF9400442
+            for j in range(o + 4, min(la[1] - 4, o + 0x38), 4)
+        )
+    ]
     dims_v14 = [
         o
         for o in range(la[0], la[1] - 0x10, 4)
@@ -598,12 +609,16 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         if (word(o) == la_ldp and word(o - 4) >> 26 == 0x25 and word(o - 0x1C) & 0x9F00001F == 0x9000001B)
         or (word(o - 0x1C) >> 26 == 0x05 and bytes(data[o - 0x18 : o + 4]) == NOP * 7)
     ]
-    if len(dims_v14) == 1 and not dims_v13:
+    if len(dims_v28) == 1 and not dims_v14 and not dims_v13:
+        dim_off, dim_len, dim_nops = dims_v28[0], 4, 0
+    elif len(dims_v14) == 1 and not dims_v28 and not dims_v13:
         dim_off, dim_len, dim_nops = dims_v14[0], 8, 1
-    elif len(dims_v13) == 1 and not dims_v14:
+    elif len(dims_v13) == 1 and not dims_v28 and not dims_v14:
         dim_off, dim_len, dim_nops = dims_v13[0], 0x20, 7
     else:
-        raise RuntimeError(f"themerender.runningLightAt: expected one DimFg base load, found v14={len(dims_v14)} v13={len(dims_v13)}")
+        raise RuntimeError(
+            f"themerender.runningLightAt: expected one DimFg base load, found v28={len(dims_v28)} v14={len(dims_v14)} v13={len(dims_v13)}"
+        )
     detour = light(VM_BASE + dim_off + dim_len)
     if len(detour) > LIGHT_LEAF_ROOM:
         raise RuntimeError(f"the stage-color leaf takes {len(detour)}B; it has {LIGHT_LEAF_ROOM}B before Site #50i")

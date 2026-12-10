@@ -65,16 +65,25 @@ def _resolve_context_window_sites(
     s7c_va = VM_BASE + s7c_off
 
     # 7d. serializers.DefaultSerializer.stepToMessage -> route STEP_TYPE_USER_INPUT (0xe) to zero-limit branch
-    s7d_off = find_unique_anchor(
-        data,
-        funcs["stepToMessage"],
-        bytes.fromhex("a50880b9bf380071"),  # ldrsw x5, [x5, #8]; cmp w5, #0xe (the step's frame slot moves: §5.2)
-        "Site 7d (DefaultSerializer.stepToMessage 64K clamp)",
-    )
+    word = lambda o: struct.unpack_from("<I", data, o)[0]
+    s7d_start, s7d_end = funcs["stepToMessage"]
+    s7d_hits = [
+        o + 8
+        for o in range(s7d_start, s7d_end - 12, 4)
+        if (w0 := word(o)) & 0xFFFFFC00 == 0xB9800800  # ldrsw xR, [xR, #8]
+        and (reg := w0 & 0x1F) == ((w0 >> 5) & 0x1F)
+        and word(o + 4) == (0x7100381F | (reg << 5))  # cmp wR, #0xe (STEP_TYPE_USER_INPUT)
+        and word(o + 8) in (0x540000C0, 0x54000060)  # b.eq +0x18 (stock) | +0x0c (patched)
+        and word(o + 12) == (0x71005C1F | (reg << 5))  # cmp wR, #0x17 (STEP_TYPE_SYSTEM_MESSAGE)
+    ]
+    if len(s7d_hits) != 1:
+        raise RuntimeError(
+            f"Site 7d (DefaultSerializer.stepToMessage 64K clamp): expected 1 match in {hex(s7d_start)}..{hex(s7d_end)}, found {len(s7d_hits)}"
+        )
+    s7d_off = s7d_hits[0]
     s7d_va = VM_BASE + s7d_off
 
     # 7e. store.AutoCompactOverrideSpec -> default to "512K" when AGY_CLI_AUTO_COMPACT_OVERRIDE is unset
-    word = lambda o: struct.unpack_from("<I", data, o)[0]
     ac_bounds = funcs["autoCompactOverrideSpec"]
     trim_calls = _calls_to(data, ac_bounds, funcs["stringsTrimSpace"][0])
     getenv_calls = _calls_to(data, ac_bounds, funcs["osGetenv"][0])
@@ -362,7 +371,11 @@ def _resolve_subagent_model_sites(
     word = lambda o: struct.unpack_from("<I", data, o)[0]
     pm = funcs["populatePlatformModels"]
     map_fn = funcs["mapaccess2Faststr"][0]
-    sub_fn = funcs["subagentModelsFromAvailable"][0]
+    sub_fn = (
+        funcs["subagentModelsFromAvailableLower"][0]
+        if "subagentModelsFromAvailableLower" in funcs
+        else funcs["subagentModelsFromAvailable"][0]
+    )
     flag = b"enable-subagent-dropdown-models"
 
     flag_calls: list[int] = []
@@ -386,12 +399,22 @@ def _resolve_subagent_model_sites(
     sub_calls = [c for c in _calls_to(data, pm, sub_fn) if c > gate_off]
     if len(sub_calls) != 2:
         raise RuntimeError(
-            f"populatePlatformModels: expected 2 SubagentModelsFromAvailableModels calls after flag lookup, found {len(sub_calls)}"
+            f"populatePlatformModels: expected 2 subagentModelsFromAvailableModels calls after flag lookup, found {len(sub_calls)}"
         )
 
-    true_target = sub_calls[0] - 4
-    resp_load = _sp_slot(word(true_target), 0xF94003E0)
-    if resp_load is None or resp_load[0] != 0:
+    if _sp_slot(word(sub_calls[0] - 4), 0xF94003E0) is not None and _sp_slot(word(sub_calls[0] - 4), 0xF94003E0)[0] == 0:
+        # <= v1.5.26: `ldr x0, [sp, #resp]; bl SubagentModelsFromAvailableModels; b merge`
+        true_target = sub_calls[0] - 4
+        v28_filter = False
+    elif (
+        _adrp_add_at(data, sub_calls[0] - 8, 1) is not None
+        and (resp_load := _sp_slot(word(sub_calls[0] - 12), 0xF94003E0)) is not None
+        and resp_load[0] == 0
+    ):
+        # v1.5.28+: `ldr x0, [sp, #resp]; adrp+add x1, filterFn; bl subagentModelsFromAvailableModels; b merge`
+        true_target = sub_calls[0] - 12
+        v28_filter = True
+    else:
         raise RuntimeError("populatePlatformModels: true branch no longer loads `*FetchAvailableModelsResponse` into x0")
     if word(sub_calls[0] + 4) >> 26 != 0x05:  # b merge
         raise RuntimeError("populatePlatformModels: true branch no longer jumps to merge after call")
@@ -400,7 +423,20 @@ def _resolve_subagent_model_sites(
     gate_patched = encode_b(VM_BASE + gate_off, VM_BASE + true_target)
     w_gate = word(gate_off)
     if bytes(data[gate_off : gate_off + 4]) != gate_patched:
-        if (w_gate & 0xFFF8001F) != 0x36000001 or branch_target(w_gate, gate_off) != false_target:
+        if v28_filter:
+            # Stock `tbz w1, #0, set_zero` -> `mov x2, xzr; tbz w2, #0, false_target` right before `true_target`.
+            set_zero = true_target - 8
+            if (
+                (w_gate & 0xFFF8001F) != 0x36000001
+                or branch_target(w_gate, gate_off) != set_zero
+                or word(set_zero) != 0xAA1F03E2
+                or (word(set_zero + 4) & 0xFFF8001F) != 0x36000002
+                or branch_target(word(set_zero + 4), set_zero + 4) != false_target
+            ):
+                raise RuntimeError(
+                    f"populatePlatformModels: unexpected v1.5.28 dropdown gate around {hex(VM_BASE + gate_off)} ({hex(w_gate)})"
+                )
+        elif (w_gate & 0xFFF8001F) != 0x36000001 or branch_target(w_gate, gate_off) != false_target:
             raise RuntimeError(
                 f"populatePlatformModels: expected `tbz w1, #0, {hex(VM_BASE + false_target)}` at {hex(VM_BASE + gate_off)}, got {hex(w_gate)}"
             )

@@ -116,7 +116,6 @@ TARGET_SYMBOLS: dict[str, str] = {
     "workEfficientlyShouldInclude": "google3/third_party/jetski/cortex/mixins/mixins.(*WorkEfficientlySection).ShouldInclude",
     "workEfficientlyReminderHook": "google3/third_party/jetski/cortex/core/prehooks/prehooks.newWorkEfficientlyReminderHook.func1",
     "populatePlatformModels": "google3/third_party/jetski/cortex/cortex.(*CascadeManager).populatePlatformModels",
-    "subagentModelsFromAvailable": "google3/third_party/jetski/cortex/modelutils/modelutils.SubagentModelsFromAvailableModels",
 }
 
 # Version-variant symbols:
@@ -124,7 +123,13 @@ TARGET_SYMBOLS: dict[str, str] = {
 # - v1.5.16 extracted fitPendingLabel, added activityPhaseTimer.elapsed, and added renderStepRow
 # - v1.5.19 refactored pendingLineView -> pendingLineLayout (returning scroll-indicator span)
 # - v1.5.24 moved agent_monitoring/monitors/go/agent_monitoring -> monitors/go/core
+# - v1.5.28 unexported subagentModelsFromAvailableModels and split keepAlive helpers
 OPTIONAL_SYMBOLS: dict[str, str] = {
+    "subagentModelsFromAvailable": "google3/third_party/jetski/cortex/modelutils/modelutils.SubagentModelsFromAvailableModels",
+    "subagentModelsFromAvailableLower": "google3/third_party/jetski/cortex/modelutils/modelutils.subagentModelsFromAvailableModels",
+    "keepAliveTrajectoryID": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.keepAliveTrajectoryID",
+    "buildPingRequest": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.buildPingRequest",
+    "scheduleAfterStartLocked": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*keepAlives).scheduleAfterStartLocked",
     "isMonitorEnabledCore": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/core/core.isMonitorEnabled",
     "isMonitorEnabled": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/agent_monitoring.isMonitorEnabled",
     "pendingLineLayout": "google3/third_party/jetski/cli/model/model.(*ConversationModel).pendingLineLayout",
