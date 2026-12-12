@@ -14,13 +14,15 @@ from .x64 import (
     PatchSite,
     decode_jcc_target,
     decode_rel32,
+    encode_jcc_rel8,
+    encode_jcc_rel32,
+    encode_jmp_rel8,
+    encode_jmp_rel32,
     find_all,
     find_calls_to,
     find_unique_anchor,
     nops,
     recoverable,
-    encode_jmp_rel8,
-    encode_jmp_rel32,
 )
 
 AUTO_COMPACT_LEAF_ROOM = 0x30
@@ -47,6 +49,215 @@ def _encode_auto_compact_leaf(leaf_va: int) -> bytes:
     )
     assert len(leaf_bytes) == 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
     return leaf_bytes
+
+
+def _encode_jcc_sized(pc_va: int, target_va: int, cc: int, insn_len: int) -> bytes:
+    if insn_len == 2:
+        return encode_jcc_rel8(pc_va, target_va, cc)
+    if insn_len == 6:
+        return encode_jcc_rel32(pc_va, target_va, cc)
+    raise RuntimeError(f"Unsupported jcc instruction width: {insn_len}")
+
+
+def _encode_checkpoint_clear_stub(stub_va: int, success_va: int) -> bytes:
+    """Encode 17B call-free leaf clearing `expCp.MaxTokenLimit` (`[rax+0xc]`) before `MergeConfigsDedup`."""
+    #   test rax, rax                 ; 48 85 c0
+    #   je   +7                       ; 74 07
+    #   mov  dword ptr [rax+0xc], 0   ; c7 40 0c 00 00 00 00
+    #   jmp  success_va               ; e9 <rel32>
+    core = bytes.fromhex("4885c07407c7400c00000000")
+    return core + encode_jmp_rel32(stub_va + len(core), success_va)
+
+
+def _checkpoint_override_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Site #7b. Keep the configured threshold when Cortex merges an experiment into the defaults."""
+    caller = funcs["applyFeatureProviderCheckpointOverrideConfig"]
+    helper = funcs.get("applyCheckpointExperimentOverride")
+    if helper is None:
+        # <= v1.5.29 inline layout inside applyFeatureProviderCheckpointOverrideConfig
+        tail_hits = [
+            o
+            for o in range(caller[0], caller[1] - 8)
+            if data[o : o + 4] == b"\x48\x8b\x5c\x24" and data[o + 5 : o + 8] == b"\x48\x89\xc1"
+        ]
+        if len(tail_hits) != 1:
+            raise RuntimeError(f"Site 7b (MergeConfigsDedup prep): expected 1 anchor, found {len(tail_hits)}")
+        tail_off = tail_hits[0]
+        call_off = None
+        for cand in range(tail_off - 32, tail_off - 20):
+            if data[cand] == 0xE8 and cand + 5 <= tail_off:
+                after = data[cand + 5 : tail_off]
+                if after[:3] == b"\x48\x85\xdb" or after[:5] == b"\x48\x85\xc0\x74\x07":
+                    call_off = cand
+                    break
+        if call_off is None:
+            raise RuntimeError("Site 7b: could not locate getConfigFromFeatureProvider call before MergeConfigsDedup")
+        s7b_off = call_off + 5
+        slot_len = tail_off - s7b_off
+        s7b_core = bytes.fromhex("4885c07407c7400c00000000")
+        if slot_len < len(s7b_core):
+            raise RuntimeError(f"Site 7b slot ({slot_len}B) too small")
+        s7b_patched = s7b_core + nops(slot_len - len(s7b_core))
+        s7b_cur = bytes(data[s7b_off:tail_off])
+        return (
+            PatchSite(
+                "context-window",
+                "config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit",
+                pe.off_to_va(s7b_off),
+                s7b_off,
+                None if s7b_cur == s7b_patched else s7b_cur,
+                s7b_patched,
+            ),
+        )
+
+    # v1.5.30+: checkpoint experiment merge moved to shared `applyCheckpointExperimentOverride`.
+    # The error path returns the default config directly; intercept only the successful handoff to MergeConfigsDedup.
+    if len(find_calls_to(data, pe, caller, pe.off_to_va(helper[0]))) != 1:
+        raise RuntimeError("Site 7b: expected one call to applyCheckpointExperimentOverride")
+    for sym in ("getConfigFromFeatureProvider", "mergeConfigsDedup", "checkpointMaxTokenLimit"):
+        if sym not in funcs:
+            raise RuntimeError(f"Site 7b: missing {sym}")
+    fetch_calls = find_calls_to(data, pe, helper, pe.off_to_va(funcs["getConfigFromFeatureProvider"][0]))
+    merge_calls = find_calls_to(data, pe, helper, pe.off_to_va(funcs["mergeConfigsDedup"][0]))
+    if len(fetch_calls) != 1 or len(merge_calls) != 1 or fetch_calls[0] >= merge_calls[0]:
+        raise RuntimeError("Site 7b: expected one experiment fetch followed by one merge")
+    fetch_off, merge_off = fetch_calls[0], merge_calls[0]
+
+    getter_off = funcs["checkpointMaxTokenLimit"][0]
+    if bytes(data[getter_off : getter_off + 12]) != bytes.fromhex("4885c074048b400cc331c0c3"):
+        raise RuntimeError("Site 7b: CheckpointConfig.GetMaxTokenLimit no longer reads uint32 at +0xc")
+
+    # Locate the `success` block right before `call MergeConfigsDedup`:
+    #   mov rbx, [rsp+disp] ; mov rcx, rax ; lea rax, [rip+dict] ; [align nop] ; call MergeConfigsDedup
+    succ_hits: list[tuple[int, bytes]] = []
+    scan_lo = max(fetch_off + 5, merge_off - 32)
+    for o in range(scan_lo, merge_off - 12):
+        if data[o : o + 4] == b"\x48\x8b\x5c\x24" and data[o + 5 : o + 11] == b"\x48\x89\xc1\x48\x8d\x05":
+            succ_hits.append((o, b"\x48\x8b\x44\x24" + bytes([data[o + 4]]) + b"\xc9\xc3"))
+        elif data[o : o + 4] == b"\x48\x8b\x9c\x24" and data[o + 8 : o + 14] == b"\x48\x89\xc1\x48\x8d\x05":
+            succ_hits.append((o, b"\x48\x8b\x84\x24" + bytes(data[o + 4 : o + 8]) + b"\xc9\xc3"))
+    if len(succ_hits) != 1:
+        raise RuntimeError(f"Site 7b: expected 1 MergeConfigsDedup prep block, found {len(succ_hits)}")
+    success_off, fallback_bytes = succ_hits[0]
+    spare_len = len(fallback_bytes)
+    fallback_off = success_off - spare_len
+    if fallback_off <= fetch_off + 5 or bytes(data[fallback_off:success_off]) != fallback_bytes:
+        raise RuntimeError("Site 7b: missing expected default-return fallback block before MergeConfigsDedup")
+    if bytes(data[merge_off + 5 : merge_off + 7]) != b"\xc9\xc3":
+        raise RuntimeError("Site 7b: expected `leave; ret` after MergeConfigsDedup")
+    spare_off = merge_off + 7
+    if spare_off + spare_len > helper[1]:
+        raise RuntimeError("Site 7b: duplicate default-return block extends past helper bounds")
+
+    success_va = pe.off_to_va(success_off)
+    fallback_va = pe.off_to_va(fallback_off)
+    spare_va = pe.off_to_va(spare_off)
+
+    # Locate the `err == nil` branch right after `call getConfigFromFeatureProvider`: `test rbx, rbx; je <success|spare>`
+    check_test = fetch_off + 5
+    if bytes(data[check_test : check_test + 3]) != b"\x48\x85\xdb":
+        raise RuntimeError("Site 7b: expected `test rbx, rbx` after getConfigFromFeatureProvider")
+    check_off = check_test + 3
+    check_va = pe.off_to_va(check_off)
+    check_dec = decode_jcc_target(data, check_off, check_va)
+    if check_dec is None or check_dec[0] != 0x4 or check_dec[2] not in (success_va, spare_va):
+        raise RuntimeError("Site 7b: unexpected error-check branch after getConfigFromFeatureProvider")
+    check_len = check_dec[1]
+
+    # Locate the single disabled-experiment branch (`test al, al; je <spare|fallback>`) before `fetch`.
+    guards: list[tuple[int, int]] = []
+    for o in range(helper[0], fetch_off - 3):
+        if data[o : o + 2] == b"\x84\xc0":
+            j_off = o + 2
+            dec = decode_jcc_target(data, j_off, pe.off_to_va(j_off))
+            if dec is not None and dec[0] == 0x4 and dec[2] in (spare_va, fallback_va):
+                guards.append((j_off, dec[1]))
+    if len(guards) != 1:
+        raise RuntimeError(f"Site 7b: expected 1 disabled-experiment branch, found {len(guards)}")
+    guard_off, guard_len = guards[0]
+    guard_va = pe.off_to_va(guard_off)
+
+    # Ensure nothing else in `helper` jumps into `[spare_va, spare_va + spare_len)`.
+    if disasm.HAS_ICED_X86:
+        for ins_off, insn in disasm.decode_function(data, pe, helper):
+            if ins_off in (guard_off, check_off):
+                continue
+            target = insn.near_branch_target
+            if target and spare_va <= target < spare_va + spare_len:
+                raise RuntimeError(f"Site 7b: unexpected branch into spare block from {hex(ins_off)}")
+
+    # Place the 17B clear-and-return stub in trailing `int3` padding of `helper` (fallback: `.text` tail cave).
+    stub_len = 17
+    stub_off: int | None = None
+    if data[spare_off] == 0xE9:
+        existing_va = decode_rel32(data, spare_off, spare_va, 0xE9)
+        if existing_va is not None:
+            existing_off = pe.try_va_to_off(existing_va)
+            if existing_off is not None and bytes(data[existing_off : existing_off + stub_len]) == _encode_checkpoint_clear_stub(
+                existing_va, success_va
+            ):
+                stub_off = existing_off
+    if stub_off is None:
+        if bytes(data[spare_off : spare_off + spare_len]) != fallback_bytes:
+            raise RuntimeError("Site 7b: spare block does not match duplicate default-return epilogue")
+        pad_start = helper[1]
+        while pad_start > helper[0] and data[pad_start - 1] == 0xCC:
+            pad_start -= 1
+        if helper[1] - pad_start >= stub_len:
+            stub_off = pad_start
+        else:
+            text_sec = pe.section(".text")
+            text_end = text_sec.raw_ptr + text_sec.raw_size
+            cave_start, cave_end = pe.text_tail_cave(data)
+            ac_reserved = (text_end - AUTO_COMPACT_LEAF_ROOM) & ~0xF
+            cand = (cave_start + 15) & ~0xF
+            if cand + stub_len <= min(cave_end, ac_reserved):
+                stub_off = cand
+            else:
+                raise RuntimeError(
+                    f"Site 7b: insufficient int3 tail ({helper[1] - pad_start}B) and .text cave for {stub_len}B stub"
+                )
+
+    stub_va = pe.off_to_va(stub_off)
+    stub_bytes = _encode_checkpoint_clear_stub(stub_va, success_va)
+    spare_patched = encode_jmp_rel32(spare_va, stub_va) + nops(spare_len - 5)
+    label = "config.applyCheckpointExperimentOverride"
+    return (
+        PatchSite(
+            "context-window",
+            f"{label} -> share default return when disabled",
+            guard_va,
+            guard_off,
+            _encode_jcc_sized(guard_va, spare_va, 0x4, guard_len),
+            _encode_jcc_sized(guard_va, fallback_va, 0x4, guard_len),
+        ),
+        PatchSite(
+            "context-window",
+            f"{label} -> check token limit only on success",
+            check_va,
+            check_off,
+            _encode_jcc_sized(check_va, success_va, 0x4, check_len),
+            _encode_jcc_sized(check_va, spare_va, 0x4, check_len),
+        ),
+        PatchSite(
+            "context-window",
+            f"{label} -> detour success path to clear MaxTokenLimit",
+            spare_va,
+            spare_off,
+            fallback_bytes,
+            spare_patched,
+        ),
+        PatchSite(
+            "context-window",
+            f"{label} -> clear non-nil experiment MaxTokenLimit before merge",
+            stub_va,
+            stub_off,
+            recoverable(data, stub_off, stub_bytes),
+            stub_bytes,
+        ),
+    )
 
 
 def _resolve_context_window_sites(
@@ -140,45 +351,7 @@ def _resolve_context_window_sites(
         )
     )
 
-    # #7b. config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit ([rax+0xc]) before MergeConfigsDedup
-    #   Locate `call getConfigFromFeatureProvider` then `[26B err check / ReportError]`, followed by `mov rbx, [rsp+0x40]; mov rcx, rax`
-    af_bounds = funcs["applyFeatureProviderCheckpointOverrideConfig"]
-    tail_hits = [
-        o
-        for o in range(af_bounds[0], af_bounds[1] - 8)
-        if data[o : o + 4] == b"\x48\x8b\x5c\x24" and data[o + 5 : o + 8] == b"\x48\x89\xc1"
-    ]
-    if len(tail_hits) != 1:
-        raise RuntimeError(f"Site 7b (MergeConfigsDedup prep): expected 1 anchor, found {len(tail_hits)}")
-    tail_off = tail_hits[0]
-    # Before tail_off sits either stock `test rbx, rbx; je +0x15 ...` or our 26B patch ending with NOPs.
-    # Search backward 36 bytes for `e8 <rel32>` (`call getConfigFromFeatureProvider`).
-    call_off = None
-    for cand in range(tail_off - 32, tail_off - 20):
-        if data[cand] == 0xE8 and cand + 5 <= tail_off:
-            after = data[cand + 5 : tail_off]
-            if after[:3] == b"\x48\x85\xdb" or after[:5] == b"\x48\x85\xc0\x74\x07":
-                call_off = cand
-                break
-    if call_off is None:
-        raise RuntimeError("Site 7b: could not locate getConfigFromFeatureProvider call before MergeConfigsDedup")
-    s7b_off = call_off + 5
-    slot_len = tail_off - s7b_off
-    s7b_core = bytes.fromhex("4885c07407c7400c00000000")  # test rax,rax; je +7; mov dword ptr [rax+0xc], 0
-    if slot_len < len(s7b_core):
-        raise RuntimeError(f"Site 7b slot ({slot_len}B) too small")
-    s7b_patched = s7b_core + nops(slot_len - len(s7b_core))
-    s7b_cur = bytes(data[s7b_off : tail_off])
-    sites.append(
-        PatchSite(
-            "context-window",
-            "config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit",
-            pe.off_to_va(s7b_off),
-            s7b_off,
-            None if s7b_cur == s7b_patched else s7b_cur,
-            s7b_patched,
-        )
-    )
+    sites.extend(_checkpoint_override_sites(data, pe, funcs))
 
     # #7c. TrajectoryChatConverter.getMaxTokensForStep -> bypass 0x8 / 0x13 64K clamp
     gm_bounds = funcs["getMaxTokensForStep"]

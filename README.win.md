@@ -2,7 +2,7 @@
 
 Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/agy-neo) (forked from [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo)) for Google Antigravity CLI (`antigravity-cli.exe`), covering all 22 upstream functional and TUI patch groups plus 2 optional Windows groups (`keepalive-interval`, `prompt-pins`), paired with `agy-powerline` (`$cache`) and Scoop `local/agy-neo`.
 
-## Scope (171 sites across 24 groups on v1.5.29)
+## Scope (174 sites across 24 groups on v1.5.30)
 
 | Group | What it does |
 | --- | --- |
@@ -29,7 +29,7 @@ Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/a
 | `keepalive-interval` | *(Windows extra)* Tightens `scheduleNextPingLocked` idle touch interval from 270s (4m30s) to 210s (3m30s) |
 | `prompt-pins` | *(Windows extra)* Enables `freeze-customization-prompt` in `customizations.(*PromptPins).lookupOrPin` (1h idle / 4h max) |
 | `tui-brand` | Changes the TUI top banner & UI title from `"Antigravity CLI"` to `"Antigravity Neo"` as an immediate visual indicator that patches are loaded |
-| `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.5.29`) |
+| `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.5.30`) |
 
 > **Note**: All 22 upstream binary patch groups plus 2 Windows extras (`keepalive-interval`, `prompt-pins`) are active by default (`excluded_groups = []`). Pass `--exclude <group>` (repeatable/comma-separated) or set `AGY_NEO_EXCLUDE_GROUPS` to opt out of specific groups and their dependents. Upstream shell helpers (`statusline.sh`, `title.sh`) are omitted because live telemetry (`↻N XmYYs` / `↻N cool` / `✗cache`) is rendered directly by `agy-powerline` via `$cache`.
 
@@ -43,7 +43,7 @@ python -X utf8 patch_agy.py --status -v --binary D:\ProgramData\Scoop\apps\agy-n
 python -X utf8 patch_agy.py --apply --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe
 
 # Verify without touching live installation (add --wire for zero-quota 127.0.0.1 GenerateContent behavioral check, or --wire-only on a patched exe)
-python -X utf8 probe_agy_win.py --wire --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe.v1.5.29.orig
+python -X utf8 probe_agy_win.py --wire --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe.v1.5.30.orig
 
 # Check upstream Windows release manifest
 python -X utf8 check_agy_update_win.py

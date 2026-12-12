@@ -158,12 +158,13 @@ def _resolve_command_elbow_sites(
     if len(rol_elbows) != 2:
         raise RuntimeError(f"renderOutputLines: expected 2 `⎿` elbows, found {len(rol_elbows)}")
     rol_line_bytes = struct.pack("<I", rol_line_disp)
-    for eo in rol_elbows:
+    for occurrence, eo in enumerate(rol_elbows, 1):
         copy_off, cur_disp = _find_style_copy_disp(data, eo, min(rol[1], eo + 96))
         sites.append(
             PatchSite(
                 "command-elbow",
-                "render.renderOutputLines -> `⎿` elbow in the reply's faint style, not the user bar's",
+                "render.renderOutputLines -> `⎿` elbow in the reply's faint style, not the user bar's"
+                + (f" [{occurrence}]" if occurrence > 1 else ""),
                 pe.off_to_va(copy_off),
                 copy_off,
                 None if cur_disp == rol_line_disp else struct.pack("<I", cur_disp),

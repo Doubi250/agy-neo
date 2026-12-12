@@ -67,17 +67,25 @@ jobs:
               git merge --no-edit upstream/main
               if ($LASTEXITCODE -ne 0) {
                 $conflicts = @(git diff --name-only --diff-filter=U)
-                if ($conflicts.Count -eq 1 -and $conflicts[0] -eq 'README.md') {
-                  $bannerLine = (git show HEAD:README.md | Where-Object { $_ -match '^> \*\*Windows x86-64 fork\*\*:' } | Select-Object -First 1)
-                  git checkout --theirs -- README.md
-                  if ($bannerLine) {
-                    $readmeText = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
-                    if ($readmeText -notmatch [regex]::Escape($bannerLine)) {
-                      $readmeText = $readmeText -replace '(?m)^(# agy-neo\r?\n\r?\n)', "`$1$bannerLine`n`n"
-                      Set-Content -LiteralPath 'README.md' -Value $readmeText -Encoding UTF8 -NoNewline
+                $autoResolvable = @('README.md', 'AGENTS.md')
+                $unsupported = @($conflicts | Where-Object { $_ -notin $autoResolvable })
+                if ($conflicts.Count -gt 0 -and $unsupported.Count -eq 0) {
+                  if ($conflicts -contains 'README.md') {
+                    $bannerLine = (git show HEAD:README.md | Where-Object { $_ -match '^> \*\*Windows x86-64 fork\*\*:' } | Select-Object -First 1)
+                    git checkout --theirs -- README.md
+                    if ($bannerLine) {
+                      $readmeText = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
+                      if ($readmeText -notmatch [regex]::Escape($bannerLine)) {
+                        $readmeText = $readmeText -replace '(?m)^(# agy-neo\r?\n\r?\n)', "`$1$bannerLine`n`n"
+                        Set-Content -LiteralPath 'README.md' -Value $readmeText -Encoding UTF8 -NoNewline
+                      }
                     }
+                    git add README.md
                   }
-                  git add README.md
+                  if ($conflicts -contains 'AGENTS.md') {
+                    git checkout --ours -- AGENTS.md
+                    git add AGENTS.md
+                  }
                   git commit --no-edit
                 }
                 if ($LASTEXITCODE -ne 0) {
@@ -381,21 +389,29 @@ jobs:
           git merge --no-edit upstream/main
           if ($LASTEXITCODE -ne 0) {
             $conflicts = @(git diff --name-only --diff-filter=U)
-            if ($conflicts.Count -eq 1 -and $conflicts[0] -eq 'README.md') {
-              $bannerLine = (git show HEAD:README.md | Where-Object { $_ -match '^> \*\*Windows x86-64 fork\*\*:' } | Select-Object -First 1)
-              git checkout --theirs -- README.md
-              if ($bannerLine) {
-                $readmeText = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
-                if ($readmeText -notmatch [regex]::Escape($bannerLine)) {
-                  $readmeText = $readmeText -replace '(?m)^(# agy-neo\r?\n\r?\n)', "`$1$bannerLine`n`n"
-                  Set-Content -LiteralPath 'README.md' -Value $readmeText -Encoding UTF8 -NoNewline
+            $autoResolvable = @('README.md', 'AGENTS.md')
+            $unsupported = @($conflicts | Where-Object { $_ -notin $autoResolvable })
+            if ($conflicts.Count -gt 0 -and $unsupported.Count -eq 0) {
+              if ($conflicts -contains 'README.md') {
+                $bannerLine = (git show HEAD:README.md | Where-Object { $_ -match '^> \*\*Windows x86-64 fork\*\*:' } | Select-Object -First 1)
+                git checkout --theirs -- README.md
+                if ($bannerLine) {
+                  $readmeText = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
+                  if ($readmeText -notmatch [regex]::Escape($bannerLine)) {
+                    $readmeText = $readmeText -replace '(?m)^(# agy-neo\r?\n\r?\n)', "`$1$bannerLine`n`n"
+                    Set-Content -LiteralPath 'README.md' -Value $readmeText -Encoding UTF8 -NoNewline
+                  }
                 }
+                git add README.md
               }
-              git add README.md
+              if ($conflicts -contains 'AGENTS.md') {
+                git checkout --ours -- AGENTS.md
+                git add AGENTS.md
+              }
               git commit --no-edit
             }
             if ($LASTEXITCODE -ne 0) {
-              throw "Automatic upstream/main merge produced non-README conflicts."
+              throw "Automatic upstream/main merge produced unsupported conflicts: $($unsupported -join ', ')"
             }
           }
 

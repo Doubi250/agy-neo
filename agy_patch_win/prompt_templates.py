@@ -132,12 +132,12 @@ def resolve_overrides(
     root = version_dir(version)
     desired_dir = root / "system_prompts"
     manifest = root / "prompt_overrides.json"
-    entries = json.loads(manifest.read_text(encoding="utf-8")).get("templates", {}) if manifest.exists() else {}
-    files = (
-        sorted(p.relative_to(desired_dir).as_posix() for p in desired_dir.rglob("*.tmpl"))
-        if desired_dir.is_dir()
-        else []
-    )
+    if not manifest.is_file() or not desired_dir.is_dir():
+        raise RuntimeError(f"Incomplete prompt package in {root}: need prompt_overrides.json and system_prompts/")
+    entries = json.loads(manifest.read_text(encoding="utf-8")).get("templates")
+    if not isinstance(entries, dict) or not entries:
+        raise RuntimeError(f"No prompt overrides declared in {manifest}")
+    files = sorted(p.relative_to(desired_dir).as_posix() for p in desired_dir.rglob("*.tmpl"))
     if missing := sorted(
         n for n in files if not entries.get(n, {}).get("reason") or not entries.get(n, {}).get("stock_sha256")
     ):
