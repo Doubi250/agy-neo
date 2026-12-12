@@ -20,6 +20,15 @@
  "codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest -> preserve GenerateContentRequest.SessionId on gateway requests": [
   "e9e3926da1f8c28b"
  ],
+ "config.applyCheckpointExperimentOverride -> check token limit only on success": [
+  "ae4fb47c7ec66802"
+ ],
+ "config.applyCheckpointExperimentOverride -> clear non-nil experiment MaxTokenLimit before merge": [
+  "5872340a19592890"
+ ],
+ "config.applyCheckpointExperimentOverride -> share default return when disabled": [
+  "826fa0513e14f171"
+ ],
  "config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit": [
   "8db83f9833aba2f0"
  ],
@@ -219,7 +228,8 @@
  "modelapiccpa.trimLastBlock -> keepalive telemetry helpers and CacheKeepalive abi.Name": [
   "55d019ab133d8f8b",
   "af58226f8191d040",
-  "9ac6dd48a28a130a"
+  "9ac6dd48a28a130a",
+  "59bdbd3fec47111f"
  ],
  "prehooks.newWorkEfficientlyReminderHook.func1 -> return (nil, nil) at entry (suppress single-tool reminders)": [
   "de8151f0e331e787"
@@ -443,6 +453,9 @@
  "render.toolMarker @+0x124 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.toolMarker @+0x128 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.toolMarker @+0x12c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
@@ -453,6 +466,9 @@
   "00301e07eb8dfd89"
  ],
  "render.toolMarker @+0x1bc -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x1c0 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.toolMarker @+0x1c4 -> `⋆`": [
@@ -470,6 +486,9 @@
  "render.toolMarker @+0x234 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.toolMarker @+0x238 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.toolMarker @+0x23c -> `⋆`": [
   "00301e07eb8dfd89"
  ],
@@ -485,6 +504,9 @@
  "render.toolMarker @+0x2a4 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
+ "render.toolMarker @+0x2a8 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
  "render.toolMarker @+0x2ac -> `⋆`": [
   "00301e07eb8dfd89"
  ],
@@ -492,6 +514,9 @@
   "00301e07eb8dfd89"
  ],
  "render.toolMarker @+0x314 -> `⋆`": [
+  "00301e07eb8dfd89"
+ ],
+ "render.toolMarker @+0x318 -> `⋆`": [
   "00301e07eb8dfd89"
  ],
  "render.toolMarker @+0x31c -> `⋆`": [

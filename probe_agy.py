@@ -692,7 +692,7 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         light_dump = screen.dump()
         osc_after = osc_count[0]
 
-        # /context shows native Auto-compact override from AGY_CLI_AUTO_COMPACT_OVERRIDE=512K
+        # The binary supplies the 512K default with no wrapper or environment override.
         os.write(fd, b"/context\r")
         pump(2.0)
         context_dump = screen.dump()
@@ -724,8 +724,18 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         ts, touches, left, st = v & 0x3FFFFFFFF, (v >> 34) & 0xFF, (v >> 42) & 0xFF, (v >> 50) & 0x3
         if not (st == 1 and left == 12 and touches == 0 and ts > 1_700_000_000):
             failures.append(f"unexpected cache_keepalive=(state={st}, left={left}, touches={touches}, ts={ts})")
-    if not any(j.get("context_window", {}).get("context_window_size", 0) >= 1_000_000 for j in sl_lines):
+    windows = [j["context_window"] for j in sl_lines if j.get("context_window")]
+    if not any(w.get("context_window_size", 0) >= 1_000_000 for w in windows):
         failures.append("StatusLineData context_window_size < 1M")
+    # v1.5.30 keeps the raw capacity but bases both percentages on the active ceiling.
+    if tuple(map(int, patch_agy.detect_binary_version(binary).split("."))) >= (1, 5, 30):
+        used = [w for w in windows if w.get("total_input_tokens", 0) > 0]
+        if not used or not all(
+            abs(w.get("used_percentage", -1) - w["total_input_tokens"] * 100 / 512_000) < 1e-6
+            and abs(w.get("remaining_percentage", -1) + w["used_percentage"] - 100) < 1e-6
+            for w in used
+        ):
+            failures.append("status line percentages do not use the 512K auto-compact threshold")
     if "Auto-compact at 512" not in context_dump or "AGY_CLI_AUTO_COMPACT_OVERRIDE=512K" not in context_dump:
         failures.append("/context missing native Auto-compact 512K override row")
     if "\x1b[?2031h" not in raw_text or osc_after <= osc_before or "bg=237" not in turn1_dump or "bg=254" not in light_dump:

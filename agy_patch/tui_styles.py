@@ -18,6 +18,7 @@ from .asm import (
     _find_all,
     _frame_size,
     _go_frame,
+    _go_struct_type,
     _ldr_sp,
     _recoverable,
     _section_file_bounds,
@@ -544,7 +545,14 @@ def _resolve_palette_and_typography_sites(
 
     # 14. render.resolveStyles ("terminal" scheme) -> mouse selection highlight uses native Reverse (\x1b[7m)
     rs_start, rs_end = funcs["resolveStyles"]
-    copy_styles = _copy_styles_insn(data, funcs["resolveStyles"])
+    # v1.5.30 also copies Selection into VimVisualSelection before returning Styles.
+    # Match the field being assigned instead of its distance from the whole-Styles copy.
+    types_base, _ = _section_file_bounds(data, "__DATA_CONST", "__go_type")
+    _, _, _, style_fields = _go_struct_type(data, "*render.Styles", types_base)
+    selection = next((off for _, name, _, _, off in style_fields if name == "Selection"), None)
+    if selection is None or not 0 < selection <= 0xFFFF:
+        raise RuntimeError("resolveStyles: missing or out-of-range Styles.Selection offset")
+    mov_selection = 0xD2800000 | (selection << 5)  # mov xN, #offsetof(Styles.Selection)
     s14_matches: list[tuple[int, int, int]] = []
     pos = rs_start
     pat_len2 = bytes.fromhex("e1037fb2")
@@ -558,9 +566,10 @@ def _resolve_palette_and_typography_sites(
             and data[idx - 0x98 : idx - 0x94] == bytes.fromhex("e10340b2")
             and data[idx - 0x44 : idx - 0x40] == bytes.fromhex("e10375b2")
             and data[idx + 0x54 : idx + 0x58] == bytes.fromhex("e10376b2")
-            and any(word(o) == copy_styles for o in range(idx + 0x9C, min(idx + 0x160, rs_end), 4))
         ):
             for co in range(idx + 0x5C, min(idx + 0x80, rs_end - 36), 4):
+                if word(co + 36) & 0xFFFFFFE0 != mov_selection:
+                    continue
                 w0 = word(co)
                 if w0 == COPY_STYLE:
                     sr, dr = (word(co + 4) >> 5) & 0x1F, (word(co + 8) >> 5) & 0x1F

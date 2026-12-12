@@ -71,6 +71,8 @@ def encode_b(pc_va: int, target_va: int) -> bytes:
     delta = target_va - pc_va
     if delta % 4 != 0:
         raise ValueError(f"Unaligned b target: {hex(pc_va)} -> {hex(target_va)}")
+    if not -(1 << 27) <= delta < 1 << 27:
+        raise ValueError(f"Out-of-range b target: {hex(pc_va)} -> {hex(target_va)}")
     imm26 = (delta // 4) & 0x03FFFFFF
     return struct.pack("<I", 0x14000000 | imm26)
 
@@ -80,6 +82,8 @@ def encode_bl(pc_va: int, target_va: int) -> bytes:
     delta = target_va - pc_va
     if delta % 4 != 0:
         raise ValueError(f"Unaligned bl target: {hex(pc_va)} -> {hex(target_va)}")
+    if not -(1 << 27) <= delta < 1 << 27:
+        raise ValueError(f"Out-of-range bl target: {hex(pc_va)} -> {hex(target_va)}")
     imm26 = (delta // 4) & 0x03FFFFFF
     return struct.pack("<I", 0x94000000 | imm26)
 

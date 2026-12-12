@@ -23,7 +23,7 @@ DEFAULT_MODEL = os.environ.get("AGY_CONSULT_DEFAULT_MODEL", "gemini-4-carbon")
 FLASH_MODEL = os.environ.get("AGY_CONSULT_FLASH_MODEL", "gemini-3.8-flash")
 DEFAULT_EFFORT = "high"
 EFFORTS = ("medium", "high")
-EFFORT_SUFFIXES = ("low", "medium", "high")
+EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh")
 CONTEXT_WINDOW = "512K"  # the preset agy is given: 1.3x quota, against 1.8x for 900K
 MAX_LIVE_SESSIONS = int(os.environ.get("AGY_CONSULT_MAX_SESSIONS", "16"))
 # A session lives as long as its prompt cache: five minutes after its last reply.

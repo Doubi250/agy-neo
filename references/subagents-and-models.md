@@ -74,7 +74,10 @@ Additional static slots in `geminimodels.Catalog()` (`v1.5.19: 0x101851380`):
 - `ImageGenerationModelIds`: `gemini-3.1-flash-image`
 - **Offline OAuth fallback** (`codeassistclient.buildDefaultAvailableModels` @ `0x101f136c0`): if remote catalog fetch fails completely under OAuth, fallback tiers are `flash_lite` = `gemini-3.1-flash-lite-preview`, `flash` = `gemini-3.7-flash-medium`, `pro` = `gemini-3.1-pro-low-thinking`.
 
-> **CLIProxyAPI (`localhost:5233`) routing note**: Without `AGY_LLM_GATEWAY_TIER_FLASH_LITE` (which `hub-wrapper.sh` sets to `gemini-4-hydrogen-high`), `geminimodels.Catalog()` routes conversation title generation and `flash_lite` subagents to `gemini-3.1-flash-lite-preview`. If bypassing `hub-wrapper.sh` with `--settings '{"modelProvider":"gemini"}'`, alias `gemini-3.1-flash-lite-preview` in CLIProxyAPI or set `AGY_LLM_GATEWAY_TIER_FLASH_LITE`.
+> **v1.5.30 routing update.** Direct Gemini API sessions now use `gemini-3.1-flash-lite` for the
+> Flash-Lite slots in `geminimodels.Catalog()`. The offline OAuth fallback still names the preview
+> model. The local gateway wrapper continues to set `AGY_LLM_GATEWAY_TIER_FLASH_LITE` to
+> `gemini-4-hydrogen-high`.
 
 ### 2.2 `v1.5.18+` `ModelOptions` Validation on `invoke_subagent` and `agent.md`
 In `v1.5.18+`, `tools.subagentResolver.resolveModel` (`0x10241d800`) validates the requested model—whether passed via `invoke_subagent`'s `Model` argument **or** declared via `model:` in an `agent.md` frontmatter—through `tools.findNamedModel` (`0x1023fe610`) against `InvokeSubagentToolConfig.ModelOptions.Options` (case-insensitive `strings.EqualFold`) before calling `modelutils.ResolveCatalogModel` (`0x101771820`).
