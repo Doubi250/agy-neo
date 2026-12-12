@@ -8,7 +8,7 @@ the binary, remove Cortex's 256K/64K context clamps, enable and unify `agy`'s bu
 keepalive across OAuth and local gateways, unlock explicit subagent dropdown models, trim stock
 system-prompt bloat and reminders, and clean up the terminal UI.
 
-[Setup](#setup) · [Upgrade](#upgrading-to-a-new-agy-release) ·
+[Maintenance map](./AGENTS.md) · [Setup](#setup) · [Upgrade](#upgrading-to-a-new-agy-release) ·
 [Build the ZIP](#building-the-release-zip) · [Repository layout](#repository-layout)
 
 <p align="center">
@@ -143,8 +143,9 @@ Requires macOS on Apple silicon, Python 3.12+, `jq`, and Xcode Command Line Tool
    `AGY_LOCAL_GATEWAY=on agy` or `agy --settings '{"modelProvider":"gemini"}'` routes through the
    local gateway via `modelapiccpa` for every interactive and non-interactive caller (including
    daemons and scripts).
-5. Verify with `python3 patch_agy.py --status -v`: `~/.local/bin/agy-bin` reports `patched` (`167`
-   sites across `21` groups) and `~/.local/bin/agy` reports `wrapper`.
+5. Run `python3 probe_agy.py doctor -v`. On v1.5.30 the matching stock backup resolves
+   167 sites in 21 groups, including 5 prompt overrides and 149 reviewed code shapes.
+   Use `python3 patch_agy.py --status -v` for individual addresses and settings.
 
 ## Upgrading to a new `agy` release
 
@@ -155,27 +156,32 @@ notes, which can be newer than Google's public changelog. Compare the affected G
 the previous stock binary using `inspect_agy.py`. If upstream now does what a patch does, check
 whether the patch can retire before carrying it forward.
 
-Rehearse the exact binary you reviewed on copies:
+Start with an offline check of the verified candidate, then rehearse on copies.
 
 ```sh
+python3 probe_agy.py doctor --stock DIR/unpacked/antigravity -v
 python3 probe_agy.py rehearse --stock DIR/unpacked/antigravity
 ```
 
-The [v1.5.30 upgrade notes](./templates/v1.5.30/README.md) cover the shared checkpoint resolver,
-selection highlighting, the effective context window, and upstream changes since v1.5.28.
-Run `python3 -m unittest discover -s tests -v` for the offline wrapper, status line and encoder checks.
+The doctor reports independent resolver failures, blocked dependencies and unreviewed shapes
+even before a new prompt package exists. Rehearsal can scaffold that package when stock digests
+match. Review changed originals, the rendered prompts and each instruction change before
+accepting shapes. See [authoring pitfalls](./references/context-window-patch.md#5-authoring-pitfalls)
+and the [v1.5.30 upgrade notes](./templates/v1.5.30/README.md).
 
-Once rehearsal passes (and any shifted site shapes or template changes are reviewed):
+Both commands return 1 for a failure or blocking review and 2 for pending comparisons or
+incomplete testing. A same-build rehearsal exercises the code but cannot prove an upgrade.
+With no candidate and no upstream update, rehearsal reports that it ran no checks and exits 0.
+`--dir` selects a parent directory. Each run creates a fresh private child. The report prints
+the path to the copies, prompts and screens.
 
-```sh
-agy update
-python3 patch_agy.py --apply
-python3 patch_agy.py --status -v
-```
-
-If a site fails to resolve, check
-[`context-window-patch.md` §5](./references/context-window-patch.md#5-authoring-pitfalls) before
-editing `agy_patch/`. Remove the previous `.orig` backup once the new release is verified.
+Once reviewed, install the tested `new/agy` as `~/.local/bin/agy-bin` and its matching
+`new/agy.v<version>.orig` as `~/.local/bin/agy-bin.v<version>.orig`. Keep the previous build
+until verification finishes. Stage files in the destination directory and rename them into
+place. Do not fetch a different build between rehearsal and installation. A default
+`python3 patch_agy.py --apply` rebuilds from that backup and syncs the local scripts, skills
+and hooks. An explicit `--apply --binary FILE` only patches the named copy and creates its backup.
+Run `python3 probe_agy.py doctor` and `python3 probe_agy.py live` after installation.
 
 ## Building the release ZIP
 
@@ -196,7 +202,7 @@ captured prompts, and caches stay out of the release ZIP.
 | Path | Role |
 | :--- | :--- |
 | [`patch_agy.py`](./patch_agy.py), [`agy_patch/`](./agy_patch/) | Modular binary & prompt-template patcher CLI (`--status`, `--apply`, `--revert`, `--accept-shapes`, `--set-window`) backed by `agy_patch/{asm,symbols,paths,caves,cortex,tui_styles,thoughts,pending,keepalive,registry,ops}.py`. |
-| [`probe_agy.py`](./probe_agy.py) | Loopback verification (`wire`, `tui`, `live`, `sites`, and end-to-end `rehearse`). |
+| [`probe_agy.py`](./probe_agy.py) | Offline installation and candidate checks (`doctor`), plus loopback verification (`wire`, `tui`, `live`, `sites`, and end-to-end `rehearse`). |
 | [`check_agy_update.py`](./check_agy_update.py) | Queries the official manifest for newer releases; `--fetch` downloads and verifies SHA-512. |
 | [`inspect_agy.py`](./inspect_agy.py) | Parses Go `pclntab` symbols, `BL` call targets, string literals, and TUI palette/style tables. |
 | [`capture_prompt.py`](./capture_prompt.py), [`prompt_templates.py`](./prompt_templates.py) | Captures rendered prompts and tool schemas; inspects and validates embedded `.tmpl` slots. |

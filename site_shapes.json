@@ -328,6 +328,9 @@
  "render.renderOutputLines -> `⎿` elbow in the reply's faint style, not the user bar's": [
   "38a88f35079a37b9"
  ],
+ "render.renderOutputLines -> `⎿` elbow in the reply's faint style, not the user bar's [2]": [
+  "38a88f35079a37b9"
+ ],
  "render.renderStyledLines -> `⎿` elbow in the reply's faint style, not the user bar's": [
   "38a88f35079a37b9"
  ],

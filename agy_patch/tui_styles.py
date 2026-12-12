@@ -1128,7 +1128,7 @@ def _resolve_elbow_sites(
     if not loads:
         raise RuntimeError(f"{label}: no `⎿` elbow found")
     sites = []
-    for load in loads:
+    for occurrence, load in enumerate(loads, 1):
         loop = next((o for o in range(load, load + 64, 4) if struct.unpack_from("<I", data, o)[0] == COPY_STYLE), None)
         src = _copy_source(data, loop) if loop else None
         if src is None:
@@ -1137,7 +1137,8 @@ def _resolve_elbow_sites(
         sites.append(
             PatchSite(
                 "palette-typography",
-                f"{label} -> `⎿` elbow in the reply's faint style, not the user bar's",
+                f"{label} -> `⎿` elbow in the reply's faint style, not the user bar's"
+                + (f" [{occurrence}]" if occurrence > 1 else ""),
                 VM_BASE + off,
                 off,
                 _encode_sp_add(size, rd, styles),
