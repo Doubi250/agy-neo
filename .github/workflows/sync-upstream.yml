@@ -244,17 +244,13 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RUN_AI_REPAIR: ${{ inputs.run_ai_repair }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $cExit = '${{ steps.classify.outputs.sync_exit }}'
           $sExit = '${{ steps.sync.outputs.sync_exit }}'
           $probed = '${{ steps.sync.outputs.probed_binary }}'
+          $mergeConflict = '${{ steps.classify.outputs.merge_conflict }}'
           $manualRequested = ($env:EVENT_NAME -eq 'workflow_dispatch' -and $env:RUN_AI_REPAIR -eq 'true')
-          $needsAi = 'false'
-          if ($cExit -eq '3' -and $sExit -eq '2' -and $probed -eq 'true') {
-            $needsAi = 'true'
-          } elseif ($manualRequested -and ($cExit -eq '2' -or $sExit -eq '2')) {
-            $needsAi = 'true'
-          }
           $ver = ''
           try {
             $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
@@ -264,6 +260,44 @@ jobs:
           try {
             $upHead = (git rev-parse upstream/main 2>$null | Out-String).Trim()
           } catch {}
+
+          $hasTemplates = $false
+          if (-not [string]::IsNullOrWhiteSpace($ver)) {
+            if (Test-Path "templates\v$ver\prompt_overrides.json") {
+              $hasTemplates = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($upHead)) {
+              git cat-file -e "upstream/main:templates/v$ver/prompt_overrides.json" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $hasTemplates = $true
+              }
+            }
+          }
+
+          $openRepairPr = ''
+          if (-not [string]::IsNullOrWhiteSpace($ver) -and -not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+            $openRepairPr = (gh pr list -R '${{ github.repository }}' --head "auto/ai-repair-v$ver" --state open --json number --jq '.[0].number' 2>$null | Out-String).Trim()
+          }
+
+          $needsAi = 'false'
+          if ($manualRequested -and ($cExit -eq '2' -or $sExit -eq '2')) {
+            $needsAi = 'true'
+          } elseif (($cExit -eq '0' -or $cExit -eq '3') -and $sExit -eq '2' -and $probed -eq 'true') {
+            if ([string]::IsNullOrWhiteSpace($openRepairPr)) {
+              $needsAi = 'true'
+            } else {
+              Write-Host "::notice::Skipping AI repair gate: open PR #$openRepairPr already exists for auto/ai-repair-v$ver."
+            }
+          } elseif ($cExit -eq '2' -and $mergeConflict -ne 'true') {
+            if (-not $hasTemplates) {
+              Write-Host "::notice::Deferring AI repair gate: official agy v$ver has no templates/v$ver/ in upstream/main yet."
+            } elseif (-not [string]::IsNullOrWhiteSpace($openRepairPr)) {
+              Write-Host "::notice::Skipping AI repair gate: open PR #$openRepairPr already exists for auto/ai-repair-v$ver."
+            } else {
+              $needsAi = 'true'
+              Write-Host "::notice::Queueing approval-gated ai-repair for official agy v$ver (cExit=2 with matching upstream templates)."
+            }
+          }
+
           "needs_ai_repair=$needsAi" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "target_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "upstream_head=$upHead" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8

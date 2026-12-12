@@ -77,7 +77,7 @@ jobs:
         run: |
           python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
 
-      - name: Probe 168/168 PE32+ x86-64 patches & runtime checks
+      - name: Probe all PE32+ x86-64 patches & runtime checks
         if: steps.manifest.outputs.should_probe == 'true'
         shell: pwsh
         run: |
