@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Draw assets/hero.svg: agy's running line as the patched binary draws it, animated for the README.
+"""Draw the README illustration. Run python3 assets/make_hero.py to regenerate it.
 
-The motion is the binary's own: the star's 24 breath frames at the spinner's 100 ms, and the band's
-swing across the verb, column by column, as RunningLightWindow places it (Site #49l). Both read their
-constants from patch_agy.py, so the picture follows the patch. Stars are paths, not glyphs: a reader's
-fonts may lack `✦`. Run from anywhere: `python3 assets/make_hero.py`.
+The terminal uses the patch's spinner frames, running light and status colors.
+The enlarged star and its trails illustrate the motion on the right.
 """
 
 from __future__ import annotations
 
+import random
+import re
 import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -18,41 +18,17 @@ sys.path.insert(0, str(REPO))
 import patch_agy as P  # noqa: E402
 
 FONT = "ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace"
-SIZE, CH, ROW = 14, 8.43, 22          # font size, column width, row height (px)
-PAD_X, PAD_Y = 28, 30
-# Sampled from the patched CLI in Ghostty: background, user bar, text, rules, faint text.
-BG, EDGE, FG = "#000000", "#2a2a2a", "#c8c8c8"
-FAINT, ASIDE, RULE, BAR = "#646464", "#999999", "#535353", "#3a3a3a"
-# statusline.sh's powerline: dark ink on pastel blocks, each closed by a chevron in its own color.
-INK = "#11111b"
-# (icon, label, color): the icons are its Nerd Font marks, drawn as paths, since a reader may lack the font.
-POWERLINE = ((None, "accept-edits", "#b0e1a2"), (None, "gemini-4-hydrogen", "#b8befc"), ("unlock", "", "#e790a9"),
-             ("branch", "main", "#9bdaea"), ("bolt", "32.6/s", "#a3e0d5"), ("chip", "27%", "#f4e3b1"),
-             ("database", "0%", "#efb68a"), ("clock", "4.8m", "#b0e1a2"))
-STROKE = 1.4
-
-
-MARK = 1.4  # columns a mark takes: Nerd Font icons run a little wider than a cell
-EDGE_PAD = 0.3  # columns of breath inside each block; statusline.sh writes none, but a drawn edge is sharper
-
-
-def block_width(i: int) -> float:
-    """A block as statusline.sh writes it, `[mark ]label`, plus ` ↻` on the last; no padding of its own."""
-    mark, label, _ = POWERLINE[i]
-    cells = (MARK if mark else 0) + (1 if mark and label else 0) + len(label) + (2 if i == len(POWERLINE) - 1 else 0)
-    return CH * (cells + 2 * EDGE_PAD)
-
-
-# The card is as wide as the status line, the widest row, with the same margin as the left; a chevron is one cell.
-WIDTH = PAD_X * 2 + sum(block_width(i) + CH for i in range(len(POWERLINE)))
+BLUE = f"#{P.GEMINI_BLUE:06x}"
+VERB = P.PENDING_VERBS[0] + "…"
+TICK = 0.1
+INK, STROKE = "#11111b", 1.4
 
 
 def icon(name: str, cx: float, cy: float, bg: str) -> str:
     """A status line mark, about 11 px, in the ink, centred on (cx, cy); `bg` cuts details out of solids."""
     line = f'fill="none" stroke="{INK}" stroke-width="{STROKE}" stroke-linecap="round" stroke-linejoin="round"'
-    if name == "unlock":    # nf-fa-unlock: a padlock, its shackle open
-        return (f'<rect x="{cx - 4:.1f}" y="{cy - 0.5:.1f}" width="8" height="6" rx="1.2" fill="{INK}"/>'
-                f'<path d="M{cx - 2.6:.1f},{cy - 0.5:.1f} v-2.4 a2.6,2.6 0 0 1 5.2,0 v-0.6" {line}/>')
+    if name == "play":
+        return f'<path d="M{cx - 3},{cy - 5}v10l8,-5Z" fill="{INK}"/>'
     if name == "branch":    # nf-pl-branch: a line, and a branch curving off it
         return (f'<path d="M{cx - 2.5:.1f},{cy - 5:.1f} V{cy + 5:.1f} M{cx + 2.5:.1f},{cy - 2.5:.1f} '
                 f'C{cx + 2.5:.1f},{cy + 1:.1f} {cx - 2.5:.1f},{cy + 0.5:.1f} {cx - 2.5:.1f},{cy + 3:.1f}" {line}/>'
@@ -78,128 +54,219 @@ def icon(name: str, cx: float, cy: float, bg: str) -> str:
         return (f'<path d="M{cx + 3.6:.1f},{cy + 1:.1f} A3.8,3.8 0 1 1 {cx + 1.4:.1f},{cy - 3.5:.1f}" {line}/>'
                 f'<path d="M{cx - 0.4:.1f},{cy - 5.6:.1f} L{cx + 2.4:.1f},{cy - 3.6:.1f} L{cx - 0.2:.1f},{cy - 1.4:.1f}" {line}/>')
     raise ValueError(name)
-GREEN, BLUE = "#7fb685", f"#{P.GEMINI_BLUE:06X}"
-TICK = 0.1                             # the spinner's frame and the band's column step (s)
-VERB, SECONDS = "Starhopping…", range(12, 24)
 
 
-def star(cx: float, cy: float, r: float) -> str:
-    """A four-point star with concave sides, `✦`, centred on (cx, cy)."""
-    k = r * 0.18
-    return (f"M{cx},{cy - r} C{cx + k},{cy - k} {cx + k},{cy - k} {cx + r},{cy} "
-            f"C{cx + k},{cy + k} {cx + k},{cy + k} {cx},{cy + r} "
-            f"C{cx - k},{cy + k} {cx - k},{cy + k} {cx - r},{cy} "
-            f"C{cx - k},{cy - k} {cx - k},{cy - k} {cx},{cy - r}Z")
+def ribbon() -> str:
+    """Trace the dark-mode status line with vector icons so it works without a Nerd Font."""
+    source = (REPO / "statusline.sh").read_text()
+    palette = {k: "#%02x%02x%02x" % tuple(map(int, rgb.split(";")))
+               for k, rgb in re.findall(r'P_([A-Z]+)="([0-9]+;[0-9]+;[0-9]+)"', source)}
+    segments = [
+        ("TEAL", "play", ""), ("LAVENDER", "", "Ne-high"), ("SKY", "branch", "main"),
+        ("TEAL", "bolt", "32.6/s"), ("YELLOW", "chip", "27%"), ("PEACH", "database", "83%"),
+        ("MINT", "clock", "4.8m"),
+    ]
+    parts = ['<g class="ribbon" font-size="13" font-weight="600" transform="translate(35 305) scale(1.23)">']
+    x = 0
+    for i, (key, mark, label) in enumerate(segments):
+        color = palette[key]
+        last = i == len(segments) - 1
+        width = 18 + (15 if mark else 0) + 8 * len(label) + (16 if last else 0)
+        notch = "l8 -10Z" if i else "Z"
+        parts.append(f'<path d="M{x} -10h{width}l8 10 -8 10h-{width}{notch}" fill="{color}"/>')
+        left = x + (13 if i else 9)
+        if mark:
+            parts.append(icon(mark, left + 5, 0, color))
+            left += 16
+        if label:
+            parts.append(f'<text x="{left}" y="4.6" fill="{INK}">{label}</text>')
+        if last:
+            parts.append(icon("refresh", x + width - 7, 0, color))
+        x += width
+    return "\n".join(parts) + "</g>"
 
 
-def breath() -> tuple[list[str], list[float]]:
-    """Each frame's color and scale: `∙` and `⋅` are the star seen small (Maple Mono: 170, 240, 572)."""
-    colors, scales = [], []
-    for glyph, light, hue in P.SPINNER_BREATH:
-        rgb = P._breath_frame(glyph, light, hue).split(b"38;2;")[1].split(b"m")[0].split(b";")
-        colors.append("#%02x%02x%02x" % tuple(int(c) for c in rgb))
-        scales.append({"∙": 0.30, "⋅": 0.42, "✦": 1.0}[glyph])
-    return colors, scales
+def keyframes(name: str, values: list[str]) -> str:
+    """Keep just the keyframes that change a value. The timing function holds each frame."""
+    steps = [f"{100 * i / len(values):.3f}%{{{v}}}" for i, v in enumerate(values)
+             if not i or v != values[i - 1]]
+    return f'@keyframes {name}{{{"".join(steps)}}}'
 
 
-def band_frames(n: int) -> list[list[str]]:
-    """The verb's colors at each step of one swing, as RunningLightWindow and LitWindow place the band."""
-    w = min(n, 5)
-    period = 2 * (n + w + 5)
+def motion() -> str:
     frames = []
-    for t in range(period):
-        p = t if t < n + w + 6 else period - t
-        start = p - w - 3
-        frames.append([P.GEMINI_BAND_DARK[(i - start) * len(P.GEMINI_BAND_DARK) // w]
-                       if start <= i < start + w else BLUE for i in range(n)])
-    return frames
+    # Start the animation with the star fully open.
+    peak = next(i for i, (_, light, _) in enumerate(P.SPINNER_BREATH) if light == 1)
+    for glyph, light, hue in P.SPINNER_BREATH[peak:] + P.SPINNER_BREATH[:peak]:
+        rgb = P._breath_frame(glyph, light, hue).split(b"38;2;")[1].split(b"m")[0]
+        color = "#%02x%02x%02x" % tuple(map(int, rgb.split(b";")))
+        scale = {"∙": .30, "⋅": .42, "✦": 1}[glyph]
+        frames.append(f"fill:{color};transform:scale({scale})")
+
+    period = 2 * (len(VERB) + 10)
+    rules = [keyframes("breath", frames),
+             f".spinner{{animation:breath {len(frames) * TICK:g}s steps(1,end) infinite}}"]
+    for i in range(len(VERB)):
+        colors = []
+        for t in range(period):
+            position = min(t, period - t)
+            j = i - (position - 8)
+            colors.append("fill:" + (P.GEMINI_BAND_DARK[j] if 0 <= j < 5 else BLUE))
+        rules += [keyframes(f"sweep{i}", colors),
+                  f".c{i}{{animation:sweep{i} {period * TICK:g}s steps(1,end) -1.1s infinite}}"]
+    return "\n".join(rules)
 
 
-def discrete(attr: str, values: list[str], dur: float) -> str:
-    return (f'<animate attributeName="{attr}" values="{";".join(values)}" dur="{dur:g}s" '
-            f'calcMode="discrete" repeatCount="indefinite"/>')
+DEFS = """<defs>
+  <clipPath id="frame"><rect width="900" height="350" rx="16"/></clipPath>
+  <linearGradient id="night" x2="1" y2=".26">
+    <stop stop-color="#0d101a"/><stop offset=".54" stop-color="#101524"/><stop offset="1" stop-color="#171a35"/>
+  </linearGradient>
+  <linearGradient id="prompt">
+    <stop stop-color="#30384b"/><stop offset=".68" stop-color="#2a3146"/><stop offset="1" stop-color="#1b2032" stop-opacity="0"/>
+  </linearGradient>
+  <radialGradient id="blue">
+    <stop stop-color="#689ffa" stop-opacity=".74"/><stop offset=".38" stop-color="#435cbe" stop-opacity=".5"/>
+    <stop offset="1" stop-color="#283e91" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="violet">
+    <stop stop-color="#b089ff" stop-opacity=".55"/><stop offset="1" stop-color="#6740b1" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="tail" x1="0" y1=".75" x2="1" y2=".24">
+    <stop stop-color="#598bff" stop-opacity="0"/><stop offset=".35" stop-color="#68b4ff"/>
+    <stop offset=".68" stop-color="#d3e2ff"/><stop offset="1" stop-color="#c59fff"/>
+  </linearGradient>
+  <linearGradient id="prism" x1="0" y1=".8" x2="1" y2=".2">
+    <stop stop-color="#69bdff"/><stop offset=".52" stop-color="#f5f7ff"/><stop offset="1" stop-color="#b79dff"/>
+  </linearGradient>
+  <linearGradient id="ice" x1="0" y1="1" x2="1" y2="0">
+    <stop stop-color="#5389ff"/><stop offset=".47" stop-color="#b6f6ff"/><stop offset="1" stop-color="#82b8ff"/>
+  </linearGradient>
+  <linearGradient id="iris" x1="1" y1="1" x2="0" y2="0">
+    <stop stop-color="#839bff"/><stop offset=".46" stop-color="#c8bdff"/><stop offset="1" stop-color="#9676ff"/>
+  </linearGradient>
+  <linearGradient id="rose" x1=".15" y1=".23" x2=".86" y2=".93">
+    <stop stop-color="#e9d7ff"/><stop offset=".5" stop-color="#a59aff"/><stop offset="1" stop-color="#628fff"/>
+  </linearGradient>
+  <radialGradient id="nucleus">
+    <stop stop-color="#fff"/><stop offset=".27" stop-color="#f8fbff" stop-opacity=".94"/>
+    <stop offset="1" stop-color="#9ee2ff" stop-opacity="0"/>
+  </radialGradient>
+  <path id="spark" d="M0-1C.085-.26 .26-.085 1 0 .26.085 .085.26 0 1-.085.26-.26.085-1 0-.26-.085-.085-.26 0-1Z"/>
+  <path id="ray" d="M0-1C.012-.06 .06-.012 1 0 .06.012 .012.06 0 1-.012.06-.06.012-1 0-.06-.012-.012-.06 0-1Z"/>
+</defs>"""
 
 
-def text(x: float, y: float, body: str, fill: str = FG, extra: str = "") -> str:
-    return f'<text x="{x:.1f}" y="{y:.1f}" fill="{fill}"{extra}>{body}</text>'
+def sky() -> str:
+    """A fan of curved light trails meets the four-point star at (735, 130)."""
+    pieces = [
+        '<ellipse cx="730" cy="132" rx="285" ry="206" fill="url(#blue)" opacity=".67"/>',
+        '<ellipse cx="830" cy="76" rx="195" ry="164" fill="url(#violet)" opacity=".74"/>',
+    ]
+    rng = random.Random(30)
+    for _ in range(173):
+        x, y = rng.uniform(470, 906), rng.uniform(-2, 348)
+        if x < 600 and y > 215 or x < 530 and 27 < y < 202:
+            continue
+        radius = rng.choice((.45, .55, .65, .85, 1, 1.15))
+        opacity = rng.uniform(.22, .86) * min(1, (x - 470) / 176)
+        pieces.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{radius}" fill="#deeaff" opacity="{opacity:.2f}"/>')
+    # Vary the curvature, width and spacing so that the light gathers at the star.
+    for i in range(-9, 14):
+        w = i * abs(i) ** .6
+        path = (f"M{405 + i * 8} {269 + w:.1f} Q610 {257 + w * .85:.1f} 735 130 "
+                f"Q823 {41 - w * .53:.1f} 957 {-12 + w * 2.6:.1f}")
+        opacity = .81 if i in (-7, 0, 9) else .36 if i in (-4, 5, 12) else .13
+        pieces.append(f'<path d="{path}" stroke="url(#tail)" stroke-width="{1.4 if i == 0 else .72}" '
+                      f'fill="none" opacity="{opacity}"/>')
+    pieces.append('<g transform="translate(735 130)">')
+    pieces.append('<g class="halo"><circle r="123" fill="url(#blue)"/><circle r="79" fill="url(#violet)"/></g>')
+    pieces += [
+        '<g class="nova">',
+        '<use xlink:href="#ray" transform="rotate(45) scale(67)" fill="#bbd4ff" opacity=".62"/>',
+        '<use xlink:href="#ray" transform="rotate(-45) scale(50)" fill="#dacbff" opacity=".5"/>',
+        '<path d="M0-92C-9-23-23-8-85 0L0 0Z" fill="url(#ice)"/>',
+        '<path d="M0-92C9-23 23-8 85 0L0 0Z" fill="url(#iris)"/>',
+        '<path d="M85 0C23 8 9 23 0 92L0 0Z" fill="url(#rose)"/>',
+        '<path d="M0 92C-9 23-23 8-85 0L0 0Z" fill="url(#iris)"/>',
+        '<circle r="27" fill="url(#nucleus)"/>',
+        '<use xlink:href="#ray" transform="scale(125 108)" fill="#fbfdff" opacity=".92"/>',
+        '<use xlink:href="#spark" transform="scale(29 38)" fill="white"/>',
+        '</g></g>',
+    ]
+    for i, (x, y, r) in enumerate(((592, 77, 9), (651, 38, 4), (822, 89, 6), (844, 181, 15),
+                                   (621, 179, 4), (790, 239, 7), (667, 286, 5), (866, 306, 4))):
+        pieces.append(f'<g transform="translate({x} {y})"><g class="twinkle" style="animation-delay:-{i*.71:.2f}s">'
+                      f'<use xlink:href="#spark" transform="scale({r})" fill="url(#prism)"/></g></g>')
+    return "\n".join(pieces)
+
+
+def terminal() -> str:
+    parts = [
+        '<rect y="31" width="574" height="38" fill="url(#prompt)"/>',
+        '<path d="M37 44l7 6-7 6" stroke="#c1cadd" fill="none" stroke-width="2"/>',
+        '<text x="60" y="56" class="prompt" fill="#f3f5fc" font-weight="600">Show me how the spinner works.</text>',
+        '<g fill="#a3afc5"><circle cx="41" cy="94" r="1.8"/><circle cx="37" cy="101" r="1.8"/>'
+        '<circle cx="45" cy="101" r="1.8"/></g>',
+        '<text x="60" y="104" class="summary" fill="#a7b2c8" font-style="italic">Thought for 3s <tspan class="detail">(Tracing the animation)</tspan></text>',
+        '<use xlink:href="#spark" transform="translate(41 140) scale(7)" fill="#a6e3a1"/>',
+        '<text x="60" y="146" class="tool" fill="#f0f3ff"><tspan font-weight="bold">Read</tspan>'
+        '<tspan fill="#b2bed2">  agy_patch/pending.py</tspan></text>',
+        '<g transform="translate(41 184)"><g class="spinner" fill="#b4c4f4">'
+        '<use xlink:href="#spark" transform="scale(10)"/></g></g>',
+    ]
+    parts.append('<g class="activity">')
+    for i, char in enumerate(VERB):
+        parts.append(f'<text x="{60 + 10.86*i:.2f}" y="190" class="c{i}" fill="{P.GEMINI_BAND_DARK[i % 5]}" '
+                     f'font-weight="600">{escape(char)}</text>')
+    parts += [
+        '<text x="192" y="190" fill="#b7c4d8">(</text>',
+        *[f'<text x="203" y="190" class="seconds" fill="#b7c4d8" opacity="{int(i == 0)}" '
+          f'style="animation-delay:-{(12-i)%12}s">{12 + i}</text>' for i in range(12)],
+        '<text x="225" y="190" fill="#b7c4d8">s<tspan class="detail"> ⋅ thinking with high effort</tspan>)</text></g>',
+        '<path d="M35 226H865M35 273H865" stroke="#8998bb" stroke-opacity=".4"/>',
+        '<path d="M37 244l7 6-7 6" stroke="#b7c4d8" stroke-width="2" fill="none"/>',
+        '<rect x="60" y="239" width="10" height="21" rx="1" fill="#c4d3f5" class="cursor"/>',
+        ribbon(),
+    ]
+    return "\n".join(parts)
 
 
 def main() -> None:
-    rows = 11
-    height = PAD_Y * 2 + rows * ROW - 8  # the last row's descent is its own bottom margin
-    y = lambda r: PAD_Y + r * ROW + SIZE          # baseline of row r
-    mid = lambda r: PAD_Y + r * ROW + SIZE * 0.62  # optical middle of row r
-    col = lambda c: PAD_X + c * CH
-    out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH:.0f}" height="{height}" '
-           f'viewBox="0 0 {WIDTH:.0f} {height}" font-family="{FONT}" font-size="{SIZE}">',
-           f'<rect x="0.5" y="0.5" width="{WIDTH - 1:.0f}" height="{height - 1}" rx="10" fill="{BG}" stroke="{EDGE}"/>']
-
-    # The user's turn, on its bar.
-    out.append(f'<rect x="1" y="{PAD_Y - 4}" width="{WIDTH - 2:.0f}" height="{ROW}" fill="{BAR}"/>')
-    out.append(text(col(0), y(0), "&gt;", FAINT) + text(col(2), y(0), "refine the running line"))
-
-    # A finished thought, folded: `∴` drawn as three dots.
-    for dx, dy in ((0.5, -1), (0.12, 0.35), (0.88, 0.35)):
-        out.append(f'<circle cx="{col(dx):.1f}" cy="{mid(2) + dy * 4:.1f}" r="1.25" fill="{FAINT}"/>')
-    out.append(text(col(2), y(2), "Thought for 7s (Planning the light)", FAINT, ' font-style="italic"'))
-
-    # A finished tool call: `⋆`, small and solid.
-    out.append(f'<path d="{star(col(0.5), mid(4), 4.6)}" fill="{GREEN}"/>')
-    out.append(text(col(2), y(4), '<tspan font-weight="600">Ran</tspan> '
-                    f'<tspan fill="{FAINT}">(git log --oneline -n 8) (ctrl+o to expand)</tspan>'))
-
-    # The running line: the star breathes, the band swings, the seconds tick.
-    colors, scales = breath()
-    frames = len(colors)
-    cx, cy = col(0.5), mid(6)
-    scale = ";".join(f"{cx * (1 - s):.2f} {cy * (1 - s):.2f}" for s in scales)
-    out.append(f'<g><animateTransform attributeName="transform" type="translate" values="{scale}" '
-               f'dur="{frames * TICK:g}s" calcMode="discrete" repeatCount="indefinite"/>'
-               f'<g><animateTransform attributeName="transform" type="scale" '
-               f'values="{";".join(f"{s}" for s in scales)}" dur="{frames * TICK:g}s" calcMode="discrete" '
-               f'repeatCount="indefinite"/>'
-               f'<path d="{star(cx, cy, 6.2)}" fill="{colors[0]}">{discrete("fill", colors, frames * TICK)}</path>'
-               f'</g></g>')
-    swing = band_frames(len(VERB))
-    for i, ch in enumerate(VERB):
-        out.append(f'<text x="{col(2 + i):.1f}" y="{y(6):.1f}" fill="{BLUE}">{escape(ch)}'
-                   f'{discrete("fill", [f[i] for f in swing], len(swing) * TICK)}</text>')
-    aside_x = col(2 + len(VERB) + 1)
-    n = len(SECONDS)
-    for k, s in enumerate(SECONDS):
-        on = ["0"] * n
-        on[k] = "1"
-        out.append(f'<text x="{aside_x:.1f}" y="{y(6):.1f}" fill="{ASIDE}" opacity="{on[0]}">'
-                   f'({s}s · thinking with high effort){discrete("opacity", on, n)}</text>')
-
-    # The input between its rules, and the footer.
-    for r in (7, 9):
-        out.append(f'<line x1="{PAD_X}" x2="{WIDTH - PAD_X:.1f}" y1="{mid(r):.1f}" y2="{mid(r):.1f}" stroke="{RULE}"/>')
-    out.append(text(col(0), y(8), "&gt;", FAINT))
-    out.append(f'<rect x="{col(2):.1f}" y="{y(8) - SIZE + 2:.1f}" width="{CH:.1f}" height="{SIZE + 3}" fill="{FG}">'
-               f'{discrete("opacity", ["1", "0"], 1.2)}</rect>')
-    # The status line: each block's mark and text, then a one-cell chevron into the next block.
-    x, top, h = float(PAD_X), PAD_Y + 10 * ROW, ROW - 2
-    cy = top + h / 2
-    for i, (mark, label, color) in enumerate(POWERLINE):
-        width = block_width(i)
-        nxt = POWERLINE[i + 1][2] if i + 1 < len(POWERLINE) else None
-        out.append(f'<rect x="{x:.1f}" y="{top}" width="{width + 1:.1f}" height="{h}" fill="{color}"/>')
-        if nxt:
-            out.append(f'<rect x="{x + width:.1f}" y="{top}" width="{CH + 1:.1f}" height="{h}" fill="{nxt}"/>')
-        out.append(f'<path d="M{x + width:.1f},{top} L{x + width + CH:.1f},{cy} L{x + width:.1f},{top + h}Z" fill="{color}"/>')
-        at = x + EDGE_PAD * CH
-        if mark:
-            out.append(icon(mark, at + MARK * CH / 2, cy, color))
-            at += (MARK + 1) * CH
-        if label:
-            out.append(text(at, cy + SIZE * 0.36, label, INK, ' font-weight="600"'))
-            at += len(label) * CH
-        if i == len(POWERLINE) - 1:
-            out.append(icon("refresh", at + 1.5 * CH, cy + 0.5, color))
-        x += width + CH
-    out.append("</svg>")
-    (REPO / "assets/hero.svg").write_text("\n".join(out) + "\n")
+    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+    width="900" height="350" viewBox="0 0 900 350" font-family="{FONT}" font-size="18" role="img" aria-labelledby="title desc">
+<title id="title">agy-neo in the terminal</title>
+<desc id="desc">The agent reads the spinner code. A breathing star beside Stargazing echoes the large star on the right. The status line shows the model, branch, speed, context use and cache.</desc>
+{DEFS}
+<style>
+@media (max-width: 560px) {{
+  .detail {{display:none}}
+  .summary,.tool {{font-size:29px}}
+  .prompt {{font-size:27px}}
+  .activity {{transform-origin:60px 184px;transform:scale(1.52)}}
+  .ribbon {{transform:translate(35px,305px) scale(1.71)}}
+}}
+@media (prefers-reduced-motion: no-preference) {{
+{motion()}
+@keyframes glow {{0%,100%{{opacity:.6}} 50%{{opacity:1}}}}
+@keyframes pulse {{0%,100%{{transform:scale(.94)}} 50%{{transform:scale(1.04)}}}}
+@keyframes blink {{50%{{opacity:0}}}}
+@keyframes tick {{0%{{opacity:1}} 8.333333%,100%{{opacity:0}}}}
+.seconds {{animation:tick 12s steps(1,end) infinite}}
+.halo {{animation:glow 4.8s ease-in-out infinite}}
+.nova {{animation:pulse 4.8s ease-in-out infinite}}
+.twinkle {{animation:glow 3.8s ease-in-out infinite}}
+.cursor {{animation:blink 1.2s steps(1,end) infinite}}
+}}
+</style>
+<g clip-path="url(#frame)">
+<rect width="900" height="350" fill="url(#night)"/>
+{sky()}
+{terminal()}
+</g>
+</svg>
+"""
+    (REPO / "assets/hero.svg").write_text(svg, encoding="utf-8")
 
 
 if __name__ == "__main__":
