@@ -19,6 +19,7 @@ import unittest.mock
 import uuid
 
 from agy_patch_win.ops import (
+    _atomic_replace_binary,
     _binary_lock,
     apply_patch,
     detect_binary_version,
@@ -175,7 +176,25 @@ def verify_ops_safety() -> None:
             except RuntimeError as exc:
                 assert "not stock" in str(exc), exc
         assert not (td_path / "patched-only.exe.v1.5.25.orig").exists()
-    print("[OK] ops safety unit tests passed (4 cases)")
+
+        # 5. _atomic_replace_binary retries transient PermissionError locks
+        dst = td_path / "retry-target.exe"
+        src = td_path / "retry-src.tmp"
+        dst.write_bytes(b"OLD")
+        src.write_bytes(b"NEW")
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky_replace(a: object, b: object) -> None:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError(5, "Access is denied")
+            real_replace(a, b)  # type: ignore[arg-type]
+
+        with unittest.mock.patch("agy_patch_win.ops.os.replace", side_effect=flaky_replace):
+            _atomic_replace_binary(src, dst, retries=5, base_delay=0.001)
+        assert calls["n"] == 3 and dst.read_bytes() == b"NEW" and not src.exists()
+    print("[OK] ops safety unit tests passed (5 cases)")
 
 
 def verify_upstream_alias_inheritance() -> None:

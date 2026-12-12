@@ -109,19 +109,28 @@ def _unique_tmp(target: pathlib.Path, tag: str) -> pathlib.Path:
     return target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.{tag}.tmp")
 
 
-def _atomic_replace_binary(tmp_path: pathlib.Path, target: pathlib.Path) -> None:
-    """Atomically replace `target` with `tmp_path`, cleaning up on error."""
-    try:
-        os.replace(tmp_path, target)
-    except PermissionError as exc:
-        tmp_path.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Cannot replace {target}: file is in use by a running process "
-            f"(exit all antigravity-cli / agy sessions and retry). Original error: {exc}"
-        ) from exc
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+def _atomic_replace_binary(
+    tmp_path: pathlib.Path, target: pathlib.Path, *, retries: int = 16, base_delay: float = 0.1
+) -> None:
+    """Atomically replace `target` with `tmp_path`, retrying brief Windows process/AV locks."""
+    last_exc: PermissionError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(tmp_path, target)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(min(0.5, base_delay * (attempt + 1)))
+                continue
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    tmp_path.unlink(missing_ok=True)
+    raise RuntimeError(
+        f"Cannot replace {target}: file is in use by a running process "
+        f"(exit all antigravity-cli / agy sessions and retry). Original error: {last_exc}"
+    ) from last_exc
 
 
 def detect_binary_version(binary: pathlib.Path) -> str:
