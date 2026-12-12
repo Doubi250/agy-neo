@@ -37,10 +37,12 @@
  ],
  "halloween.paint -> elapsedSuffix's effort tables and state formats": [
   "6a494d4b967bcd33",
-  "7f0e122f831f0af2"
+  "7f0e122f831f0af2",
+  "8bfd2f0abe7a1280"
  ],
  "halloween.paint -> the breathing star's frames, the Gemini band, the long-turn colors, the pending line's verbs, and the tool marks": [
-  "28119556bb8e78ec"
+  "28119556bb8e78ec",
+  "4e9616ff532eb62c"
  ],
  "jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice (disable cross-process restart auto-resume)": [
   "b4201b5ad27f77f8"
@@ -165,8 +167,12 @@
  "modelapiccpa.(*Client).Generate -> route nil featureProviderResolver through keepAlivePings": [
   "8a3d27cb723de7a9"
  ],
+ "modelapiccpa.(*Client).Generate -> skip split-claude-system-prompt when FeatureProvider is nil": [
+  "40a7e8c4016b1405"
+ ],
  "modelapiccpa.(*keepAlives).beforeRequest -> jump to custom-gateway model keepalive guard": [
-  "28e1ce8150337118"
+  "28e1ce8150337118",
+  "4d74bcfe13ad14ef"
  ],
  "modelapiccpa.(*keepAlives).beforeRequest -> skip keepalive on all subagents (parent_cascade_id set)": [
   "698b5cb1b7d44800"
@@ -181,6 +187,9 @@
   "7db5b4a2d055855e"
  ],
  "modelapiccpa.(*keepAlives).ping -> publish failed #1 keepalive telemetry": [
+  "7db5b4a2d055855e"
+ ],
+ "modelapiccpa.(*keepAlives).ping -> publish failed #2 keepalive telemetry": [
   "7db5b4a2d055855e"
  ],
  "modelapiccpa.(*keepAlives).ping -> publish failed #3 keepalive telemetry": [
@@ -198,12 +207,19 @@
  "modelapiccpa.(*keepAlives).stopLocked -> clear stale keepalive telemetry on miss exit": [
   "7db5b4a2d055855e"
  ],
+ "modelapiccpa.buildPingRequest -> skip trimLastBlock to preserve full prompt prefix": [
+  "c9ecc984c52e940d"
+ ],
  "modelapiccpa.keepAlivePings -> read AGY_CACHE_MAX_TOUCHES (default 4, 0 disables)": [
   "87b3e811b03d5ed7"
  ],
+ "modelapiccpa.keepAliveTrajectoryID -> skip keepalive on all subagents (parent_cascade_id set)": [
+  "698b5cb1b7d44800"
+ ],
  "modelapiccpa.trimLastBlock -> keepalive telemetry helpers and CacheKeepalive abi.Name": [
   "55d019ab133d8f8b",
-  "af58226f8191d040"
+  "af58226f8191d040",
+  "9ac6dd48a28a130a"
  ],
  "prehooks.newWorkEfficientlyReminderHook.func1 -> return (nil, nil) at entry (suppress single-tool reminders)": [
   "de8151f0e331e787"
@@ -329,6 +345,9 @@
  "render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)": [
   "883e32a493012602",
   "30389e036ba238d5"
+ ],
+ "render.semanticMilestoneLines @+0x3d8 -> `⊹`": [
+  "00301e07eb8dfd89"
  ],
  "render.semanticMilestoneLines @+0x408 -> `⊹`": [
   "00301e07eb8dfd89"
@@ -598,13 +617,16 @@
  ],
  "themerender.runningLightAt -> the band's base is the turn's stage color, not palette[+0x130]": [
   "084fd15277ddc00b",
-  "9b9589c68a088d38"
+  "9b9589c68a088d38",
+  "59870463e3950cb6"
  ],
  "types.init -> terminal palette[+0x020] (Spinner & TUI Selector) nil (Primary Fg)": [
-  "8b4cd2851f0fad67"
+  "8b4cd2851f0fad67",
+  "4c022695579c3cff"
  ],
  "types.init -> terminal palette[+0x040] (User prompt) nil (Primary Fg)": [
-  "8b4cd2851f0fad67"
+  "8b4cd2851f0fad67",
+  "c31e790a92587a58"
  ],
  "updater.triggerUpdateShared -> disable silent background auto-updates (keep manual `agy update`)": [
   "1bb879aced3a321b"

@@ -116,8 +116,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="subagent-models",
-        required=("populatePlatformModels", "subagentModelsFromAvailable", "mapaccess2Faststr"),
-        any_of=(),
+        required=("populatePlatformModels", "mapaccess2Faststr"),
+        any_of=(("subagentModelsFromAvailable", "subagentModelsFromAvailableLower"),),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_subagent_model_sites(data, funcs),
     ),
