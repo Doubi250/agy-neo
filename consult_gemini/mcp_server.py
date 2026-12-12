@@ -57,10 +57,6 @@ TOOL_DEFINITION: dict[str, Any] = {
                     "Omit for a new topic."
                 ),
             },
-            "flash": {
-                "type": "boolean",
-                "description": "Ask Gemini 3.8 Flash instead of Gemini 4 Carbon, for a quick, cheap question (default: false).",
-            },
             "effort": {
                 "type": "string",
                 "enum": ["high", "medium"],

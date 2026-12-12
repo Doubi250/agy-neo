@@ -70,11 +70,18 @@ def stock_shape(code: bytes) -> str:
 def stock_shapes(data: bytes | bytearray, sites: tuple[PatchSite, ...]) -> dict[str, str]:
     """The shape of every unpatched code site in a clean binary, by site name."""
     text_start, text_end = _text_section(data)
-    return {
-        s.name: stock_shape(bytes(data[s.offset : s.offset + len(s.patched)]))
-        for s in sites
-        if text_start <= s.offset < text_end and len(s.patched) % 4 == 0 and site_state(data, s) == "unpatched"
-    }
+    shapes = {}
+    end = 0
+    for site in sorted(sites, key=lambda s: s.offset):
+        size = len(site.patched)
+        if site.offset < end or not size or site.offset + size > len(data):
+            raise RuntimeError(f"Overlapping, empty or out-of-bounds site: {site.name} at {site.offset:#x}")
+        end = site.offset + size
+        if text_start <= site.offset < text_end and size % 4 == 0 and site_state(data, site) == "unpatched":
+            if site.name in shapes:
+                raise RuntimeError(f"Duplicate code site name: {site.name}")
+            shapes[site.name] = stock_shape(bytes(data[site.offset:end]))
+    return shapes
 
 
 def unreviewed_shapes(data: bytes | bytearray, sites: tuple[PatchSite, ...]) -> list[str]:
@@ -468,9 +475,11 @@ def set_context_window(spec: str) -> None:
     print(f"[cfg]  Updated {conf_path}: AUTO_COMPACT_WINDOW={val}")
 
 
-def print_status(binaries: list[pathlib.Path], verbose: bool = False) -> None:
+def print_status(binaries: list[pathlib.Path], verbose: bool = False) -> bool:
+    valid = True
     for path in binaries:
         state, sites = inspect_binary(path)
+        valid &= state in ("wrapper", "patched", "unpatched")
         ver = detect_binary_version(path) if path.exists() else "-"
         digest = sha256_file(path)[:16] if path.exists() else "-"
         print(f"Binary   : {path} (v{ver}) -> {state} (sha256: {digest}...)")
@@ -503,6 +512,7 @@ def print_status(binaries: list[pathlib.Path], verbose: bool = False) -> None:
                 print(f"Hooks    : {HOOKS_TARGET_PATH} -> audio-read-guard ({'enabled' if en else 'disabled'})")
         except Exception:
             pass
+    return valid
 
 
 def main(description: str | None = None) -> int:
@@ -536,10 +546,10 @@ def main(description: str | None = None) -> int:
             _migrate_standard_binary()
         for path in binaries:
             apply_patch(path)
-        for src, dst in ((STATUSLINE_SOURCE, STATUSLINE_TARGET), (TITLE_SOURCE, TITLE_TARGET)):
-            _sync_file_atomic(src, dst)
-        _ensure_neo_conf()
         if args.binary is None:
+            for src, dst in ((STATUSLINE_SOURCE, STATUSLINE_TARGET), (TITLE_SOURCE, TITLE_TARGET)):
+                _sync_file_atomic(src, dst)
+            _ensure_neo_conf()
             _sync_skills_and_hooks()
     elif args.revert:
         for path in binaries:
@@ -552,5 +562,4 @@ def main(description: str | None = None) -> int:
     if args.set_window:
         set_context_window(args.set_window)
 
-    print_status(binaries, verbose=args.verbose)
-    return 0
+    return 0 if print_status(binaries, verbose=args.verbose) else 1

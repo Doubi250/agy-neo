@@ -7,6 +7,10 @@ python3 inspect_agy.py --styles
 
 ---
 
+The current inspector reads field counts, offsets and types from Go metadata. In v1.5.30
+it finds 23 fields in `types.SchemeColors` and 108 in `render.Styles`. The tables below
+describe historical layouts. Recheck them against the target build before editing a resolver.
+
 ## 1. `types.ColorPalettes["terminal"]` (20 Slots, `0x140 = 320` Bytes)
 
 Constructed in `google3/third_party/jetski/cli/types/types.init` (`v1.5.3: 0x1029c4f48`–`0x1029c51bc`) and stored in `types.ColorPalettes` (`0x10c5a3400`).

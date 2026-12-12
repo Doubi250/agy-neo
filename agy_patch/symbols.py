@@ -124,7 +124,12 @@ TARGET_SYMBOLS: dict[str, str] = {
 # - v1.5.19 refactored pendingLineView -> pendingLineLayout (returning scroll-indicator span)
 # - v1.5.24 moved agent_monitoring/monitors/go/agent_monitoring -> monitors/go/core
 # - v1.5.28 unexported subagentModelsFromAvailableModels and split keepAlive helpers
+# - v1.5.30 moved the checkpoint experiment merge into a shared helper
 OPTIONAL_SYMBOLS: dict[str, str] = {
+    "applyCheckpointExperimentOverride": "google3/third_party/jetski/cortex/config/config.applyCheckpointExperimentOverride",
+    "getConfigFromFeatureProvider": "google3/third_party/jetski/cortex/config/config.getConfigFromFeatureProvider[go.shape.*uint8]",
+    "mergeConfigsDedup": "google3/third_party/jetski/cortex/config/config.MergeConfigsDedup[go.shape.*uint8]",
+    "checkpointMaxTokenLimit": "google3/third_party/jetski/cortex_pb/cortex_go_proto.(*CheckpointConfig).GetMaxTokenLimit",
     "subagentModelsFromAvailable": "google3/third_party/jetski/cortex/modelutils/modelutils.SubagentModelsFromAvailableModels",
     "subagentModelsFromAvailableLower": "google3/third_party/jetski/cortex/modelutils/modelutils.subagentModelsFromAvailableModels",
     "keepAliveTrajectoryID": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.keepAliveTrajectoryID",

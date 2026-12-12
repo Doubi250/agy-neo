@@ -66,13 +66,11 @@ def _pid_alive(pid: int) -> bool:
 DEFAULT_AGY_BIN = _resolve_default_agy_bin()
 DEFAULT_GEMINI_DIR = pathlib.Path(os.environ.get("AGY_GEMINI_DIR", pathlib.Path.home() / ".gemini"))
 ACP_APP_DATA_SUBDIR = "antigravity-acp"
-# A consult asks Gemini 4 Carbon unless the caller asks for Flash, at high effort unless it
-# asks for medium. No other model or effort can be named through the tool.
+# Consults use the configured model at high or medium effort.
 DEFAULT_MODEL = os.environ.get("AGY_CONSULT_DEFAULT_MODEL", "gemini-4-carbon")
-FLASH_MODEL = os.environ.get("AGY_CONSULT_FLASH_MODEL", "gemini-3.8-flash")
 DEFAULT_EFFORT = "high"
 EFFORTS = ("medium", "high")
-EFFORT_SUFFIXES = ("low", "medium", "high")
+EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh")
 CONTEXT_WINDOW = "512K"  # the preset agy is given: 1.3x quota, against 1.8x for 900K
 MAX_LIVE_SESSIONS = int(os.environ.get("AGY_CONSULT_MAX_SESSIONS", "16"))
 # A session lives as long as its prompt cache: five minutes after its last reply.
@@ -428,13 +426,12 @@ class ConsultService:
         client_id: str = "",
         cwd: str | None = None,
         session_id: str | None = None,
-        flash: bool = False,
         effort: str | None = None,
         allow_writes: bool = False,
         on_progress: Callable[[str], None] | None = None,
     ) -> ConsultResult:
         resolved_cwd = normalize_cwd(cwd)
-        resolved_model = normalize_model(FLASH_MODEL if flash else DEFAULT_MODEL)
+        resolved_model = normalize_model(DEFAULT_MODEL)
         resolved_effort = (effort or DEFAULT_EFFORT).strip().lower()
         if resolved_effort not in EFFORTS:
             raise ValueError(f"effort must be one of {', '.join(EFFORTS)}; got {effort!r}")

@@ -4,7 +4,7 @@ The file name is historical: the patch began as a context-window unlock and now 
 
 Target binaries (`darwin/arm64`):
 - **Location**: `~/.local/bin/agy-bin` (real patched Mach-O binary). `~/.local/bin/agy` is the unified wrapper (`hub-wrapper.sh`) that `exec`s `~/.local/bin/agy-bin`; `agy update` resolves `os.Executable()` and updates `~/.local/bin/agy-bin` in place without overwriting the wrapper.
-- **Backup**: only the current version's clean copy is kept (`~/.local/bin/agy-bin.v<ver>.orig`); `--apply` always patches from it.
+- **Backup**. Each build starts from `~/.local/bin/agy-bin.v<ver>.orig` for that exact version.
 - **Verified Versions**:
   - `agy v1.5.0` (`201,432,752` bytes, original `SHA-256: e61679b8ba54abae9a56534208e21f65e1dede6e4eb0144dbd64535f42d07724`)
   - `agy v1.5.1` (`203,668,048` bytes, original `SHA-256: 5ce7fbe126eb9abd741c24432a78dbbe8371db0b4d1245b9b330c2a0d266cc17`)
@@ -33,11 +33,24 @@ Target binaries (`darwin/arm64`):
   - `agy v1.5.25` (`262,077,584` bytes, original `SHA-256: da2e790b0ee453a3ad5f2325afacc88d9fc1ff3136e377113ab2edaf15c3edb5`): 164 sites (159 binary + 5 prompt) across 21 groups. Ten `tool-marks` instruction pairs moved eight bytes with the same registers, opcodes, and stock glyph. [`site_shapes.json`](../site_shapes.json) records the new locations. All 16 stock templates and five overrides carry forward unchanged. See the [v1.5.25 upgrade notes](../templates/v1.5.25/README.md) for upstream changes and why the shared server stays outside the tested setup.
   - `agy v1.5.26` (`263,363,568` bytes, original `SHA-256: 93b6fadddee610cb6f2f2831e561b4f0b5b4c3994776113f53dcb7b963c338a0`): 164 sites (159 binary + 5 prompt) across 21 groups. Re-anchors `Site #15` (`_resolve_site_15_ticker_gate` in `agy_patch/tui_styles.py`) onto the reworked 17-case `userInputLoop` (`19,552B`), tracing the 500ms `time.NewTicker` through `selectgo` to Case 13 (`56B`), gating `triggerStatusLineUpdate` before branching to Case 14's identical twin (`1` trailing `NOP`, `56B`), and recovering original bytes from the twin when already patched. Records the new `Site #15` shape in [`site_shapes.json`](../site_shapes.json), carries all 16 templates and five overrides forward unchanged into `templates/v1.5.26/`, and passes `probe_agy.py` (`sites`, `wire`, `live`, `tui`, plus 15s idle statusline refresh). See the [v1.5.26 upgrade notes](../templates/v1.5.26/README.md).
   - `agy v1.5.28` (`269,566,160` bytes, original `SHA-256: c3d7830aea80434d3be632b5a8a11e47bb3f765856c2aa010bc4f9f775eebac2`): 164 sites (159 binary + 5 prompt) across 21 groups. Generalizes `Site #7d` (`stepToMessage`, `x5` → `x7`), adapts `Sites #12`–`#13` (`types.init` direct map assignment without stack zero-loop), `Site #49h` (`themerender.runningLightAt` direct `ldp x2, x3, [sp, #0x138]`), `subagent-models` (unexported `subagentModelsFromAvailableModels` with provider filter arg), and `cache-keepalive` (`Client.Generate` `split-claude-system-prompt` nil-FP guard + `trimLastBlock` leaf trampolines, `keepAliveTrajectoryID`, `buildPingRequest`, `beforeRequest` checkpoint `stopLocked` guard, and `ping` `stopLocked`/`scheduleAfterStartLocked` exits). Records 12 reviewed shapes in [`site_shapes.json`](../site_shapes.json), refreshes `slash_commands.tmpl` digest in `templates/v1.5.28/`, and passes full `probe_agy.py rehearse` (`wire`, `screens`, `live probe`). See the [v1.5.28 upgrade notes](../templates/v1.5.28/README.md).
+  - `agy v1.5.30` (`278,092,704` bytes, original SHA-256 `7cd27f5a70f4ac8987f71f63bd46cea9be4eb02eb7782495dce665c7b37adc11`) has 167 sites (162 binary and 5 prompt) across 21 groups. See the [v1.5.30 upgrade notes](../templates/v1.5.30/README.md) for the shared checkpoint merge, selection style, and keepalive changes.
   - Future `v1.5.x+` releases via dynamic Mach-O `__lrodata_gopcln` per-group symbol, prologue stack-slot, & instruction-anchor resolution
 
 ---
 
-## 1. Two Ways to Control the Context Window
+## 1. Current context window policy
+
+The patched CLI defaults to `512K`. For a persistent override use `python3 patch_agy.py --status --set-window 800K`.
+For one session use `AGY_CLI_AUTO_COMPACT_OVERRIDE=80% agy`. The wrapper converts an explicit
+`off` or empty setting to a nonnumeric override so that the native parser uses the model default.
+An unset variable on the bare patched binary still selects `512K`.
+
+In v1.5.30 both `ResolveModelCompactionLimit` and `applyFeatureProviderCheckpointOverrideConfig`
+call `applyCheckpointExperimentOverride`. Site #7b intercepts only a successful experiment fetch.
+It clears the optional experiment's `MaxTokenLimit` before merging, leaving the default config,
+error reporting and the other experiment fields intact. See the [current resolver](../agy_patch/cortex.py).
+
+### Historical preset selector (before v1.5.15)
 
 `agy` ships with complete backend and TUI support for controlling the context window on **Gemini 4 Argon** (`model.MaxTokens = 1,000,000`), including a built-in interactive Context selector inside `/model` and a statusline badge.
 

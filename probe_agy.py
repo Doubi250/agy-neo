@@ -3,10 +3,12 @@
 
 `rehearse` is the whole upgrade rehearsal in one command: it fetches a newer release (or takes
 `--stock`), and on copies, never the installed binary, reports what upstream changed and whether
-the patch still holds. It runs the three checks below, each against a loopback endpoint and an
-isolated app data dir:
+the patch still holds. Runtime probes use a loopback endpoint and isolated app data directories.
+The static checks can be run separately.
 
+    doctor  check the current installation or inspect a candidate with --stock, without patching
     wire    one print-mode turn per model ID; prints the request path and thinking config it sends
+    live    check gateway session ID, initial cache state, context, theme and thought rendering
     tui     drives the TUI in a pty through a canned turn (two thoughts, an answer), `/model`, its
             context selector and `/context`; writes each screen as text plus its styled runs
     sites   compares every patch site of two clean binaries: patched bytes, and the stock code around
@@ -16,6 +18,7 @@ isolated app data dir:
 `tui --against DIR` diffs the new snapshots against an earlier run, with versions, temp paths and
 elapsed seconds masked. A pty cannot be opened inside the Claude Code sandbox; run `tui` outside it.
 
+    python3 probe_agy.py doctor
     python3 probe_agy.py rehearse
     python3 probe_agy.py wire  --binary /tmp/agy-new/agy
     python3 probe_agy.py tui   --binary ~/.local/bin/agy --out /tmp/tui-old
@@ -53,9 +56,8 @@ import prompt_templates
 DEFAULT_BINARY = Path.home() / ".local/bin/agy-bin"
 WIRE_MODELS = [
     *(f"gemini-4-neon-{e}" for e in ("low", "medium", "high", "xhigh")),
-    *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
     *(f"gemini-4-carbon-{e}" for e in ("low", "medium", "high")),
-    *(f"gemini-4-argon-{e}" for e in ("low", "medium", "high")),
+    *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
 ]
 COLS, ROWS = 110, 60  # tall enough that no probed screen scrolls its first rows away
 THOUGHTS = (
@@ -439,12 +441,21 @@ def _pc_relative(word: int) -> bool:
 def _word_diff(a: bytes, b: bytes) -> list[str]:
     """Words that differ and are not addresses: branches, and the `add`/`ldr` that completes an `adrp`."""
     count = min(len(a), len(b)) // 4
-    out, prev = [], 0
+    out = []
+    prev_x = prev_y = 0
     for i, (x, y) in enumerate(zip(struct.unpack(f"<{count}I", a[: count * 4]), struct.unpack(f"<{count}I", b[: count * 4]))):
-        completes_adrp = (prev & 0x9F000000) == 0x90000000 and (prev & 31) == ((x >> 5) & 31)
-        if x != y and not _pc_relative(x) and not completes_adrp:
-            out.append(f"+{i * 4:#x} {x:08x}->{y:08x}")
-        prev = x
+        # Mask relocations only if the operation, condition and registers still agree.
+        pair = (
+            (prev_x & 0x9F00001F) == (prev_y & 0x9F00001F) == (0x90000000 | ((x >> 5) & 31))
+            and (x & 0xFF000000 == 0x91000000 or x & 0x3B000000 == 0x39000000)
+        )
+        if x != y:
+            same_shape = (pair or _pc_relative(x)) and (
+                patch_agy.stock_shape(struct.pack("<I", x)) == patch_agy.stock_shape(struct.pack("<I", y))
+            )
+            if not same_shape:
+                out.append(f"+{i * 4:#x} {x:08x}->{y:08x}")
+        prev_x, prev_y = x, y
     return out
 
 
@@ -461,13 +472,13 @@ def compare_sites(old_bin: Path, new_bin: Path, context: int = 0x40) -> int:
         return sites
 
     old_sites, new_sites = resolve(old_bin, old), resolve(new_bin, new)
+    flagged = len(old_sites.keys() ^ new_sites.keys())
     for label, here, there in (("only in old", old_sites, new_sites), ("only in new", new_sites, old_sites)):
         gone: dict[str, int] = {}
         for name in here.keys() - there.keys():
             gone[here[name].domain] = gone.get(here[name].domain, 0) + 1
         for domain, count in sorted(gone.items()):
             print(f"{label}: {count} {domain} site(s)")
-    flagged = 0
     for name, b in new_sites.items():
         a = old_sites.get(name)
         if a is None or a.domain == "prompt":  # text, not code
@@ -483,7 +494,7 @@ def compare_sites(old_bin: Path, new_bin: Path, context: int = 0x40) -> int:
         if notes:
             flagged += 1
             print(f"- {b.name}\n    " + "\n    ".join(notes))
-    print(f"{len(new_sites)} sites, {flagged} to read: every flagged word should be a frame slot or a field that moved, never a different instruction")
+    print(f"{len(new_sites)} candidate sites, {flagged} added, removed or changed. Review the differences above.")
     return flagged
 
 
@@ -491,14 +502,12 @@ def compare_sites(old_bin: Path, new_bin: Path, context: int = 0x40) -> int:
 
 def _stage(clean: Path, dest: Path) -> tuple[Path, Path, str]:
     """Copy a clean binary to `dest/agy` and link it as the backup --apply patches from; return both and the version."""
-    dest.mkdir(parents=True, exist_ok=True)
+    dest.mkdir(parents=True, exist_ok=False)
     binary = dest / "agy"
-    binary.unlink(missing_ok=True)  # on a second rehearsal `clean` may be this directory's own backup, a link to it
     shutil.copy2(clean, binary)
     binary.chmod(0o755)
     version = patch_agy.detect_binary_version(binary)
     backup = patch_agy.backup_path_for(binary)
-    backup.unlink(missing_ok=True)
     os.link(binary, backup)  # --apply replaces `agy` with a new file, so the link stays clean
     return binary, backup, version
 
@@ -528,9 +537,9 @@ def _scaffold_templates(stock: Path, version: str, old_version: str) -> tuple[st
     return "ok", f"scaffolded from v{old_version} ({len(manifest['templates'])} changed templates, originals unchanged); README.md is left to write"
 
 
-def _stock_prompt(backup: Path, version: str, old_backup: Path, old_version: str, old: Path) -> tuple[str, str]:
+def _stock_prompt(backup: Path, old_backup: Path, old_version: str, workdir: Path) -> tuple[str, str]:
     """Capture both releases under the same profile so local rules and tools don't look like upstream changes."""
-    new = prompt_templates.TEMPLATES_ROOT / f"v{version}" / "stock"
+    old, new = workdir / "stock-prompt-old", workdir / "stock-prompt-new"
     for binary, dest in ((old_backup, old), (backup, new)):
         run = subprocess.run([sys.executable, str(capture_prompt.REPO / "capture_prompt.py"), "--binary", str(binary),
                               "--out", str(dest)], capture_output=True, text=True)
@@ -692,7 +701,7 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         light_dump = screen.dump()
         osc_after = osc_count[0]
 
-        # /context shows native Auto-compact override from AGY_CLI_AUTO_COMPACT_OVERRIDE=512K
+        # The binary supplies the 512K default with no wrapper or environment override.
         os.write(fd, b"/context\r")
         pump(2.0)
         context_dump = screen.dump()
@@ -724,8 +733,18 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         ts, touches, left, st = v & 0x3FFFFFFFF, (v >> 34) & 0xFF, (v >> 42) & 0xFF, (v >> 50) & 0x3
         if not (st == 1 and left == 12 and touches == 0 and ts > 1_700_000_000):
             failures.append(f"unexpected cache_keepalive=(state={st}, left={left}, touches={touches}, ts={ts})")
-    if not any(j.get("context_window", {}).get("context_window_size", 0) >= 1_000_000 for j in sl_lines):
+    windows = [j["context_window"] for j in sl_lines if j.get("context_window")]
+    if not any(w.get("context_window_size", 0) >= 1_000_000 for w in windows):
         failures.append("StatusLineData context_window_size < 1M")
+    # v1.5.30 keeps the raw capacity but bases both percentages on the active ceiling.
+    if tuple(map(int, patch_agy.detect_binary_version(binary).split("."))) >= (1, 5, 30):
+        used = [w for w in windows if w.get("total_input_tokens", 0) > 0]
+        if not used or not all(
+            abs(w.get("used_percentage", -1) - w["total_input_tokens"] * 100 / 512_000) < 1e-6
+            and abs(w.get("remaining_percentage", -1) + w["used_percentage"] - 100) < 1e-6
+            for w in used
+        ):
+            failures.append("status line percentages do not use the 512K auto-compact threshold")
     if "Auto-compact at 512" not in context_dump or "AGY_CLI_AUTO_COMPACT_OVERRIDE=512K" not in context_dump:
         failures.append("/context missing native Auto-compact 512K override row")
     if "\x1b[?2031h" not in raw_text or osc_after <= osc_before or "bg=237" not in turn1_dump or "bg=254" not in light_dump:
@@ -751,6 +770,17 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
     return True, "SessionId, keepalive(state=1,left=12), 512K auto-compact, DEC 2031 (237->254 + light code), /thinking off|on orthogonal"
 
 
+def _rehearsal_result(report: list[tuple[str, str, str]]) -> int:
+    if any(v in ("FAIL", "REVIEW") for _, v, _ in report):
+        return 1
+    pending = [name for name, verdict, _ in report if verdict != "ok"]
+    if pending:
+        print("Review required or checks skipped: " + ", ".join(pending))
+        return 2
+    print("All rehearsal checks passed.")
+    return 0
+
+
 def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui: bool) -> int:
     """Rehearse an upgrade on copies and report, step by step, whether the patch still holds."""
     report: list[tuple[str, str, str]] = []
@@ -763,24 +793,23 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
         print("\n" + "=" * 100)
         for name, verdict, detail in report:
             print(f"{verdict:6s} {name:18s} {detail[:160]}")
-        bad = [v for _, v, _ in report if v in ("FAIL", "REVIEW")]
-        to_read = sum(v == "READ" for _, v, _ in report)
         print("=" * 100 + f"\ncopies kept in {workdir}")
-        if not bad:
-            print("The patch holds" + (f"; review the {to_read} step(s) marked READ." if to_read else ".")
-                  + " To upgrade: README.md#upgrading-to-a-new-agy-release.")
-        return 1 if bad else 0
+        return _rehearsal_result(report)
 
     old = old or patch_agy.backup_path_for(DEFAULT_BINARY)
     if not old.exists():
         raise SystemExit(f"{old} is missing: give the previous release's clean binary with --old")
-    workdir = workdir or Path(tempfile.mkdtemp(prefix="agy-rehearsal-"))
+    # The caller owns --dir. All writes and cleanup stay in a new private child.
+    if workdir is not None:
+        workdir.mkdir(parents=True, exist_ok=True)
+    workdir = Path(tempfile.mkdtemp(prefix="agy-rehearsal-", dir=workdir)).resolve()
     if stock is None:
         fetch = subprocess.run([sys.executable, "-I", str(capture_prompt.REPO / "check_agy_update.py"), "--fetch", str(workdir / "release")],
                                capture_output=True, text=True)
         print(fetch.stdout.strip())
         if fetch.returncode == 0:  # up to date: nothing to rehearse
-            shutil.rmtree(workdir, ignore_errors=True)
+            workdir.rmdir()  # no release was downloaded, so the private directory is empty
+            print("No upgrade available. No rehearsal was run.")
             return 0
         unpacked = re.search(r"^Verified and unpacked: (.+)$", fetch.stdout, re.M)
         if fetch.returncode != 1 or not unpacked:
@@ -789,6 +818,10 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
     new_bin, new_orig, version = _stage(stock, workdir / "new")
     old_bin, old_orig, old_version = _stage(old, workdir / "old")
     print(f"rehearsing v{old_version} -> v{version} in {workdir}")
+    old_hash, new_hash = map(patch_agy.sha256_file, (old_orig, new_orig))
+    step("baseline", "READ" if old_hash == new_hash else "ok",
+         f"previous {old_hash[:16]}, candidate {new_hash[:16]}" +
+         (" (identical builds, smoke test only)" if old_hash == new_hash else ""))
 
     # 1. What upstream ships. A site whose behavior the release now has should retire, even if it still resolves.
     print(f"\n-- wire, stock v{version}")
@@ -800,7 +833,7 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
     verdict, detail = _scaffold_templates(new_orig, version, old_version)
     step("templates", verdict, detail)
     if verdict == "ok":
-        step("stock prompt", *_stock_prompt(new_orig, version, old_orig, old_version, workdir / "stock-prompt-old"))
+        step("stock prompt", *_stock_prompt(new_orig, old_orig, old_version, workdir))
 
     # 3. Every resolver, so that one moved anchor does not hide the rest.
     new_data, old_data = new_orig.read_bytes(), old_orig.read_bytes()
@@ -833,7 +866,8 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
         step("stock shapes", "REVIEW", f"{len(unreviewed)} site(s) show stock code of a new shape: {'; '.join(unreviewed)}. "
              f"Read them above and in a disassembly, then: patch_agy.py --accept-shapes --binary {new_bin}, and rehearse again with --stock {new_orig} --dir {workdir}")
         return finish()
-    step("stock shapes", "ok", f"every code site has a reviewed shape; {flagged} differ from v{old_version} only in a frame slot, field or address (listed above)")
+    step("stock shapes", "ok", "every code site has a reviewed shape")
+    step("site differences", "READ" if flagged else "ok", f"{flagged} sites added, removed or changed from v{old_version}, see above")
 
     # 5. Patch the copy.
     patch_agy.apply_patch(new_bin)
@@ -849,12 +883,13 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
     patched_wire = run_wire(new_bin, WIRE_MODELS)
     rejected = [m for m, v in patched_wire.items() if v.startswith("FAILED")]
     differs = [m for m in WIRE_MODELS if patched_wire[m] != stock_wire[m]]
-    step("patched wire", "FAIL" if rejected else "ok",
+    step("patched wire", "FAIL" if rejected else "READ" if differs else "ok",
          f"rejected: {', '.join(rejected)}" if rejected else
          "every picker ID sends a request" + (f"; the patch changes: {', '.join(differs)}" if differs else ", the same as stock"))
 
     if no_tui:
         step("screens", "skip", "--no-tui")
+        step("live probe", "skip", "--no-tui")
         return finish()
     try:
         patch_agy.apply_patch(old_bin)
@@ -865,7 +900,8 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
             f_old.result()
             f_new.result()
     except OSError as exc:
-        step("screens", "skip", f"no pty ({exc}); run outside the sandbox")
+        step("screens", "FAIL", f"could not complete screen checks: {exc}")
+        step("live probe", "skip", "screen checks failed")
         return finish()
     print(f"\n-- screens, patched v{old_version} -> patched v{version}")
     changed = diff_snapshots(workdir / "screens-old", workdir / "screens-new")
@@ -879,6 +915,9 @@ def rehearse(stock: Path | None, old: Path | None, workdir: Path | None, no_tui:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
+    doctor = sub.add_parser("doctor", help="check the installation or triage a stock candidate offline")
+    doctor.add_argument("--stock", type=Path, help="inspect a verified candidate instead of the installation")
+    doctor.add_argument("-v", "--verbose", action="store_true", help="list every group and its source location")
     wire = sub.add_parser("wire", help="the request each model ID sends")
     wire.add_argument("models", nargs="*", default=WIRE_MODELS)
     wire.add_argument("--binary", type=Path, default=DEFAULT_BINARY)
@@ -892,13 +931,16 @@ def main() -> int:
     reh = sub.add_parser("rehearse", help="rehearse an upgrade on copies: fetch, resolve, patch, probe")
     reh.add_argument("--stock", type=Path, help="a clean binary of the new release (default: fetch it if one is newer)")
     reh.add_argument("--old", type=Path, help="the clean binary to compare with (default: the installed version's .orig)")
-    reh.add_argument("--dir", type=Path, help="working directory for the copies (default: a new temp dir)")
+    reh.add_argument("--dir", type=Path, help="parent of a fresh, private rehearsal directory")
     reh.add_argument("--no-tui", action="store_true", help="skip the screen probe (it needs a pty)")
     sites = sub.add_parser("sites", help="compare every patch site of two clean binaries")
     sites.add_argument("old", type=Path)
     sites.add_argument("new", type=Path)
     args = ap.parse_args()
 
+    if args.command == "doctor":
+        from agy_patch.doctor import diagnose
+        return diagnose(args.stock, args.verbose)
     if args.command == "wire":
         return 1 if any(v.startswith("FAILED") for v in run_wire(args.binary, args.models).values()) else 0
     if args.command == "live":

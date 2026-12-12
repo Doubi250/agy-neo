@@ -13,7 +13,7 @@ local NOW=$EPOCHREALTIME
 integer NOW_SEC=${EPOCHSECONDS:-${NOW%.*}}
 
 # ─── 1. Single-Pass jq Extraction (ASCII \x1f Unit Separator) ─────────────────
-local SESSION_ID STATE CYCLE_MODE PERM_MODE MODEL_ID MODEL_DISPLAY EFFORT CWD TRANSCRIPT_PATH BRANCH DIRTY SBX_ON RAW_USED_PCT WIN_SZ TOT_IN TOT_OUT CUR_IN CUR_OUT CACHE_READ EXCEEDS_200K COST_USD SUB_USD QUOTA_PCT SUB_TOT SUB_RUN TASKS ARTIFACTS PENDING_IN CONFIRM_PENDING CACHE_PACKED
+local SESSION_ID STATE CYCLE_MODE PERM_MODE MODEL_ID MODEL_DISPLAY EFFORT CWD TRANSCRIPT_PATH BRANCH DIRTY SBX_ON RAW_USED_PCT WIN_SZ NATIVE_WIN TOT_OUT CUR_IN CUR_OUT CACHE_READ EXCEEDS_200K COST_USD SUB_USD QUOTA_PCT SUB_TOT SUB_RUN TASKS ARTIFACTS PENDING_IN CONFIRM_PENDING CACHE_PACKED
 
 jq -r '
   [
@@ -31,7 +31,14 @@ jq -r '
     (if .sandbox.enabled == true then "true" else "false" end),
     (.context_window.used_percentage // 0 | tonumber? // 0),
     (.context_window.context_window_size // 0 | tonumber? // 0),
-    (.context_window.total_input_tokens // 0 | tonumber? // 0),
+    # v1.5.30 reports the estimated context as a percentage of the active
+    # compaction threshold. Recover that threshold for the actual API usage below.
+    ((.context_window // {}) as $ctx |
+     if ((.version // "0") | split(".") | map(tonumber?)) >= [1,5,30]
+        and ($ctx.total_input_tokens // 0) > 0
+        and ($ctx.used_percentage // 0) > 0 and $ctx.used_percentage < 100
+     then ($ctx.total_input_tokens * 100 / $ctx.used_percentage | round)
+     else 0 end),
     (.context_window.total_output_tokens // 0 | tonumber? // 0),
     (.context_window.current_usage.input_tokens // 0 | tonumber? // 0),
     (.context_window.current_usage.output_tokens // 0 | tonumber? // 0),
@@ -54,7 +61,7 @@ jq -r '
   ] | map(tostring) | join("\u001f")
 ' 2>/dev/null | IFS=$'\x1f' read -r \
   SESSION_ID STATE CYCLE_MODE PERM_MODE MODEL_ID MODEL_DISPLAY EFFORT CWD TRANSCRIPT_PATH BRANCH DIRTY SBX_ON \
-  RAW_USED_PCT WIN_SZ TOT_IN TOT_OUT CUR_IN CUR_OUT CACHE_READ EXCEEDS_200K \
+  RAW_USED_PCT WIN_SZ NATIVE_WIN TOT_OUT CUR_IN CUR_OUT CACHE_READ EXCEEDS_200K \
   COST_USD SUB_USD QUOTA_PCT \
   SUB_TOT SUB_RUN TASKS ARTIFACTS PENDING_IN CONFIRM_PENDING CACHE_PACKED || exit 0
 
@@ -136,7 +143,6 @@ if (( IS_ORCH )); then
     *hydrogen*) _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-hydrogen-high" ;;
     *neon*)     _DEF_PLANNER="gemini-4-neon-high";   _DEF_EXECUTOR="gemini-4-neon-high" ;;
     *carbon*)   _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-carbon-high" ;;
-    *argon*)    _DEF_PLANNER="gemini-4-argon-high";  _DEF_EXECUTOR="gemini-4-argon-high" ;;
   esac
   [[ -z "$ORCH_PLANNER" ]] && ORCH_PLANNER="$_DEF_PLANNER"
   [[ -z "$ORCH_EXECUTOR" ]] && ORCH_EXECUTOR="$_DEF_EXECUTOR"
@@ -590,8 +596,7 @@ if [[ -r "$TRANSCRIPT_PATH" ]]; then
 fi
 
 # ─── 7. Atomic Block 2: Selected Model + Thinking Effort (Pastel Lavender) ────
-# Periodic-table shorthand for Gemini 4 families: Neon -> Ne, Carbon -> C, Argon -> Ar,
-# Hydrogen -> H, paired with low | med | high | xhigh (e.g. Ne-xhigh, C-med, Ar-high, H-xhigh).
+# Pair each Gemini 4 symbol with effort (e.g. Ne-xhigh, C-med, H-high).
 # Under Orchestrator, displays the active worker (planner or executor) prefixed with `✦`.
 _agy_format_model_label() {
   local m_id="${1:-}" m_disp="${2:-}" m_eff="${3:-}"
@@ -601,12 +606,8 @@ _agy_format_model_label() {
   case "$m_probe" in
     *neon*)                     m_abbr="Ne" ;;
     *carbon*)                   m_abbr="C" ;;
-    *argon*)                    m_abbr="Ar" ;;
     *hydrogen*)                 m_abbr="H" ;;
-    *devin*6?2*astra*)          m_abbr="dv:6.2-astra" ;;
-    *devin*6?2*sol*)            m_abbr="dv:6.2-sol" ;;
-    *6?2*astra*)                m_abbr="6.2-astra" ;;
-    *6?2*sol*)                  m_abbr="6.2-sol" ;;
+    *6?3*astra*)                m_abbr="6.3-astra" ;;
     *orchestrat*|*coordinator*) m_abbr="Orch" ;;
     *)
       local raw_m="${m_id:-${m_disp:-Model}}"
@@ -622,7 +623,10 @@ _agy_format_model_label() {
   esac
 
   local eff_raw="${m_eff:l}"
-  if [[ -z "$eff_raw" && "${m_disp:l}" =~ '\((max|xhigh|high|medium|med|low)\)' ]]; then
+  # An explicit CPA effort suffix takes precedence over the generic gateway budget.
+  if [[ "${m_id:l}" =~ '\((max|xhigh|high|medium|med|low)\)$' ]]; then
+    eff_raw="${match[1]}"
+  elif [[ -z "$eff_raw" && "${m_disp:l}" =~ '\((max|xhigh|high|medium|med|low)\)' ]]; then
     eff_raw="${match[1]}"
   elif [[ -z "$eff_raw" && "${m_id:l}" =~ '-(max|xhigh|high|medium|med|low)$' ]]; then
     eff_raw="${match[1]}"
@@ -759,9 +763,11 @@ parse_window_tokens() {
 
 local COMPACT_SPEC="$AUTO_COMPACT_WINDOW"
 [[ -n "${AGY_CLI_AUTO_COMPACT_OVERRIDE+x}" ]] && COMPACT_SPEC="$AGY_CLI_AUTO_COMPACT_OVERRIDE"
-integer REPLY=0
-parse_window_tokens "$COMPACT_SPEC" "$WIN_SZ"
-integer EFF_WIN=$REPLY
+integer REPLY=0 EFF_WIN=$NATIVE_WIN
+if (( EFF_WIN <= 0 || (WIN_SZ > 0 && EFF_WIN > WIN_SZ) )); then
+  parse_window_tokens "$COMPACT_SPEC" "$WIN_SZ"
+  EFF_WIN=$REPLY
+fi
 integer REAL_IN=$(( CUR_IN + CACHE_READ ))
 float USED_PCT=0
 if (( REAL_IN > 0 && EFF_WIN > 0 )); then
