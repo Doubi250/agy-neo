@@ -289,17 +289,62 @@ def _resolve_context_window_sites(
         xor_bytes = disasm.encode_xor_r32_r32(dst32, pe.off_to_va(s7d_off))
         s7d_patched = xor_bytes + nops(span - len(xor_bytes))
     else:
-        s7d_anchor = find_unique_anchor(
-            data,
-            sm_bounds,
-            bytes.fromhex("83fa0e750a"),  # cmp edx, 0xe; jne +0xa
-            "Site 7d (stepToMessage cmp edx, 0xe)",
-        )
-        s7d_off = s7d_anchor + 5
-        span = 8
-        if data[s7d_off + 8] != 0xEB:
-            raise RuntimeError("Site 7d: unexpected control flow after cmp edx, 0xe")
-        s7d_patched = bytes.fromhex("31ff") + nops(6)  # xor edi, edi; nop * 6
+        sm_lo, sm_hi = sm_bounds
+        sm_fb: list[tuple[int, int, bytes]] = []
+        valid_xor_lo = {0xC0, 0xC9, 0xD2, 0xDB, 0xF6, 0xFF}  # eax,ecx,edx,ebx,esi,edi
+        valid_xor_hi = valid_xor_lo | {0xE4, 0xED}  # r8d..r15d
+        for off in range(sm_lo, sm_hi - 16):
+            if data[off] == 0x83 and 0xF8 <= data[off + 1] <= 0xFF and data[off + 2] == 0x0E:
+                cmp_len = 3
+            elif (
+                data[off] == 0x41
+                and data[off + 1] == 0x83
+                and 0xF8 <= data[off + 2] <= 0xFF
+                and data[off + 3] == 0x0E
+            ):
+                cmp_len = 4
+            else:
+                continue
+            jne_off = off + cmp_len
+            if data[jne_off] != 0x75:
+                continue
+            rel = data[jne_off + 1]
+            if rel < 4 or rel > 0x20:
+                continue
+            body_off = jne_off + 2
+            next_cmp_off = body_off + rel
+            if next_cmp_off + cmp_len + 8 > sm_hi:
+                continue
+            if data[next_cmp_off - 2] != 0xEB:  # jmp short at end of 0xe case
+                continue
+            cmp17 = bytes(data[off : off + cmp_len - 1]) + b"\x17"
+            if bytes(data[next_cmp_off : next_cmp_off + cmp_len]) != cmp17:
+                continue
+            jne2_off = next_cmp_off + cmp_len
+            if data[jne2_off] != 0x75:
+                continue
+            rel2 = data[jne2_off + 1]
+            xor_off = jne2_off + 2
+            xor_len = rel2 - 2
+            if xor_len == 2 and data[xor_off] == 0x31 and data[xor_off + 1] in valid_xor_lo and data[xor_off + 2] == 0xEB:
+                xor_bytes = bytes(data[xor_off : xor_off + 2])
+            elif (
+                xor_len == 3
+                and data[xor_off] == 0x45
+                and data[xor_off + 1] == 0x31
+                and data[xor_off + 2] in valid_xor_hi
+                and data[xor_off + 3] == 0xEB
+            ):
+                xor_bytes = bytes(data[xor_off : xor_off + 3])
+            else:
+                continue
+            span = rel - 2
+            if span >= len(xor_bytes):
+                sm_fb.append((body_off, span, xor_bytes))
+        if len(sm_fb) != 1:
+            raise RuntimeError(f"Site 7d (stepToMessage cmp r32, 0xe fallback): expected 1 hit, found {len(sm_fb)}")
+        s7d_off, span, xor_bytes = sm_fb[0]
+        s7d_patched = xor_bytes + nops(span - len(xor_bytes))
     sites.append(
         PatchSite(
             "context-window",
@@ -540,7 +585,12 @@ def _resolve_subagent_model_sites(
     """Bypass 'enable-subagent-dropdown-models' gate in populatePlatformModels."""
     pm = funcs["populatePlatformModels"]
     map_va = pe.off_to_va(funcs["mapaccess2Faststr"][0])
-    sub_va = pe.off_to_va(funcs["subagentModelsFromAvailable"][0])
+    sub_key = (
+        "subagentModelsFromAvailableLower"
+        if "subagentModelsFromAvailableLower" in funcs
+        else "subagentModelsFromAvailable"
+    )
+    sub_va = pe.off_to_va(funcs[sub_key][0])
     flag = b"enable-subagent-dropdown-models"
 
     flag_calls: list[int] = []
@@ -556,14 +606,39 @@ def _resolve_subagent_model_sites(
     if len(flag_calls) != 1:
         raise RuntimeError(f"populatePlatformModels: expected 1 dropdown flag lookup, found {len(flag_calls)}")
 
-    gate_off = flag_calls[0] + 5  # test bl, bl; je false_branch -> 4B or 8B
+    gate_off = flag_calls[0] + 5  # test bl, bl; je false_branch -> 4B
     sub_calls = [c for c in find_calls_to(data, pe, pm, sub_va) if c > gate_off]
     if len(sub_calls) != 2:
-        raise RuntimeError(f"populatePlatformModels: expected 2 SubagentModelsFromAvailableModels calls, found {len(sub_calls)}")
+        raise RuntimeError(f"populatePlatformModels: expected 2 {sub_key} calls, found {len(sub_calls)}")
 
-    # True branch sits immediately before sub_calls[0]: `mov rax, [rsp+0x40]; call SubagentModelsFromAvailableModels`
-    true_target_off = sub_calls[0] - 5
-    if data[true_target_off : true_target_off + 4] != b"\x48\x8b\x44\x24":
+    # True branch sits immediately before sub_calls[0]:
+    # - <= v1.5.26: `mov rax, [rsp+disp8]; call SubagentModelsFromAvailableModels`
+    # - v1.5.28+:   `mov rax, [rsp+disp8/32]; lea rbx, [rip+disp32 -> filterFn]; [nop...]; call subagentModelsFromAvailableModels`
+    first_call = sub_calls[0]
+    true_target_off: int | None = None
+    if data[first_call - 5 : first_call - 1] == b"\x48\x8b\x44\x24":
+        true_target_off = first_call - 5
+    else:
+        # Strip optional alignment NOPs immediately before `call` (`90`, `66 90`, `0f 1f ...`).
+        pos = first_call
+        while pos > gate_off:
+            if data[pos - 1] == 0x90:
+                pos -= 2 if (pos >= 2 and data[pos - 2] == 0x66) else 1
+            elif pos >= 3 and data[pos - 3 : pos] == b"\x0f\x1f\x00":
+                pos -= 3
+            elif pos >= 4 and data[pos - 4 : pos - 1] == b"\x0f\x1f\x40":
+                pos -= 4
+            elif pos >= 5 and data[pos - 5 : pos - 1] == b"\x0f\x1f\x44\x00":
+                pos -= 5
+            else:
+                break
+        if pos >= pm[0] + 12 and data[pos - 7 : pos - 4] == b"\x48\x8d\x1d":  # lea rbx, [rip + disp32]
+            lea_off = pos - 7
+            if lea_off >= pm[0] + 5 and data[lea_off - 5 : lea_off - 1] == b"\x48\x8b\x44\x24":
+                true_target_off = lea_off - 5
+            elif lea_off >= pm[0] + 8 and data[lea_off - 8 : lea_off - 4] == b"\x48\x8b\x84\x24":
+                true_target_off = lea_off - 8
+    if true_target_off is None:
         raise RuntimeError("populatePlatformModels: unexpected instruction before first SubagentModels call")
 
     patched = encode_jmp_rel8(pe.off_to_va(gate_off), pe.off_to_va(true_target_off)) + nops(2)
@@ -617,6 +692,68 @@ def _resolve_tui_brand_sites(
             str_off,
             stock_str,
             patched_str,
+        ),
+    )
+
+
+def _resolve_prompt_pins_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Bypass the Mendel `freeze-customization-prompt` gate in `customizations.(*PromptPins).lookupOrPin`."""
+    fn_start, fn_end = funcs["promptPinsLookupOrPin"]
+    rdata = pe.section(".rdata")
+    r_lo = rdata.va
+    r_hi = rdata.va + rdata.raw_size
+    flag_str = b"freeze-customization-prompt"
+
+    flag_lea_offs: list[int] = []
+    scan_end = min(fn_end, fn_start + 0x200)
+    for off in range(fn_start, scan_end - 7):
+        if data[off : off + 3] == b"\x48\x8d\x0d":  # lea rcx, [rip + disp32]
+            target_va = pe.off_to_va(off + 7) + struct.unpack_from("<i", data, off + 3)[0]
+            if r_lo <= target_va <= r_hi - len(flag_str):
+                str_off = pe.va_to_off(target_va)
+                if bytes(data[str_off : str_off + len(flag_str)]) == flag_str:
+                    flag_lea_offs.append(off)
+    if len(flag_lea_offs) != 1:
+        raise RuntimeError(
+            f"PromptPins.lookupOrPin: expected 1 `freeze-customization-prompt` ref, found {len(flag_lea_offs)}"
+        )
+
+    flag_lea_off = flag_lea_offs[0]
+    # Expect `mov rbx, rdx` (`48 89 d3`) immediately before `lea rcx, [rip -> flag]`
+    # and the 7B `lea rax, [rip + maptype]` (`48 8d 05 <4B>`) right before that.
+    if data[flag_lea_off - 3 : flag_lea_off] != b"\x48\x89\xd3":
+        raise RuntimeError("PromptPins.lookupOrPin: expected `mov rbx, rdx` before flag string load")
+    gate_off = flag_lea_off - 10
+    if gate_off < fn_start:
+        raise RuntimeError("PromptPins.lookupOrPin: gate offset before function start")
+
+    # Find the final `cmp byte ptr [rdx], 0; je rel32` (`80 3a 00 0f 84 <4B>`) ending the flag gate.
+    end_marker = b"\x80\x3a\x00\x0f\x84"
+    end_hits = find_all(data, end_marker, (flag_lea_off, min(fn_end, flag_lea_off + 0x80)))
+    if len(end_hits) != 1:
+        raise RuntimeError(
+            f"PromptPins.lookupOrPin: expected 1 final bool-flag check (`cmp byte [rdx],0; je`), found {len(end_hits)}"
+        )
+    resume_off = end_hits[0] + 9  # right after `80 3a 00 0f 84 <disp32>`
+    patched = encode_jmp_rel8(pe.off_to_va(gate_off), pe.off_to_va(resume_off)) + nops(5)
+    cur = bytes(data[gate_off : gate_off + 7])
+    if cur == patched:
+        orig: bytes | None = None
+    elif cur[:3] == b"\x48\x8d\x05":
+        orig = cur
+    else:
+        raise RuntimeError(f"PromptPins.lookupOrPin: unexpected 7B bytes at gate {hex(gate_off)}: {cur.hex()}")
+
+    return (
+        PatchSite(
+            "prompt-pins",
+            "customizations.(*PromptPins).lookupOrPin -> enable freeze-customization-prompt (1h idle / 4h max)",
+            pe.off_to_va(gate_off),
+            gate_off,
+            orig,
+            patched,
         ),
     )
 

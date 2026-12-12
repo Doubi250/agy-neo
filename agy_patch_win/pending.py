@@ -150,15 +150,20 @@ def _extract_pending_deco_slots(
     data: bytes | bytearray, pe: PEInfo, pv: tuple[int, int], pd_call: int, concat3_va: int
 ) -> dict[str, int]:
     """Extract `pendingLineLayout` spill slots and branch offsets around `pendingDecoration`."""
-    # Expect `test rbx, rbx; jne join` (`48 85 db 75 <rel8>`) at pd_call + 5
-    if data[pd_call + 5 : pd_call + 9] != b"\x48\x85\xdb\x75":
+    # Expect optional alignment NOPs then `test rbx, rbx; jne join` (`48 85 db 75 <rel8>`) after `pd_call + 5`
+    test_off = None
+    for cand in range(pd_call + 5, min(pv[1] - 5, pd_call + 13)):
+        if data[cand : cand + 4] == b"\x48\x85\xdb\x75":
+            test_off = cand
+            break
+    if test_off is None:
         raise RuntimeError("pendingLineLayout: expected `test rbx, rbx; jne join` after pendingDecoration")
-    join_off = pd_call + 10 + struct.unpack_from("<b", data, pd_call + 9)[0]
+    tail_off = test_off + 5
+    join_off = tail_off + struct.unpack_from("<b", data, test_off + 4)[0]
 
     # Check if `join_off` is already patched (`e9 <rel32> 90 90 90`)
     if data[join_off] == 0xE9 and data[join_off + 5 : join_off + 8] == nops(3):
-        # Parse from patched `tail` (`pd_call + 10`) and `gap_leaf`!
-        tail_off = pd_call + 10
+        # Parse from patched `tail` (`tail_off`) and `gap_leaf`!
         if data[tail_off : tail_off + 4] != b"\x4c\x8b\x84\x24":
             raise RuntimeError("pendingLineLayout: unexpected patched tail start")
         len_slot = struct.unpack_from("<I", data, tail_off + 4)[0]
@@ -181,6 +186,7 @@ def _extract_pending_deco_slots(
         if len(c3_calls) != 1:
             raise RuntimeError("pendingLineLayout: expected 1 concatstring3 after join")
         return {
+            "tail_off": tail_off,
             "join_off": join_off,
             "after_deco_off": after_deco_off,
             "concat3_call_off": c3_calls[0],
@@ -192,12 +198,12 @@ def _extract_pending_deco_slots(
         }
 
     # Stock layout:
-    #   tail (`pd_call+10 .. join_off`):
+    #   tail (`tail_off .. join_off`):
     #     `movzx edx, [rsp+is_pending_slot]` (`0f b6 94 24 <u32>`)
     #     `movzx ecx, [rsp+ok_slot]` (`0f b6 4c 24 <u8>`)
     #     ... `jmp after_deco` (`eb <rel8>`)
-    isp_idx = data.find(b"\x0f\xb6\x94\x24", pd_call + 10, join_off)
-    ok_idx = data.find(b"\x0f\xb6\x4c\x24", pd_call + 10, join_off)
+    isp_idx = data.find(b"\x0f\xb6\x94\x24", tail_off, join_off)
+    ok_idx = data.find(b"\x0f\xb6\x4c\x24", tail_off, join_off)
     if isp_idx < 0 or ok_idx < 0 or data[join_off - 2] != 0xEB:
         raise RuntimeError("pendingLineLayout: unexpected stock empty-deco tail before join")
     is_pending_slot = struct.unpack_from("<I", data, isp_idx + 4)[0]
@@ -221,6 +227,7 @@ def _extract_pending_deco_slots(
     ptr_slot = struct.unpack_from("<I", data, ptr_idx + 4)[0]
     len_slot = struct.unpack_from("<I", data, len_idx + 4)[0]
     return {
+        "tail_off": tail_off,
         "join_off": join_off,
         "after_deco_off": after_deco_off,
         "concat3_call_off": c3_calls[0],
@@ -446,7 +453,10 @@ def _resolve_spinner_sites(
     _, _, start_field = _turn_start(data, pe, funcs["refreshActivityLabel"])
 
     light_va = pe.off_to_va(layout["light_detour"])
-    dim_off = None
+    dim_off: int | None = None
+    dim_resume_span = 25
+    dim_patch_len = 8
+    dim_static_orig: bytes | None = None
     for off in range(la[0], la[1] - 25):
         if data[off : off + 4] == b"\x48\x8b\x8c\x24" and data[off + 8 : off + 17] == b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08":
             if data[off + 17 : off + 21] == b"\x48\x8b\xbc\x24":
@@ -457,8 +467,31 @@ def _resolve_spinner_sites(
                 dim_off = off
                 break
     if dim_off is None:
+        # v1.5.28+: Go loads `DimFg` (`mov rcx, [rsp+0x130]; mov rdi, [rsp+0x138]`) directly before the Style
+        # zero-loop and places `test rcx, rcx; je +4; mov rcx, [rcx+8]` (9B) immediately before `lea rax, [rsp+..];
+        # mov ebx, 0x400; call Style.set`. Hook those 9 bytes directly to preserve the zero-loop and skip `mov [rcx+8]`.
+        itab_check = b"\x48\x85\xc9\x74\x04\x48\x8b\x49\x08"
+        direct_hits: list[int] = []
+        for off in range(la[0], la[1] - 24):
+            after = off + 9
+            if data[after : after + 4] != b"\x48\x8d\x84\x24" or data[after + 8 : after + 13] != b"\xbb\x00\x04\x00\x00":
+                continue
+            if data[off : after] == itab_check:
+                direct_hits.append(off)
+            elif (
+                data[off] == 0xE9
+                and data[off + 5 : after] == nops(4)
+                and decode_rel32(data, off, pe.off_to_va(off), 0xE9) == light_va
+            ):
+                direct_hits.append(off)
+        if len(direct_hits) == 1:
+            dim_off = direct_hits[0]
+            dim_resume_span = 9
+            dim_patch_len = 9
+            dim_static_orig = itab_check
+    if dim_off is None:
         raise RuntimeError("themerender.runningLightAt: could not locate DimFg palette load")
-    dim_resume_va = pe.off_to_va(dim_off + 25)
+    dim_resume_va = pe.off_to_va(dim_off + dim_resume_span)
     light_code = assemble_x64(
         light_va,
         [
@@ -502,14 +535,14 @@ def _resolve_spinner_sites(
     )
     if len(light_code) > LIGHT_LEAF_ROOM:
         raise RuntimeError(f"runningLightAt detour ({len(light_code)}B) exceeds {LIGHT_LEAF_ROOM}B")
-    dim_patched = encode_jmp_rel32(pe.off_to_va(dim_off), light_va) + nops(3)
+    dim_patched = encode_jmp_rel32(pe.off_to_va(dim_off), light_va) + nops(dim_patch_len - 5)
     sites.append(
         PatchSite(
             "spinner",
             "themerender.runningLightAt -> stage-color base from turn start",
             pe.off_to_va(dim_off),
             dim_off,
-            recoverable(data, dim_off, dim_patched),
+            dim_static_orig if dim_static_orig is not None else recoverable(data, dim_off, dim_patched),
             dim_patched,
         )
     )
@@ -571,7 +604,7 @@ def _resolve_spinner_sites(
     concat3_va = pe.off_to_va(funcs["concatstring3"][0])
     slots = _extract_pending_deco_slots(data, pe, pv, pd_call, concat3_va)
     join_off = slots["join_off"]
-    tail_off = pd_call + 10
+    tail_off = slots["tail_off"]
     tail_room = join_off - tail_off
     gap_leaf_off = layout["gap_leaf"]
     gap_leaf_va = pe.off_to_va(gap_leaf_off)
@@ -1057,19 +1090,28 @@ def _resolve_elapsed_sites(
         el_calls = find_calls_to(data, pe, pv, pe.off_to_va(funcs["activityPhaseTimerElapsed"][0]))
         if len(el_calls) != 1:
             raise RuntimeError(f"pendingLineLayout: expected 1 activityPhaseTimer.elapsed call, found {len(el_calls)}")
-        skips = [
-            o for o in range(max(pv[0], el_calls[0] - 0x60), el_calls[0] - 8)
-            if data[o : o + 3] == b"\x40\x84\xf6" and data[o + 3 : o + 5] in (b"\x74\x0b", b"\x90\x90")
-        ]
+        skips: list[tuple[int, bytes]] = []
+        for o in range(max(pv[0], el_calls[0] - 0x60), el_calls[0] - 8):
+            if data[o : o + 3] != b"\x40\x84\xf6":
+                continue
+            if data[o + 3] == 0x74 and 6 <= data[o + 4] <= 0x18:
+                target = o + 5 + data[o + 4]
+                if target < el_calls[0] and data[target : target + 4] == b"\x48\x83\xff\x03":
+                    skips.append((o + 3, bytes(data[o + 3 : o + 5])))
+            elif data[o + 3 : o + 5] == b"\x90\x90":
+                cmp_idx = data.find(b"\x48\x83\xff\x03", o + 5 + 6, min(el_calls[0], o + 5 + 0x19))
+                if cmp_idx != -1:
+                    skips.append((o + 3, bytes([0x74, cmp_idx - (o + 5)])))
         if len(skips) != 1:
             raise RuntimeError(f"pendingLineLayout: expected 1 activityPhaseTimer gate, found {len(skips)}")
+        skip_off, skip_orig = skips[0]
         sites.append(
             PatchSite(
                 "pending-line",
                 "model.(*ConversationModel).pendingLineLayout -> suppress upstream phase timer (keep turn-wide aside)",
-                pe.off_to_va(skips[0] + 3),
-                skips[0] + 3,
-                b"\x74\x0b",
+                pe.off_to_va(skip_off),
+                skip_off,
+                skip_orig,
                 b"\x90\x90",
             )
         )

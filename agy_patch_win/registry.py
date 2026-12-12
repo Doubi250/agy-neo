@@ -1,8 +1,8 @@
-"""Declarative resolver registry for all 22 Windows patch groups."""
+"""Declarative resolver registry for all 24 Windows patch groups."""
 
 from __future__ import annotations
 
-from typing import Callable, NamedTuple
+from typing import Callable, Iterable, NamedTuple
 
 from agy_patch.registry import GROUP_SPECS as UPSTREAM_GROUP_SPECS
 
@@ -11,12 +11,13 @@ from .cortex import (
     _resolve_auto_update_sites,
     _resolve_context_window_sites,
     _resolve_monitor_sites,
+    _resolve_prompt_pins_sites,
     _resolve_prompt_template_sites,
     _resolve_subagent_model_sites,
     _resolve_tui_brand_sites,
     _resolve_work_efficiently_sites,
 )
-from .keepalive import _resolve_keepalive_sites
+from .keepalive import _resolve_keepalive_interval_sites, _resolve_keepalive_sites
 from .pe import PEInfo, parse_pe
 from .pending import (
     _resolve_elapsed_sites,
@@ -292,8 +293,8 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="subagent-models",
-        required=("populatePlatformModels", "subagentModelsFromAvailable", "mapaccess2Faststr"),
-        any_of=(),
+        required=("populatePlatformModels", "mapaccess2Faststr"),
+        any_of=(("subagentModelsFromAvailable", "subagentModelsFromAvailableLower"),),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_subagent_model_sites(data, pe, funcs),
     ),
     GroupSpec(
@@ -321,6 +322,21 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
         ),
         any_of=((("buildGatewayHTTPRequest",), ("StreamGenerateContentFromGateway", "GenerateContentFromGateway")),),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_keepalive_sites(data, pe, funcs),
+    ),
+    GroupSpec(
+        name="keepalive-interval",
+        required=("scheduleNextPingLocked",),
+        any_of=(),
+        resolve=lambda data, pe, funcs, ver, strict: _resolve_keepalive_interval_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("cache-keepalive",),
+    ),
+    GroupSpec(
+        name="prompt-pins",
+        required=("promptPinsLookupOrPin",),
+        any_of=(),
+        resolve=lambda data, pe, funcs, ver, strict: _resolve_prompt_pins_sites(data, pe, funcs),
+        tier="cosmetic",
     ),
     GroupSpec(
         name="tui-brand",
@@ -483,18 +499,27 @@ def plan_patch_groups(
     groups: dict[str, tuple[PatchSite, ...] | Exception],
     *,
     allow_degraded: bool = False,
+    excluded_groups: Iterable[str] = (),
 ) -> tuple[tuple[PatchSite, ...], tuple[str, ...], dict[str, str]]:
-    """Build an apply plan honoring `core`/`cosmetic` tiers and inter-group dependencies.
+    """Build an apply plan honoring `core`/`cosmetic` tiers, exclusions, and inter-group dependencies.
 
-    Returns `(sites, applied_group_names, skipped_cosmetic_reasons)`.
+    Returns `(sites, applied_group_names, skipped_reasons)`.
     `core` group failures always raise even when `allow_degraded=True`.
     """
+    excluded = {g.strip() for g in excluded_groups if g and g.strip()}
     sites: list[PatchSite] = []
     applied: set[str] = set()
     applied_order: list[str] = []
     skipped: dict[str, str] = {}
 
     for spec in GROUP_SPECS:
+        if spec.name in excluded:
+            skipped[spec.name] = "excluded by user option"
+            continue
+        excluded_dep = next((dep for dep in spec.depends_on if dep in excluded), None)
+        if excluded_dep is not None:
+            skipped[spec.name] = f"skipped because dependency `{excluded_dep}` is excluded"
+            continue
         missing_dep = next((dep for dep in spec.depends_on if dep not in applied), None)
         res = groups.get(spec.name)
         err: Exception | None = None
@@ -525,15 +550,18 @@ def resolve_patch_plan(
     strict: bool = False,
     *,
     allow_degraded: bool = False,
+    excluded_groups: Iterable[str] = (),
 ) -> tuple[tuple[PatchSite, ...], tuple[str, ...], dict[str, str]]:
-    """Resolve all patch groups and plan application (optionally skipping broken cosmetic groups)."""
+    """Resolve all patch groups and plan application (optionally skipping broken cosmetic or excluded groups)."""
     groups = resolve_site_groups(data, version, strict)
-    return plan_patch_groups(groups, allow_degraded=allow_degraded)
+    return plan_patch_groups(groups, allow_degraded=allow_degraded, excluded_groups=excluded_groups)
 
 
 def resolve_patch_sites(
-    data: bytes | bytearray, version: str, strict: bool = False
+    data: bytes | bytearray, version: str, strict: bool = False, *, excluded_groups: Iterable[str] = ()
 ) -> tuple[PatchSite, ...]:
-    """Resolve all 22 patch groups in apply order, raising the first failure if any."""
-    sites, _, _ = resolve_patch_plan(data, version, strict, allow_degraded=False)
+    """Resolve active Windows patch groups in apply order, raising the first failure if any."""
+    sites, _, _ = resolve_patch_plan(
+        data, version, strict, allow_degraded=False, excluded_groups=excluded_groups
+    )
     return sites

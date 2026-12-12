@@ -17,6 +17,7 @@ from .x64 import (
     encode_jmp_rel32,
     find_all,
     find_calls_to,
+    find_rip_leas,
     nops,
 )
 
@@ -394,11 +395,23 @@ def _resolve_keepalive_sites(
         raise RuntimeError(f"modelapiccpa.(*Client).Generate: expected 1 keepAlivePings call, found {len(kp_calls)}")
     kp_call_in_gen = kp_calls[0]
     kp_call_va = pe.off_to_va(kp_call_in_gen)
-    # Find nil FeatureProvider check: `31 c0 31 c9 eb ??` or already-patched `e9 <disp32> 90`
+    # Find nil FeatureProvider check:
+    # - <= v1.5.26: 6B `31 c0 31 c9 eb ??` (or patched `e9 <disp32> 90` after `75 06`)
+    # - v1.5.28+:   9B `31 c0 31 c9 e9 <disp32>` (or patched `e9 <disp32> 90*4` after `75 09`)
     nil_fp_off = None
-    for off in range(gen_start, kp_call_in_gen - 6):
-        if data[off : off + 5] == b"\x31\xc0\x31\xc9\xeb" or (data[off] == 0xE9 and data[off + 5] == 0x90 and data[off - 2 : off] == b"\x75\x06"):
+    nil_fp_span = 6
+    for off in range(gen_start + 2, kp_call_in_gen - 6):
+        if data[off : off + 5] == b"\x31\xc0\x31\xc9\xeb" or (
+            data[off] == 0xE9 and data[off + 5] == 0x90 and data[off - 2 : off] == b"\x75\x06"
+        ):
             nil_fp_off = off
+            nil_fp_span = 6
+            break
+        if data[off : off + 5] == b"\x31\xc0\x31\xc9\xe9" or (
+            data[off] == 0xE9 and data[off + 5 : off + 9] == nops(4) and data[off - 2 : off] == b"\x75\x09"
+        ):
+            nil_fp_off = off
+            nil_fp_span = 9
             break
     if nil_fp_off is None:
         raise RuntimeError("modelapiccpa.(*Client).Generate: nil FeatureProvider skip block not found")
@@ -410,6 +423,96 @@ def _resolve_keepalive_sites(
             break
     if flag_sp_off is None:
         raise RuntimeError("modelapiccpa.(*Client).Generate: expected mov [rsp+off], al before keepAlivePings")
+
+    # v1.5.28+: check whether `Generate` evaluates `fp.GetBool("split-claude-system-prompt")` after `keepAlivePings`.
+    # When FeatureProvider is nil, we must zero its stack spill slots in `.ccpa_nil` and guard the itab deref via `.split_guard`.
+    split_guard_spec: dict[str, int] | None = None
+    split_flag_str = b"split-claude-system-prompt"
+    split_leas = [
+        off
+        for off, rex, modrm, tva in find_rip_leas(data, pe, (kp_call_in_gen + 5, min(gen_end, kp_call_in_gen + 0x40)))
+        if rex == 0x48
+        and modrm == 0x1D
+        and (toff := pe.try_va_to_off(tva)) is not None
+        and bytes(data[toff : toff + len(split_flag_str)]) == split_flag_str
+    ]
+    if split_leas:
+        split_lea_off = split_leas[0]
+        # Decode fp_itab_sp (`mov rax, [rsp+disp]`) and fp_data_sp (`mov rbx, [rsp+disp]`) right before `call keepAlivePings`.
+        if data[kp_call_in_gen - 5 : kp_call_in_gen - 1] == b"\x48\x8b\x5c\x24":
+            fp_data_sp = data[kp_call_in_gen - 1]
+            itab_end = kp_call_in_gen - 5
+        elif data[kp_call_in_gen - 8 : kp_call_in_gen - 4] == b"\x48\x8b\x9c\x24":
+            fp_data_sp = struct.unpack_from("<I", data, kp_call_in_gen - 4)[0]
+            itab_end = kp_call_in_gen - 8
+        else:
+            raise RuntimeError("modelapiccpa.(*Client).Generate: expected mov rbx, [rsp+fp_data] before keepAlivePings")
+        if data[itab_end - 5 : itab_end - 1] == b"\x48\x8b\x44\x24":
+            fp_itab_sp = data[itab_end - 1]
+        elif data[itab_end - 8 : itab_end - 4] == b"\x48\x8b\x84\x24":
+            fp_itab_sp = struct.unpack_from("<I", data, itab_end - 4)[0]
+        else:
+            raise RuntimeError("modelapiccpa.(*Client).Generate: expected mov rax, [rsp+fp_itab] before keepAlivePings")
+
+        # Immediately after `call keepAlivePings`: `mov [rsp+pings_sp], rax`
+        post_kp = kp_call_in_gen + 5
+        if data[post_kp : post_kp + 4] == b"\x48\x89\x44\x24":
+            pings_sp = data[post_kp + 4]
+            sg_off = post_kp + 5
+        elif data[post_kp : post_kp + 4] == b"\x48\x89\x84\x24":
+            pings_sp = struct.unpack_from("<I", data, post_kp + 4)[0]
+            sg_off = post_kp + 8
+        else:
+            raise RuntimeError("modelapiccpa.(*Client).Generate: expected mov [rsp+pings_sp], rax after keepAlivePings")
+
+        # `mov rax, [rsp+fp_data_sp]` sits immediately before `lea rbx, ["split-claude-system-prompt"]`.
+        fp_data_load = (
+            b"\x48\x8b\x44\x24" + bytes([fp_data_sp])
+            if fp_data_sp < 0x80
+            else b"\x48\x8b\x84\x24" + struct.pack("<I", fp_data_sp)
+        )
+        sg_resume_off = split_lea_off - len(fp_data_load)
+        if bytes(data[sg_resume_off : split_lea_off]) != fp_data_load:
+            raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected instruction before split-claude string LEA")
+        sg_span = sg_resume_off - sg_off
+        if sg_span < 9:
+            raise RuntimeError(f"modelapiccpa.(*Client).Generate: split-claude guard span too small ({sg_span}B)")
+
+        # Extract GetBool vtable offset (`mov rcx, [rcx+disp8]`) from stock site or existing cave stub.
+        if data[sg_off] == 0xE9:
+            sg_tgt_va = decode_rel32(data, sg_off, pe.off_to_va(sg_off), 0xE9)
+            sg_tgt_off = pe.va_to_off(sg_tgt_va)
+            gb_idx = data.find(b"\x48\x8b\x49", sg_tgt_off, min(tlb_end, sg_tgt_off + 32))
+            if gb_idx < 0:
+                raise RuntimeError("modelapiccpa.(*Client).Generate: could not recover GetBool offset from .split_guard")
+            getbool_off = data[gb_idx + 3]
+        else:
+            if data[sg_resume_off - 4 : sg_resume_off - 1] != b"\x48\x8b\x49":
+                raise RuntimeError("modelapiccpa.(*Client).Generate: expected `mov rcx, [rcx+disp8]` before split-claude load")
+            getbool_off = data[sg_resume_off - 1]
+
+        # Locate `split_done_off`: `movzx eax, byte ptr [rsp+flag_sp_off]` + `mov rcx, [rsp+pings_sp]` after `call rdx`.
+        done_pat = (
+            b"\x0f\xb6\x44\x24"
+            + bytes([flag_sp_off])
+            + (
+                b"\x48\x8b\x4c\x24" + bytes([pings_sp])
+                if pings_sp < 0x80
+                else b"\x48\x8b\x8c\x24" + struct.pack("<I", pings_sp)
+            )
+        )
+        done_hits = find_all(data, done_pat, (split_lea_off, min(gen_end, split_lea_off + 0x40)))
+        if len(done_hits) != 1:
+            raise RuntimeError(f"modelapiccpa.(*Client).Generate: expected 1 post-split-claude merge, found {len(done_hits)}")
+        split_guard_spec = {
+            "guard_off": sg_off,
+            "guard_span": sg_span,
+            "resume_off": sg_resume_off,
+            "done_off": done_hits[0],
+            "fp_itab_sp": fp_itab_sp,
+            "fp_data_sp": fp_data_sp,
+            "getbool_off": getbool_off,
+        }
 
     # keepAlivePings stock layout: locate `ret` (`c9 c3`) after 2nd flag call (`ff d2`) so call os.Getenv lands at a valid PC!
     # We replace keepAlivePings body cleanly while calling `os.Getenv` at its exact stock return PC or right before `leave; ret`?
@@ -597,12 +700,34 @@ def _resolve_keepalive_sites(
     ops: list = []
 
     # --- Entry 0: ccpaGenerate nil FeatureProvider trampoline ---
+    def _enc_store_rax_rsp(sp: int) -> bytes:
+        return b"\x48\x89\x44\x24" + bytes([sp]) if sp < 0x80 else b"\x48\x89\x84\x24" + struct.pack("<I", sp)
+
+    def _enc_load_rcx_rsp(sp: int) -> bytes:
+        return b"\x48\x8b\x4c\x24" + bytes([sp]) if sp < 0x80 else b"\x48\x8b\x8c\x24" + struct.pack("<I", sp)
+
     ops += [
         ".ccpa_nil",
         bytes.fromhex("c64424") + bytes([flag_sp_off, 0]),  # mov byte ptr [rsp+flag_sp], 0
         bytes.fromhex("31c031db"),                          # xor eax, eax; xor ebx, ebx
+    ]
+    if split_guard_spec is not None:
+        ops += [
+            _enc_store_rax_rsp(split_guard_spec["fp_itab_sp"]),
+            _enc_store_rax_rsp(split_guard_spec["fp_data_sp"]),
+        ]
+    ops += [
         ("jmp32", kp_call_va),                              # jmp call keepAlivePings
     ]
+    if split_guard_spec is not None:
+        ops += [
+            ".split_guard",
+            _enc_load_rcx_rsp(split_guard_spec["fp_itab_sp"]),              # mov rcx, [rsp+fp_itab_sp]
+            bytes.fromhex("4885c9"),                                        # test rcx, rcx
+            ("jcc32", 0x4, pe.off_to_va(split_guard_spec["done_off"])),     # je split_done_va
+            bytes.fromhex("488b49") + bytes([split_guard_spec["getbool_off"]]),  # mov rcx, [rcx+getbool_off]
+            ("jmp32", pe.off_to_va(split_guard_spec["resume_off"])),        # jmp split_resume_va
+        ]
 
     # --- Entry 1: scheduleNextPingLocked tail hook (`mov [rcx+stopTimer], rax; leave; ret`) ---
     # Note: reads spill slots relative to RBP BEFORE `leave`! `[rbp + disp8]`
@@ -835,17 +960,32 @@ def _resolve_keepalive_sites(
 
     # Hook ccpaGenerate nil FeatureProvider -> `.ccpa_nil`
     ccpa_nil_va = code_va + lbl_offs[".ccpa_nil"]
-    nil_patched = encode_jmp_rel32(pe.off_to_va(nil_fp_off), ccpa_nil_va) + NOP
+    nil_patched = encode_jmp_rel32(pe.off_to_va(nil_fp_off), ccpa_nil_va) + nops(nil_fp_span - 5)
     sites.append(
         PatchSite(
             "cache-keepalive",
             "modelapiccpa.(*Client).Generate -> route nil FeatureProvider through keepAlivePings",
             pe.off_to_va(nil_fp_off),
             nil_fp_off,
-            None if bytes(data[nil_fp_off : nil_fp_off + 6]) == nil_patched else bytes(data[nil_fp_off : nil_fp_off + 6]),
+            None if bytes(data[nil_fp_off : nil_fp_off + nil_fp_span]) == nil_patched else bytes(data[nil_fp_off : nil_fp_off + nil_fp_span]),
             nil_patched,
         )
     )
+    if split_guard_spec is not None:
+        sg_off = split_guard_spec["guard_off"]
+        sg_span = split_guard_spec["guard_span"]
+        sg_va = code_va + lbl_offs[".split_guard"]
+        sg_patched = encode_jmp_rel32(pe.off_to_va(sg_off), sg_va) + nops(sg_span - 5)
+        sites.append(
+            PatchSite(
+                "cache-keepalive",
+                "modelapiccpa.(*Client).Generate -> skip split-claude-system-prompt when FeatureProvider is nil",
+                pe.off_to_va(sg_off),
+                sg_off,
+                None if bytes(data[sg_off : sg_off + sg_span]) == sg_patched else bytes(data[sg_off : sg_off + sg_span]),
+                sg_patched,
+            )
+        )
 
     # 7. Rebuild keepAlivePings body: zero spill slots, call os.Getenv("AGY_CACHE_MAX_TOUCHES") at exact stock PC, parse integer (default 4)
     getenv_va = pe.off_to_va(funcs["osGetenv"][0])
@@ -963,3 +1103,39 @@ def _resolve_keepalive_sites(
     )
 
     return tuple(sites)
+
+
+KEEPALIVE_STOCK_INTERVAL_NS = 270 * 1_000_000_000  # 4m30s (0x3EDD410C00)
+KEEPALIVE_TUNED_INTERVAL_NS = 210 * 1_000_000_000  # 3m30s (0x30E4F9B400)
+
+
+def _resolve_keepalive_interval_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Tighten `scheduleNextPingLocked` idle touch interval from 270s (4m30s) to 210s (3m30s)."""
+    sched_start, sched_end = funcs["scheduleNextPingLocked"]
+    stock_ins = b"\x48\xbf" + struct.pack("<Q", KEEPALIVE_STOCK_INTERVAL_NS)
+    patched_ins = b"\x48\xbf" + struct.pack("<Q", KEEPALIVE_TUNED_INTERVAL_NS)
+
+    stock_hits = find_all(data, stock_ins, (sched_start, sched_end))
+    patched_hits = find_all(data, patched_ins, (sched_start, sched_end))
+    if len(stock_hits) + len(patched_hits) != 1:
+        raise RuntimeError(
+            f"scheduleNextPingLocked: expected 1 270s/210s interval movabs, "
+            f"found stock={len(stock_hits)} patched={len(patched_hits)}"
+        )
+    off = stock_hits[0] if stock_hits else patched_hits[0]
+    # Sanity-check that `call <time.Time.Add>` (`0xe8`) sits within 8 bytes after the 10-byte movabs.
+    if 0xE8 not in data[off + 10 : min(sched_end, off + 18)]:
+        raise RuntimeError(f"scheduleNextPingLocked: expected time.Time.Add call after interval load at {hex(off)}")
+
+    return (
+        PatchSite(
+            "keepalive-interval",
+            "modelapiccpa.(*keepAlives).scheduleNextPingLocked -> tighten keepalive interval 270s -> 210s",
+            pe.off_to_va(off),
+            off,
+            stock_ins,
+            patched_ins,
+        ),
+    )

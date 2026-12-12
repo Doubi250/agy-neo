@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 
+from . import disasm
 from .caves import CODE_THEME_LEAF_ROOM, COLOR_SCHEME_LEAF_ROOM, STB_LEAF_ROOM, halloween_logo_slices
 from .pe import PEInfo, go_struct_field_offsets
 from .pending import _gemini_fill
@@ -377,19 +378,26 @@ def _resolve_palette_slot_base(data: bytes | bytearray, funcs: dict[str, tuple[i
 
 def _find_types_init_pal_base(
     data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
-) -> tuple[int, int]:
-    """Return `(pal_base_sp_off, zero_loop_end_off)` for the `"terminal"` palette in `types.init`."""
+) -> tuple[int, int] | None:
+    """Return `(pal_base_sp_off, zero_loop_end_off)` for legacy stack zero-loop `types.init`, or `None` on v1.5.28+."""
     ts, te = funcs["typesInit"]
     lc_va = pe.off_to_va(funcs["lipglossColor"][0])
     call_12: list[int] = []
     for c_off in find_calls_to(data, pe, (ts, te), lc_va):
-        if data[c_off - 5 : c_off] == b"\xbb\x02\x00\x00\x00":
-            for _, _, _, tva in find_rip_leas(data, pe, (max(ts, c_off - 14), c_off)):
+        # Allow optional 1-4B alignment NOPs between `mov ebx, 2` and `call lipgloss.Color`.
+        mov_pos = None
+        for back in (5, 6, 7, 8, 9):
+            if c_off >= ts + back and data[c_off - back : c_off - back + 5] == b"\xbb\x02\x00\x00\x00":
+                mov_pos = c_off - back
+                break
+        if mov_pos is not None:
+            for _, _, _, tva in find_rip_leas(data, pe, (max(ts, mov_pos - 10), mov_pos)):
                 toff = pe.try_va_to_off(tva)
                 if toff is not None and data[toff : toff + 2] == b"12":
                     call_12.append(c_off)
+                    break
     if len(call_12) != 1:
-        raise RuntimeError(f"types.init: expected 1 `lipgloss.Color(\"12\")` call, found {len(call_12)}")
+        return None
 
     # Search forward from the "12" call for the 5-iter xmm15 zero loop initializing SchemeColors on stack
     lo = call_12[0]
@@ -400,7 +408,193 @@ def _find_types_init_pal_base(
             t_idx = data.find(tail_pat, off + 13, off + 64)
             if t_idx != -1:
                 return struct.unpack_from("<I", data, off + 4)[0], t_idx + len(tail_pat)
-    raise RuntimeError("types.init: terminal SchemeColors zero loop not found")
+    return None
+
+
+def _decode_rsp_store(data: bytes | bytearray, off: int, reg_code: int) -> tuple[int, int] | None:
+    """Decode `mov [rsp+disp], rax (reg_code=0)` or `rbx (reg_code=3)` -> `(disp, insn_len)`."""
+    modrm8 = 0x44 | (reg_code << 3)
+    modrm32 = 0x84 | (reg_code << 3)
+    if data[off : off + 2] == b"\x48\x89":
+        if data[off + 2] == modrm8 and data[off + 3] == 0x24:
+            return data[off + 4], 5
+        if data[off + 2] == modrm32 and data[off + 3] == 0x24:
+            return struct.unpack_from("<I", data, off + 4)[0], 8
+    return None
+
+
+def _strip_align_nops_fwd(data: bytes | bytearray, pos: int, limit: int) -> int:
+    while pos < limit:
+        if data[pos] == 0x90:
+            pos += 1
+        elif pos + 2 <= limit and data[pos : pos + 2] == b"\x66\x90":
+            pos += 2
+        elif pos + 3 <= limit and data[pos : pos + 3] == b"\x0f\x1f\x00":
+            pos += 3
+        elif pos + 4 <= limit and data[pos : pos + 3] == b"\x0f\x1f\x40":
+            pos += 4
+        elif pos + 5 <= limit and data[pos : pos + 4] == b"\x0f\x1f\x44\x00":
+            pos += 5
+        else:
+            break
+    return pos
+
+
+def _resolve_types_init_direct_mapassign(
+    data: bytes | bytearray,
+    pe: PEInfo,
+    funcs: dict[str, tuple[int, int]],
+    scheme: dict[str, int],
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Resolve v1.5.28+ direct-mapassign `types.init` Sites #12 (`Accent`) & #13 (`UserFg`) call spans."""
+    ts, te = funcs["typesInit"]
+    lc_va = pe.off_to_va(funcs["lipglossColor"][0])
+
+    # 1. Locate the unique `runtime.mapassign` call whose key Go string header points to "terminal".
+    term_assigns: list[int] = []
+    for off, rex, modrm, tva in find_rip_leas(data, pe, (ts, te)):
+        if rex != 0x48 or modrm != 0x0D:  # lea rcx, [rip + disp32]
+            continue
+        if off + 12 > te or data[off + 7] != 0xE8:
+            continue
+        hdr_off = pe.try_va_to_off(tva)
+        if hdr_off is None or hdr_off + 16 > len(data):
+            continue
+        s_va, s_len = struct.unpack_from("<QQ", data, hdr_off)
+        if s_len != 8:
+            continue
+        s_off = pe.try_va_to_off(s_va)
+        if s_off is not None and bytes(data[s_off : s_off + 8]) == b"terminal":
+            term_assigns.append(off + 7)
+    if len(term_assigns) != 1:
+        raise RuntimeError(f"types.init: expected 1 mapassign for 'terminal' scheme, found {len(term_assigns)}")
+    ma_off = term_assigns[0]
+
+    def _match_stock_color_call(start: int, expected: bytes) -> int | None:
+        if start < ts or start + 17 > ma_off:
+            return None
+        if data[start : start + 3] != b"\x48\x8d\x05":  # lea rax, [rip + disp32]
+            return None
+        tva = pe.off_to_va(start + 7) + struct.unpack_from("<i", data, start + 3)[0]
+        toff = pe.try_va_to_off(tva)
+        if toff is None or bytes(data[toff : toff + len(expected)]) != expected:
+            return None
+        if data[start + 7 : start + 12] != b"\xbb" + struct.pack("<I", len(expected)):
+            return None
+        call_off = _strip_align_nops_fwd(data, start + 12, min(ma_off, start + 17))
+        if call_off + 5 > ma_off or data[call_off] != 0xE8:
+            return None
+        if decode_rel32(data, call_off, pe.off_to_va(call_off), 0xE8) != lc_va:
+            return None
+        return call_off + 5
+
+    def _match_color_or_nil(start: int, expected: bytes, max_end: int) -> int | None:
+        stock_end = _match_stock_color_call(start, expected)
+        if stock_end is not None:
+            return stock_end
+        # Already patched: `xor eax, eax; xor ebx, ebx` (`31 c0 31 db`) + NOPs (17..22B total)
+        if start >= ts and start + 17 <= max_end and data[start : start + 4] == b"\x31\xc0\x31\xdb":
+            p = start + 4
+            while p < min(max_end, start + 24) and data[p] == 0x90:
+                p += 1
+            if 17 <= p - start <= 24:
+                return p
+        return None
+
+    def _decode_spill_pair(off: int) -> tuple[int, int, int] | None:
+        r0 = _decode_rsp_store(data, off, 0)  # mov [rsp+itab], rax
+        if r0 is None:
+            return None
+        r1 = _decode_rsp_store(data, off + r0[1], 3)  # mov [rsp+data], rbx
+        if r1 is None:
+            return None
+        return r0[0], r1[0], r0[1] + r1[1]
+
+    def _verify_itab_spill_store(sp_off: int, field_off: int) -> bool:
+        win_lo, win_hi = ma_off + 5, min(te, ma_off + 0x3C0)
+        if disasm.HAS_ICED_X86:
+            insns = list(disasm.decode_function(data, pe, (win_lo, win_hi)))
+            for i in range(len(insns) - 1):
+                _, ins0 = insns[i]
+                _, ins1 = insns[i + 1]
+                if (
+                    ins0.mnemonic == disasm.Mnemonic.MOV
+                    and ins0.op0_kind == disasm.OpKind.REGISTER
+                    and ins0.op1_kind == disasm.OpKind.MEMORY
+                    and ins0.memory_base == disasm.Register.RSP
+                    and ins0.memory_displacement == sp_off
+                    and ins1.mnemonic == disasm.Mnemonic.MOV
+                    and ins1.op0_kind == disasm.OpKind.MEMORY
+                    and ins1.memory_base == disasm.Register.RAX
+                    and ins1.memory_displacement == field_off
+                    and ins1.op1_kind == disasm.OpKind.REGISTER
+                    and ins1.op1_register == ins0.op0_register
+                ):
+                    return True
+            return False
+        # Pure-stdlib fallback: match `mov rcx/r11, [rsp+disp]` + `mov [rax+field_off], rcx/r11`
+        for mov_lo, mov_hi in (
+            (b"\x48\x8b\x8c\x24", b"\x48\x89\x48"),  # rcx
+            (b"\x4c\x8b\x9c\x24", b"\x4c\x89\x58"),  # r11
+            (b"\x48\x8b\x94\x24", b"\x48\x89\x50"),  # rdx
+        ):
+            pat = mov_lo + struct.pack("<I", sp_off) + mov_hi + bytes([field_off])
+            if data.find(pat, win_lo, win_hi) != -1:
+                return True
+        return False
+
+    # 2. Anchor on untouched `Border = lipgloss.Color("8")` directly between `Accent ("12")` and `UserFg ("4")`.
+    matches: list[tuple[tuple[int, int], tuple[int, int]]] = []
+    scan_lo = max(ts, ma_off - 0x380)
+    for b_call in find_calls_to(data, pe, (scan_lo, ma_off), lc_va):
+        b_start = None
+        for back in range(12, 18):
+            cand = b_call - back
+            if _match_stock_color_call(cand, b"8") == b_call + 5:
+                b_start = cand
+                break
+        if b_start is None:
+            continue
+        b_spill = _decode_spill_pair(b_call + 5)
+        if b_spill is None:
+            continue
+        u_start = b_call + 5 + b_spill[2]
+        u_end = _match_color_or_nil(u_start, b"4", ma_off)
+        if u_end is None:
+            continue
+        u_spill = _decode_spill_pair(u_end)
+        if u_spill is None:
+            continue
+
+        # Locate `Accent ("12")` call + spill pair ending right at `b_start`.
+        a_found: tuple[int, int, int] | None = None
+        for spill_len in (10, 13, 16):
+            a_end = b_start - spill_len
+            a_spill = _decode_spill_pair(a_end)
+            if a_spill is None or a_spill[2] != spill_len:
+                continue
+            for call_len in range(17, 25):
+                a_start = a_end - call_len
+                if _match_color_or_nil(a_start, b"12", a_end + 1) == a_end:
+                    a_found = (a_start, a_end, a_spill[0])
+                    break
+            if a_found is not None:
+                break
+        if a_found is None:
+            continue
+        a_start, a_end, a_itab_sp = a_found
+        u_itab_sp = u_spill[0]
+        if not _verify_itab_spill_store(a_itab_sp, scheme["Accent"]):
+            continue
+        if not _verify_itab_spill_store(u_itab_sp, scheme["UserFg"]):
+            continue
+        matches.append(((a_start, a_end - a_start), (u_start, u_end - u_start)))
+
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"types.init: expected 1 verified terminal Color('12')/Color('8')/Color('4') triad, found {len(matches)}"
+        )
+    return matches[0]
 
 
 def _mov_rcx_rsp_len(data: bytes | bytearray, end: int) -> int:
@@ -495,19 +689,33 @@ def _resolve_palette_and_typography_sites(
         raise RuntimeError(f"Unexpected non-palette value {data[bg_byte_off]} at bg_byte slot {hex(bg_byte_va)}")
     ext_color_type_va = _find_ext_color_type_va(data, pe, funcs)
 
-    # 12 & 13. types.init -> zero terminal Accent and UserFg via Border & AgentFg field offsets
-    pal_base, zero_end = _find_types_init_pal_base(data, pe, funcs)
-    s_hi = min(funcs["typesInit"][1], zero_end + 0x90)
-    border0 = find_unique_anchor(data, (zero_end, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["Border"]), "typesInit Border.ptr")
-    border1 = find_unique_anchor(data, (border0 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["Border"] + 8), "typesInit Border.len")
-    agent0 = find_unique_anchor(data, (border1 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["AgentFg"]), "typesInit AgentFg.ptr")
+    # 12 & 13. types.init -> zero terminal Accent (+0x20) and UserFg (+0x40)
+    pal_zero = _find_types_init_pal_base(data, pe, funcs)
+    if pal_zero is not None:
+        pal_base, zero_end = pal_zero
+        s_hi = min(funcs["typesInit"][1], zero_end + 0x90)
+        border0 = find_unique_anchor(data, (zero_end, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["Border"]), "typesInit Border.ptr")
+        border1 = find_unique_anchor(data, (border0 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["Border"] + 8), "typesInit Border.len")
+        agent0 = find_unique_anchor(data, (border1 + 8, s_hi), b"\x48\x89\x8c\x24" + struct.pack("<I", pal_base + scheme["AgentFg"]), "typesInit AgentFg.ptr")
 
-    border_load_start = border0 - _mov_rcx_rsp_len(data, border0)
-    s12_off = zero_end
-    s12_len = border_load_start - s12_off
-    if s12_len <= 0 or s12_len > 40:
-        raise RuntimeError(f"types.init Site 12 unexpected span {s12_len}B")
-    s12_patched = nops(s12_len)
+        border_load_start = border0 - _mov_rcx_rsp_len(data, border0)
+        s12_off = zero_end
+        s12_len = border_load_start - s12_off
+        if s12_len <= 0 or s12_len > 40:
+            raise RuntimeError(f"types.init Site 12 unexpected span {s12_len}B")
+        s12_patched = nops(s12_len)
+
+        agent_load_start = agent0 - _mov_rcx_rsp_len(data, agent0)
+        s13_off = border1 + 8
+        s13_len = agent_load_start - s13_off
+        if s13_len <= 0 or s13_len > 40:
+            raise RuntimeError(f"types.init Site 13 unexpected span {s13_len}B")
+        s13_patched = nops(s13_len)
+    else:
+        (s12_off, s12_len), (s13_off, s13_len) = _resolve_types_init_direct_mapassign(data, pe, funcs, scheme)
+        s12_patched = b"\x31\xc0\x31\xdb" + nops(s12_len - 4)  # xor eax, eax; xor ebx, ebx; nops
+        s13_patched = b"\x31\xc0\x31\xdb" + nops(s13_len - 4)
+
     sites.append(
         PatchSite(
             "palette-typography",
@@ -518,13 +726,6 @@ def _resolve_palette_and_typography_sites(
             s12_patched,
         )
     )
-
-    agent_load_start = agent0 - _mov_rcx_rsp_len(data, agent0)
-    s13_off = border1 + 8
-    s13_len = agent_load_start - s13_off
-    if s13_len <= 0 or s13_len > 40:
-        raise RuntimeError(f"types.init Site 13 unexpected span {s13_len}B")
-    s13_patched = nops(s13_len)
     sites.append(
         PatchSite(
             "palette-typography",
@@ -536,23 +737,40 @@ def _resolve_palette_and_typography_sites(
         )
     )
 
-    # 14. resolveStyles ("terminal" branch) -> Selection native Reverse (\x1b[7m)
+    # 14. resolveStyles ("terminal" / transparent-bg branch) -> Selection native Reverse (\x1b[7m)
     rs, re_ = funcs["resolveStyles"]
     style_set_va = _style_set_target_va(data, pe, funcs)
     term_hits = find_all(data, b"terminal", (rs, re_))
-    if len(term_hits) != 1:
-        raise RuntimeError(f"resolveStyles: expected 1 `terminal` constant, found {len(term_hits)}")
-    term_lo = term_hits[0]
-    term_ret = find_unique_anchor(data, (term_lo, min(re_, term_lo + 0xB00)), b"\xf3\x48\xa5\xc9\xc3", "resolveStyles terminal ret")
-    term_sets = find_calls_to(data, pe, (term_lo, term_ret), style_set_va)
-    if not term_sets:
-        raise RuntimeError("resolveStyles terminal: no Style.set calls found")
+    if len(term_hits) == 1:
+        term_lo = term_hits[0]
+        term_ret = find_unique_anchor(data, (term_lo, min(re_, term_lo + 0xB00)), b"\xf3\x48\xa5\xc9\xc3", "resolveStyles terminal ret")
+        term_sets = find_calls_to(data, pe, (term_lo, term_ret), style_set_va)
+        if not term_sets:
+            raise RuntimeError("resolveStyles terminal: no Style.set calls found")
+        s14_lo, s14_hi = term_sets[-1] + 5, min(term_ret, term_sets[-1] + 112)
+    elif len(term_hits) == 0:
+        # v1.5.29+: transparent-bg branch checks `pal.Bg == nil || pal.Bg == NoColor{}` instead of `"terminal"`,
+        # then builds `Color("4")`/`Color("15")` and stores directly into `[rbx + Styles.Selection]`.
+        sel_off = styles_fields["Selection"]
+        sel_leas = find_all(data, b"\x48\x8d\x93" + struct.pack("<I", sel_off), (rs, re_))
+        if len(sel_leas) != 1:
+            raise RuntimeError(
+                f"resolveStyles: expected 1 `lea rdx, [rbx+{hex(sel_off)}]` (Styles.Selection), found {len(sel_leas)}"
+            )
+        sel_lea = sel_leas[0]
+        term_lo = sel_lea
+        sel_sets = find_calls_to(data, pe, (max(rs, sel_lea - 0x100), sel_lea), style_set_va)
+        if not sel_sets:
+            raise RuntimeError("resolveStyles Selection: no Style.set call found before Styles.Selection store")
+        s14_lo, s14_hi = sel_sets[-1] + 5, min(sel_lea, sel_sets[-1] + 112)
+    else:
+        raise RuntimeError(f"resolveStyles: expected 0 or 1 `terminal` constant, found {len(term_hits)}")
     sites.append(
         _make_style_fold_site(
             data,
             pe,
-            term_sets[-1] + 5,
-            min(term_ret, term_sets[-1] + 112),
+            s14_lo,
+            s14_hi,
             "palette-typography",
             "render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)",
             0x08,
@@ -1024,25 +1242,54 @@ def _resolve_palette_and_typography_sites(
 
     # 31-33. ConversationModel 1-line sticky header height
     ph_s, ph_e = funcs["pinHeader"]
-    s31_hits = [
-        o
-        for o in range(ph_s, ph_e - 14)
-        if data[o : o + 4] == b"\x48\x8d\x4c\x0a"
-        and data[o + 4] in (0xFE, 0xFF)
-        and data[o + 5 : o + 13] == b"\x48\x85\xc9\xba\x00\x00\x00\x00"
-        and data[o + 13 : o + 17] == b"\x48\x0f\x4f\xd1"
-    ]
+    s31_hits: list[tuple[int, bytes]] = []
+    if disasm.HAS_ICED_X86:
+        insns = [(off, ins) for off, ins in disasm.decode_function(data, pe, (ph_s, ph_e)) if not disasm.is_nop_insn(ins)]
+        for i in range(len(insns) - 3):
+            o0, i0 = insns[i]
+            _, i1 = insns[i + 1]
+            _, i2 = insns[i + 2]
+            _, i3 = insns[i + 3]
+            if (
+                i0.mnemonic == disasm.Mnemonic.LEA
+                and len(i0) == 5
+                and i0.op0_kind == disasm.OpKind.REGISTER
+                and i0.op1_kind == disasm.OpKind.MEMORY
+                and i0.memory_base != disasm.Register.NONE
+                and i0.memory_index != disasm.Register.NONE
+                and data[o0 + 4] in (0xFE, 0xFF)
+                and i1.mnemonic == disasm.Mnemonic.TEST
+                and i1.op0_kind == disasm.OpKind.REGISTER
+                and i1.op1_kind == disasm.OpKind.REGISTER
+                and i1.op0_register == i0.op0_register
+                and i1.op1_register == i0.op0_register
+                and i2.mnemonic == disasm.Mnemonic.MOV
+                and disasm.is_imm_op(i2.op1_kind)
+                and int(i2.immediate(1)) == 0
+                and i3.mnemonic == disasm.Mnemonic.CMOVG
+                and i3.op1_kind == disasm.OpKind.REGISTER
+                and i3.op1_register == i0.op0_register
+            ):
+                s31_hits.append((o0, bytes(data[o0 : o0 + 4])))
+    else:
+        for lea_pfx, tail_pat in (
+            (b"\x48\x8d\x4c\x0a", b"\x48\x85\xc9\xba\x00\x00\x00\x00\x48\x0f\x4f\xd1"),
+            (b"\x48\x8d\x54\x16", b"\x48\x85\xd2\xbe\x00\x00\x00\x00\x48\x0f\x4f\xf2"),
+        ):
+            for o in range(ph_s, ph_e - 17):
+                if data[o : o + 4] == lea_pfx and data[o + 4] in (0xFE, 0xFF) and data[o + 5 : o + 17] == tail_pat:
+                    s31_hits.append((o, lea_pfx))
     if len(s31_hits) != 1:
         raise RuntimeError(f"pinHeader Site 31: expected 1 sticky height subtract, found {len(s31_hits)}")
-    s31_off = s31_hits[0]
+    s31_off, s31_pfx = s31_hits[0]
     sites.append(
         PatchSite(
             "palette-typography",
             "model.(*ConversationModel).pinHeader -> 1-line sticky header height",
             pe.off_to_va(s31_off),
             s31_off,
-            b"\x48\x8d\x4c\x0a\xfe",
-            b"\x48\x8d\x4c\x0a\xff",
+            s31_pfx + b"\xfe",
+            s31_pfx + b"\xff",
         )
     )
 
@@ -1092,18 +1339,29 @@ def _resolve_palette_and_typography_sites(
     stb_s, stb_e = funcs["SetTerminalBackground"]
     slot34_anchor = find_unique_anchor(data, (stb_s, stb_s + 0x60), b"\x88\x54\x24", "SetTerminalBackground term_bg slot")
     term_bg_slot = data[slot34_anchor + 3]
-    stb_tail_hits = [
-        o
-        for o in range(stb_e - 0x80, stb_e - 10)
-        if data[o + 10 : o + 12] == b"\x48\x89"
-        and (
-            (data[o : o + 4] == b"\x48\x89\xc8\xe8" and data[o + 8 : o + 10] == b"\xc9\xc3")
-            or (data[o : o + 5] == b"\x0f\xb6\x54\x24" + bytes([term_bg_slot]) and data[o + 5] == 0xE9)
-        )
-    ]
+    stb_tail_hits: list[tuple[int, int]] = []
+    for o in range(stb_e - 0x80, stb_e - 10):
+        for span in (10, 11, 12):
+            if o + span + 2 > stb_e or data[o + span : o + span + 2] != b"\x48\x89":
+                continue
+            pad = span - 10
+            is_stock = (
+                data[o : o + 3] == b"\x48\x89\xc8"
+                and data[o + 3 : o + 3 + pad] in (b"", b"\x90", b"\x66\x90", b"\x90\x90")
+                and data[o + 3 + pad] == 0xE8
+                and data[o + span - 2 : o + span] == b"\xc9\xc3"
+            )
+            is_patched = (
+                data[o : o + 5] == b"\x0f\xb6\x54\x24" + bytes([term_bg_slot])
+                and data[o + 5] == 0xE9
+                and data[o + 10 : o + span] == nops(pad)
+            )
+            if is_stock or is_patched:
+                stb_tail_hits.append((o, span))
+                break
     if len(stb_tail_hits) != 1:
         raise RuntimeError(f"SetTerminalBackground Site 34: expected 1 epilogue tail, found {len(stb_tail_hits)}")
-    s34a_off = stb_tail_hits[0]
+    s34a_off, s34a_span = stb_tail_hits[0]
     s34a_va = pe.off_to_va(s34a_off)
 
     layout = _gemini_fill(pe, funcs)[3]
@@ -1111,8 +1369,8 @@ def _resolve_palette_and_typography_sites(
     stb_leaf_va = pe.off_to_va(stb_leaf_off)
     rerender_va = pe.off_to_va(funcs["RerenderAll"][0])
 
-    s34a_patched = bytes([0x0F, 0xB6, 0x54, 0x24, term_bg_slot]) + encode_jmp_rel32(s34a_va + 5, stb_leaf_va)
-    assert len(s34a_patched) == 10
+    s34a_patched = bytes([0x0F, 0xB6, 0x54, 0x24, term_bg_slot]) + encode_jmp_rel32(s34a_va + 5, stb_leaf_va) + nops(s34a_span - 10)
+    assert len(s34a_patched) == s34a_span
     sites.append(
         PatchSite(
             "palette-typography",

@@ -18,6 +18,7 @@ WIN_EXTRA_SYMBOLS: dict[str, str] = {
     "BannerWithInfo": "google3/third_party/jetski/cli/render/render.BannerWithInfo",
     "collapseWhitespace": "google3/third_party/jetski/cli/render/render.collapseWhitespace",
     "glamourStyle": "google3/third_party/jetski/cli/render/render.glamourStyle",
+    "promptPinsLookupOrPin": "google3/third_party/jetski/cortex/customizations/customizations.(*PromptPins).lookupOrPin",
     "stringsReplace": "strings.Replace",
 }
 

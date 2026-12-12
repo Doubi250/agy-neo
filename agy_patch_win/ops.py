@@ -262,7 +262,30 @@ def set_context_window(value: str) -> None:
     print(f"Updated {AGY_NEO_CONF_TARGET}: {line}")
 
 
-def apply_patch(binary: pathlib.Path, sync_harness: bool = True, allow_degraded: bool = False) -> int:
+def _parse_excluded_groups(cli_excludes: list[str] | None = None) -> tuple[str, ...]:
+    """Combine `--exclude` flags and `AGY_NEO_EXCLUDE_GROUPS` env var (comma-separated)."""
+    items: list[str] = []
+    env_raw = os.environ.get("AGY_NEO_EXCLUDE_GROUPS", "")
+    for part in env_raw.split(","):
+        if part.strip():
+            items.append(part.strip())
+    for part in cli_excludes or ():
+        for sub in part.split(","):
+            if sub.strip():
+                items.append(sub.strip())
+    known = set(GROUP_SPEC_MAP)
+    unknown = sorted({g for g in items if g not in known})
+    if unknown:
+        raise RuntimeError(f"Unknown excluded group(s): {', '.join(unknown)}")
+    return tuple(dict.fromkeys(items))
+
+
+def apply_patch(
+    binary: pathlib.Path,
+    sync_harness: bool = True,
+    allow_degraded: bool = False,
+    excluded_groups: tuple[str, ...] = (),
+) -> int:
     """Apply configured patch groups from clean `.orig` backup onto `binary`."""
     if not binary.is_file():
         raise RuntimeError(f"Binary not found: {binary}")
@@ -275,7 +298,9 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True, allow_degraded:
         if not backup.is_file():
             raw = binary.read_bytes()
             # Validate clean stock binary before saving `.orig`
-            pre_sites, _, _ = resolve_patch_plan(raw, version, strict=True, allow_degraded=allow_degraded)
+            pre_sites, _, _ = resolve_patch_plan(
+                raw, version, strict=True, allow_degraded=allow_degraded, excluded_groups=excluded_groups
+            )
             non_stock = [s.name for s in pre_sites if site_state(raw, s) != "stock"]
             if non_stock:
                 raise RuntimeError(
@@ -291,7 +316,7 @@ def apply_patch(binary: pathlib.Path, sync_harness: bool = True, allow_degraded:
             raw = backup.read_bytes()
 
         sites, applied_groups, skipped = resolve_patch_plan(
-            raw, version, strict=True, allow_degraded=allow_degraded
+            raw, version, strict=True, allow_degraded=allow_degraded, excluded_groups=excluded_groups
         )
         buf = bytearray(raw)
         pe = parse_pe(buf)
@@ -377,7 +402,9 @@ def revert_patch(binary: pathlib.Path, backup: pathlib.Path | None = None) -> in
     return 0
 
 
-def print_status(binary: pathlib.Path, verbose: bool = False) -> int:
+def print_status(
+    binary: pathlib.Path, verbose: bool = False, excluded_groups: tuple[str, ...] = ()
+) -> int:
     """Inspect patch state across all groups."""
     if not binary.is_file():
         print(f"Binary not found: {binary}", file=sys.stderr)
@@ -386,11 +413,13 @@ def print_status(binary: pathlib.Path, verbose: bool = False) -> int:
     backup = backup_path_for(binary, version)
     data = binary.read_bytes()
     groups = resolve_site_groups(data, version, strict=False)
+    excluded = set(excluded_groups)
 
     total = 0
     patched_cnt = 0
     stock_cnt = 0
     unknown_cnt = 0
+    active_groups = 0
     errors: list[str] = []
 
     print(f"Binary : {binary} (v{version}, {len(data):,} bytes)")
@@ -398,6 +427,11 @@ def print_status(binary: pathlib.Path, verbose: bool = False) -> int:
 
     for name, res in groups.items():
         tier = GROUP_SPEC_MAP[name].tier if name in GROUP_SPEC_MAP else "core"
+        if name in excluded:
+            if verbose:
+                print(f"  [SKIP ] {name:18s} [{tier:8s}] excluded")
+            continue
+        active_groups += 1
         if isinstance(res, Exception):
             errors.append(f"{name} [{tier}]: {res}")
             if verbose:
@@ -429,7 +463,8 @@ def print_status(binary: pathlib.Path, verbose: bool = False) -> int:
         summary = "stock"
     else:
         summary = "mixed"
-    print(f"Status : {summary} ({patched_cnt}/{total} sites across {len(GROUP_SPECS)} groups; stock={stock_cnt}, unknown={unknown_cnt})")
+    excl_note = f"; excluded={len(excluded)}" if excluded else ""
+    print(f"Status : {summary} ({patched_cnt}/{total} sites across {active_groups} groups; stock={stock_cnt}, unknown={unknown_cnt}{excl_note})")
     return 0
 
 
@@ -444,6 +479,13 @@ def main(description: str | None = None) -> int:
     ap.add_argument("--set-window", metavar="SPEC", help="Set AUTO_COMPACT_WINDOW in agy-neo.conf (e.g. 512K, 800K, 80%%)")
     ap.add_argument("--no-sync", action="store_true", help="Skip syncing skills, hook, and agy-neo.conf on --apply")
     ap.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GROUP",
+        help="Exclude one or more patch groups (repeatable or comma-separated; also reads AGY_NEO_EXCLUDE_GROUPS)",
+    )
+    ap.add_argument(
         "--allow-degraded",
         action="store_true",
         help="Apply core groups even if cosmetic TUI groups fail to resolve",
@@ -456,9 +498,15 @@ def main(description: str | None = None) -> int:
         if not (args.status or args.apply or args.revert):
             return 0
 
+    excluded = _parse_excluded_groups(args.exclude)
     binary = args.binary or resolve_default_binary()
     if args.apply:
-        return apply_patch(binary, sync_harness=not args.no_sync, allow_degraded=args.allow_degraded)
+        return apply_patch(
+            binary,
+            sync_harness=not args.no_sync,
+            allow_degraded=args.allow_degraded,
+            excluded_groups=excluded,
+        )
     if args.revert:
         return revert_patch(binary, backup=args.backup)
-    return print_status(binary, verbose=args.verbose)
+    return print_status(binary, verbose=args.verbose, excluded_groups=excluded)

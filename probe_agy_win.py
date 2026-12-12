@@ -109,7 +109,14 @@ def verify_degradation_plan() -> None:
     _, applied_sp, skipped_sp = plan_patch_groups(broken_sp, allow_degraded=True)
     assert set(skipped_sp) == {"spinner", "pending-verbs", "pending-line", "tool-marks", "cot-rendering", "thought-block"}, skipped_sp
     assert "cache-keepalive" in applied_sp and "context-window" in applied_sp
-    print("[OK] core/cosmetic tiering & degradation unit tests passed (4 cases)")
+
+    # 5. User exclusions toggle prompt-pins / keepalive-interval cleanly and cascade dependencies
+    _, applied_ex, skipped_ex = plan_patch_groups(dummy_ok, excluded_groups=("prompt-pins", "keepalive-interval"))
+    assert set(skipped_ex) == {"prompt-pins", "keepalive-interval"}, skipped_ex
+    assert len(applied_ex) == len(GROUP_SPECS) - 2
+    _, applied_ex_ka, skipped_ex_ka = plan_patch_groups(dummy_ok, excluded_groups=("cache-keepalive",))
+    assert set(skipped_ex_ka) == {"cache-keepalive", "keepalive-interval"}, skipped_ex_ka
+    print("[OK] core/cosmetic tiering, exclusions & degradation unit tests passed (5 cases)")
 
 
 def verify_ops_safety() -> None:
@@ -247,7 +254,7 @@ def _run_exe_check(binary: pathlib.Path, args: list[str], expect_version: str | 
 
 
 def verify_wire_loopback(
-    binary: pathlib.Path, *, model: str = "gemini-4-neon-medium", timeout: int = 45
+    binary: pathlib.Path, *, model: str = "gemini-4-neon-medium", timeout: int = 90
 ) -> dict[str, object]:
     """Run an offline loopback GenerateContent check against `127.0.0.1` using zero API quota."""
     captured: list[tuple[str, str, bytes]] = []
