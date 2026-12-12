@@ -35,11 +35,13 @@ system-prompt bloat and reminders, and clean up the terminal UI.
   (`subagent-models` group).
 - Routes local gateway sessions (`agy --settings '{"modelProvider":"gemini"}'`, `AGY_LOCAL_GATEWAY=on`,
   and VS Code `--hub`) through `modelapiccpa` via `AGY_LLM_GATEWAY_*`, keeping `sessionId` account
-  affinity intact, listing `Gemini 4 Neon` (`Low`–`XHigh`), Carbon, Argon, and Hydrogen with native
+  affinity intact, listing Gemini 4 Neon and Hydrogen (`Low`–`XHigh`) and Carbon (`Low`–`High`) with native
   effort gauges and `thinkingLevel`, respecting rich `models.list` definitions in
   `~/.gemini/config/config.json` (see [`gateway_models.example.json`](./gateway_models.example.json)
-  for mixing Gemini 4 with 5-tier Codex/Devin GPT-6.2 Astra & Sol), and assigning background tiers
+  for Gemini 4 and GPT 6.3 Astra), and assigning background tiers
   (`flash_lite`, `flash`, `pro`) to Hydrogen High, Neon XHigh, and Carbon High.
+- Use `gpt-6.3-astra(high)` and `gpt-6.3-astra(xhigh)` in the gateway catalog. The CLI passes
+  these custom IDs through to CLIProxyAPI, which sets `reasoning.effort` without separate aliases.
 
 **Built-in prompt-cache keepalive and status line**
 - Activates `agy`'s native `modelapiccpa.(*keepAlives)` timer directly inside the Go binary for both
@@ -201,7 +203,7 @@ captured prompts, and caches stay out of the release ZIP.
 | [`templates/v1.5.30/`](./templates/v1.5.30/README.md) | System-prompt overrides, stock SHA-256 digests, and upgrade notes for `agy v1.5.30`. |
 | [`hub-wrapper.sh`](./hub-wrapper.sh) | Installed at `~/.local/bin/agy` (execs `~/.local/bin/agy-bin`): exports `agy-neo.conf` overrides and routes `AGY_LOCAL_GATEWAY=on` / `modelProvider: "gemini"` sessions across interactive and daemon callers with zero shell aliases. |
 | [`agy-neo.conf`](./agy-neo.conf), [`statusline.sh`](./statusline.sh), [`title.sh`](./title.sh) | Policy file (`~/.gemini/antigravity-cli/agy-neo.conf`), zero-fork `<app_data_dir>`-aware status line (`CacheKeepalive` & `AUTO_COMPACT_WINDOW`), and OSC 2 terminal title script (`<glyph> <dir> ⋅ <title>`). |
-| [`skills/`](./skills/), [`hooks/`](./hooks/), [`mcp_config.example.json`](./mcp_config.example.json), [`gateway_models.example.json`](./gateway_models.example.json) | Antigravity-only multimodal skills (`visual-inspect`, `audio-inspect`), `PreToolUse` `audio-read-guard` hook + script synced on `--apply`, sanitized `chrome-devtools-mcp` WebP screenshot config, and multi-model Gateway `models.list` reference (Gemini 4 + 5-tier Codex/Devin GPT-6.2). |
+| [`skills/`](./skills/), [`hooks/`](./hooks/), [`mcp_config.example.json`](./mcp_config.example.json), [`gateway_models.example.json`](./gateway_models.example.json) | Antigravity-only multimodal skills (`visual-inspect`, `audio-inspect`), `PreToolUse` `audio-read-guard` hook + script synced on `--apply`, sanitized `chrome-devtools-mcp` WebP screenshot config, and gateway model catalog for Gemini 4 and GPT 6.3 Astra. |
 | [`consult_gemini_mcp.py`](./consult_gemini_mcp.py) | MCP server delegating queries to a shared `agy acp` process. |
 | [`assets/`](./assets) | Hero SVG rendered from the patch's own spinner frames and palette. |
 | [`diagnostics/`](./diagnostics) | Standalone upstream protocol and cache-TTL probes kept for reference. |

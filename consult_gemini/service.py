@@ -17,10 +17,8 @@ from .usage_db import TurnUsage, get_max_gen_idx, read_turn_usage_since
 DEFAULT_AGY_BIN = os.environ.get("AGY_BIN", str(pathlib.Path.home() / ".local/bin/agy"))
 DEFAULT_GEMINI_DIR = pathlib.Path(os.environ.get("AGY_GEMINI_DIR", pathlib.Path.home() / ".gemini"))
 ACP_APP_DATA_SUBDIR = "antigravity-acp"
-# A consult asks Gemini 4 Carbon unless the caller asks for Flash, at high effort unless it
-# asks for medium. No other model or effort can be named through the tool.
+# Consults use the configured model at high or medium effort.
 DEFAULT_MODEL = os.environ.get("AGY_CONSULT_DEFAULT_MODEL", "gemini-4-carbon")
-FLASH_MODEL = os.environ.get("AGY_CONSULT_FLASH_MODEL", "gemini-3.8-flash")
 DEFAULT_EFFORT = "high"
 EFFORTS = ("medium", "high")
 EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh")
@@ -372,13 +370,12 @@ class ConsultService:
         client_id: str = "",
         cwd: str | None = None,
         session_id: str | None = None,
-        flash: bool = False,
         effort: str | None = None,
         allow_writes: bool = False,
         on_progress: Callable[[str], None] | None = None,
     ) -> ConsultResult:
         resolved_cwd = normalize_cwd(cwd)
-        resolved_model = normalize_model(FLASH_MODEL if flash else DEFAULT_MODEL)
+        resolved_model = normalize_model(DEFAULT_MODEL)
         resolved_effort = (effort or DEFAULT_EFFORT).strip().lower()
         if resolved_effort not in EFFORTS:
             raise ValueError(f"effort must be one of {', '.join(EFFORTS)}; got {effort!r}")

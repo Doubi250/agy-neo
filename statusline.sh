@@ -143,7 +143,6 @@ if (( IS_ORCH )); then
     *hydrogen*) _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-hydrogen-high" ;;
     *neon*)     _DEF_PLANNER="gemini-4-neon-high";   _DEF_EXECUTOR="gemini-4-neon-high" ;;
     *carbon*)   _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-carbon-high" ;;
-    *argon*)    _DEF_PLANNER="gemini-4-argon-high";  _DEF_EXECUTOR="gemini-4-argon-high" ;;
   esac
   [[ -z "$ORCH_PLANNER" ]] && ORCH_PLANNER="$_DEF_PLANNER"
   [[ -z "$ORCH_EXECUTOR" ]] && ORCH_EXECUTOR="$_DEF_EXECUTOR"
@@ -597,8 +596,7 @@ if [[ -r "$TRANSCRIPT_PATH" ]]; then
 fi
 
 # ─── 7. Atomic Block 2: Selected Model + Thinking Effort (Pastel Lavender) ────
-# Periodic-table shorthand for Gemini 4 families: Neon -> Ne, Carbon -> C, Argon -> Ar,
-# Hydrogen -> H, paired with low | med | high | xhigh (e.g. Ne-xhigh, C-med, Ar-high, H-xhigh).
+# Pair each Gemini 4 symbol with effort (e.g. Ne-xhigh, C-med, H-high).
 # Under Orchestrator, displays the active worker (planner or executor) prefixed with `✦`.
 _agy_format_model_label() {
   local m_id="${1:-}" m_disp="${2:-}" m_eff="${3:-}"
@@ -608,12 +606,8 @@ _agy_format_model_label() {
   case "$m_probe" in
     *neon*)                     m_abbr="Ne" ;;
     *carbon*)                   m_abbr="C" ;;
-    *argon*)                    m_abbr="Ar" ;;
     *hydrogen*)                 m_abbr="H" ;;
-    *devin*6?2*astra*)          m_abbr="dv:6.2-astra" ;;
-    *devin*6?2*sol*)            m_abbr="dv:6.2-sol" ;;
-    *6?2*astra*)                m_abbr="6.2-astra" ;;
-    *6?2*sol*)                  m_abbr="6.2-sol" ;;
+    *6?3*astra*)                m_abbr="6.3-astra" ;;
     *orchestrat*|*coordinator*) m_abbr="Orch" ;;
     *)
       local raw_m="${m_id:-${m_disp:-Model}}"
@@ -629,7 +623,10 @@ _agy_format_model_label() {
   esac
 
   local eff_raw="${m_eff:l}"
-  if [[ -z "$eff_raw" && "${m_disp:l}" =~ '\((max|xhigh|high|medium|med|low)\)' ]]; then
+  # An explicit CPA effort suffix takes precedence over the generic gateway budget.
+  if [[ "${m_id:l}" =~ '\((max|xhigh|high|medium|med|low)\)$' ]]; then
+    eff_raw="${match[1]}"
+  elif [[ -z "$eff_raw" && "${m_disp:l}" =~ '\((max|xhigh|high|medium|med|low)\)' ]]; then
     eff_raw="${match[1]}"
   elif [[ -z "$eff_raw" && "${m_id:l}" =~ '-(max|xhigh|high|medium|med|low)$' ]]; then
     eff_raw="${match[1]}"

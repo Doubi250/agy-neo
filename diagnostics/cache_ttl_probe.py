@@ -81,7 +81,7 @@ def call(model: str, key: str, session: str, text: str) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="gemini-4-argon")
+    ap.add_argument("--model", default="gemini-4-carbon")
     ap.add_argument("--pairs", type=int, default=2)
     ap.add_argument("--words", type=int, default=30000, help="~1.3 tokens per word")
     ap.add_argument("--touch-at", type=float, default=240)

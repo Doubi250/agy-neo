@@ -23,15 +23,6 @@
         "modelId": "gemini-4-carbon-high"
       },
       {
-        "modelId": "gemini-4-argon-low"
-      },
-      {
-        "modelId": "gemini-4-argon-medium"
-      },
-      {
-        "modelId": "gemini-4-argon-high"
-      },
-      {
         "modelId": "gemini-4-hydrogen-low"
       },
       {
@@ -44,14 +35,8 @@
         "modelId": "gemini-4-hydrogen-xhigh"
       },
       {
-        "modelId": "gemini-3.8-flash-medium"
-      },
-      {
-        "modelId": "gemini-3.8-flash-high"
-      },
-      {
-        "modelId": "gpt-6.2-astra-low",
-        "displayName": "GPT 6.2 Astra (Low)",
+        "modelId": "gpt-6.3-astra(high)",
+        "displayName": "GPT 6.3 Astra (High)",
         "provider": "openai",
         "maxTokens": 872000,
         "maxOutputTokens": 128000,
@@ -60,191 +45,11 @@
         "supportsImages": true
       },
       {
-        "modelId": "gpt-6.2-astra-medium",
-        "displayName": "GPT 6.2 Astra (Medium)",
+        "modelId": "gpt-6.3-astra(xhigh)",
+        "displayName": "GPT 6.3 Astra (XHigh)",
         "provider": "openai",
         "maxTokens": 872000,
         "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-astra-high",
-        "displayName": "GPT 6.2 Astra (High)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-astra-xhigh",
-        "displayName": "GPT 6.2 Astra (XHigh)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-astra-max",
-        "displayName": "GPT 6.2 Astra (Max)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-sol-low",
-        "displayName": "GPT 6.2 Sol (Low)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-sol-medium",
-        "displayName": "GPT 6.2 Sol (Medium)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-sol-high",
-        "displayName": "GPT 6.2 Sol (High)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-sol-xhigh",
-        "displayName": "GPT 6.2 Sol (XHigh)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "gpt-6.2-sol-max",
-        "displayName": "GPT 6.2 Sol (Max)",
-        "provider": "openai",
-        "maxTokens": 872000,
-        "maxOutputTokens": 128000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-astra-low",
-        "displayName": "Devin GPT 6.2 Astra (Low)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-astra-medium",
-        "displayName": "Devin GPT 6.2 Astra (Medium)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-astra-high",
-        "displayName": "Devin GPT 6.2 Astra (High)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-astra-xhigh",
-        "displayName": "Devin GPT 6.2 Astra (XHigh)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-astra-max",
-        "displayName": "Devin GPT 6.2 Astra (Max)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-sol-low",
-        "displayName": "Devin GPT 6.2 Sol (Low)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-sol-medium",
-        "displayName": "Devin GPT 6.2 Sol (Medium)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-sol-high",
-        "displayName": "Devin GPT 6.2 Sol (High)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-sol-xhigh",
-        "displayName": "Devin GPT 6.2 Sol (XHigh)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
-        "supportsThinking": true,
-        "supportsThoughtCirculation": true,
-        "supportsImages": true
-      },
-      {
-        "modelId": "devin/gpt-6-2-sol-max",
-        "displayName": "Devin GPT 6.2 Sol (Max)",
-        "provider": "openai",
-        "maxTokens": 1050000,
-        "maxOutputTokens": 64000,
         "supportsThinking": true,
         "supportsThoughtCirculation": true,
         "supportsImages": true

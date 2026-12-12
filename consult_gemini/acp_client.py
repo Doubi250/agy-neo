@@ -125,9 +125,7 @@ class AcpClient:
         env = dict(os.environ)
         # Disable background idle keepalive touches for headless MCP calls unless explicitly overridden.
         env.setdefault("AGY_CACHE_MAX_TOUCHES", "0")
-        # Route through the local CLIProxyAPI gateway (hub-wrapper.sh), not Cloud Code. The picker then
-        # offers AGY_LLM_GATEWAY_MODELS base IDs (gemini-4-carbon, gemini-4-argon, gemini-3.8-flash);
-        # AGY_ACP_GATEWAY=0 in the caller's environment restores Cloud Code.
+        # Use the wrapper's local gateway catalog. AGY_ACP_GATEWAY=0 restores Cloud Code.
         env.setdefault("AGY_ACP_GATEWAY", "1")
         argv = [
             self.agy_bin,

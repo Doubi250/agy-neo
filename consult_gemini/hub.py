@@ -76,6 +76,9 @@ class ConsultHubDaemon:
                 await send_event({"event": "closed"})
                 return
 
+            if req.get("flash"):
+                raise ValueError("The flash option has been retired. Omit it to use the default consultation model.")
+
             loop = asyncio.get_running_loop()
             progress_sends: set[asyncio.Task[None]] = set()
 
@@ -92,7 +95,6 @@ class ConsultHubDaemon:
                     client_id=str(req.get("client_id") or ""),
                     cwd=req.get("cwd"),
                     session_id=req.get("session_id"),
-                    flash=bool(req.get("flash", False)),
                     effort=req.get("effort"),
                     allow_writes=bool(req.get("allow_writes", False)),
                     on_progress=on_progress,

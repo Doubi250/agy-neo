@@ -54,14 +54,14 @@ use_local_gateway() {
   export AGY_LLM_GATEWAY_WIRE_PROTOCOL="${AGY_LLM_GATEWAY_WIRE_PROTOCOL:-genai}"
   # Respect rich models.list in ~/.gemini/config/config.json (which carries displayName,
   # maxTokens, maxOutputTokens, supportsThinking, and supportsThoughtCirculation for custom
-  # gateway models such as GPT/Devin) unless AGY_LLM_GATEWAY_MODELS is explicitly set.
+  # gateway models) unless AGY_LLM_GATEWAY_MODELS is explicitly set.
   if [[ -n "${AGY_LLM_GATEWAY_MODELS:-}" ]]; then
     export AGY_LLM_GATEWAY_MODELS
   else
     local jq_bin=""
     jq_bin="$(PATH="/usr/bin:/opt/homebrew/bin:/usr/local/bin:${PATH:-}" command -v jq 2>/dev/null || true)"
     if [[ -z "$jq_bin" ]] || ! "$jq_bin" -e '(.models.list | type == "array") and ([.models.list[] | select((.modelId // "") != "")] | length > 0)' "$HOME/.gemini/config/config.json" >/dev/null 2>&1; then
-      export AGY_LLM_GATEWAY_MODELS="gemini-4-neon-low,gemini-4-neon-medium,gemini-4-neon-high,gemini-4-neon-xhigh,gemini-4-carbon-low,gemini-4-carbon-medium,gemini-4-carbon-high,gemini-4-argon-low,gemini-4-argon-medium,gemini-4-argon-high,gemini-4-hydrogen-low,gemini-4-hydrogen-medium,gemini-4-hydrogen-high,gemini-4-hydrogen-xhigh,gemini-3.8-flash-medium,gemini-3.8-flash-high"
+      export AGY_LLM_GATEWAY_MODELS="gemini-4-neon-low,gemini-4-neon-medium,gemini-4-neon-high,gemini-4-neon-xhigh,gemini-4-carbon-low,gemini-4-carbon-medium,gemini-4-carbon-high,gemini-4-hydrogen-low,gemini-4-hydrogen-medium,gemini-4-hydrogen-high,gemini-4-hydrogen-xhigh"
     fi
   fi
   # Background tiers: titles and command safety checks (flash_lite), subagents (flash, pro).

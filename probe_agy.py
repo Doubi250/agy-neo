@@ -53,9 +53,8 @@ import prompt_templates
 DEFAULT_BINARY = Path.home() / ".local/bin/agy-bin"
 WIRE_MODELS = [
     *(f"gemini-4-neon-{e}" for e in ("low", "medium", "high", "xhigh")),
-    *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
     *(f"gemini-4-carbon-{e}" for e in ("low", "medium", "high")),
-    *(f"gemini-4-argon-{e}" for e in ("low", "medium", "high")),
+    *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
 ]
 COLS, ROWS = 110, 60  # tall enough that no probed screen scrolls its first rows away
 THOUGHTS = (
