@@ -253,7 +253,8 @@
   "de8151f0e331e787"
  ],
  "render.(*markdownCache).render -> verify light/dark polarity before caching markdown": [
-  "6e97149b0446a430"
+  "6e97149b0446a430",
+  "cfa0af6c45ced986"
  ],
  "render.HighlightCode -> adaptive `light` (`github`) code preview on light terminals": [
   "c9ecc984c52e940d"
@@ -338,7 +339,8 @@
   "158c93c1f94e4f79"
  ],
  "render.newMarkdownInputs -> include light/dark polarity in markdownCache key": [
-  "4dce6c49e80c62cc"
+  "4dce6c49e80c62cc",
+  "0247325e45820b1d"
  ],
  "render.renderCommandOutput -> `⎿` elbow in the reply's faint style, not the user bar's": [
   "1dc6ae0587d35053"
@@ -356,10 +358,12 @@
   "b66df6e29b5c71e7"
  ],
  "render.renderUserPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth)": [
-  "a458fb277cca6c40"
+  "a458fb277cca6c40",
+  "41800ec80e30f017"
  ],
  "render.renderUserPrompt -> omit `───` horizontal rule above user prompt": [
-  "d1472ffc11ccfbcb"
+  "d1472ffc11ccfbcb",
+  "1822be489bb36d69"
  ],
  "render.resolveStyles -> PromptChevron (`>` in input box) native Faint (\\x1b[2m)": [
   "883e32a493012602"

@@ -751,61 +751,157 @@ def _resolve_palette_and_typography_sites(
         s21_orig = None
 
     # 22, 24, 25. render.renderUserPrompt
-    rup_start, rup_end = funcs["renderUserPrompt"]
-    s24_off = find_unique_anchor(
-        data,
-        funcs["renderUserPrompt"],
-        bytes.fromhex("430800d1e38301f9"),
-        "Site 24 (renderUserPrompt rule block)",
-    )
-    s24_va = VM_BASE + s24_off
-    s24_orig = bytes(data[s24_off : s24_off + 72])
-    rup_styles_off = _go_frame(data, funcs["renderUserPrompt"]) + 8
-    w_slice, w_rule_ptr, w_rule_len = (
-        struct.unpack_from("<I", data, s24_off + 0x5C)[0],
-        struct.unpack_from("<I", data, s24_off + 0x6C)[0],
-        struct.unpack_from("<I", data, s24_off + 0x70)[0],
-    )
-    if (
-        w_slice & 0xFFC003FF != 0x910003E0
-        or w_rule_ptr & 0xFFC003FF != 0xF90003E0
-        or w_rule_len & 0xFFC003FF != 0xF90003E1
-    ):
-        raise RuntimeError("renderUserPrompt: rule slice or string spill slots moved")
-    rup_slice_slot = (w_slice >> 10) & 0xFFF
-    rup_rule_ptr_slot = ((w_rule_ptr >> 10) & 0xFFF) * 8
-    rup_rule_len_slot = ((w_rule_len >> 10) & 0xFFF) * 8
+    rup_bounds = funcs["renderUserPrompt"]
+    rup_start, rup_end = rup_bounds
+    rup_styles_off = _go_frame(data, rup_bounds) + 8
     ldrb_w5_x4 = struct.pack("<I", 0x39400085 | (bg_byte_imm12 << 10))
     strb_w5_x4 = struct.pack("<I", 0x39000085 | (bg_byte_imm12 << 10))
-    add_x4_styles = struct.pack("<I", 0x910003E4 | (rup_styles_off << 10))
-    zero_rule_slots = struct.pack(
-        "<III",
-        _str_sp(31, rup_slice_slot),
-        _str_sp(31, rup_rule_ptr_slot),
-        _str_sp(31, rup_rule_len_slot),
-    )
-    s24_patched = (
-        encode_adrp(s24_va, bg_byte_va, 4)
-        + ldrb_w5_x4
-        + bytes.fromhex("bf000071a61d8052c500851a")
-        + strb_w5_x4
-        + add_x4_styles
-        + bytes.fromhex("050085d2850000f9823c00f9")
-        + zero_rule_slots
-        + bytes.fromhex("10000014")
-        + bytes.fromhex("1b5b326d3e201b5b32326d000a0a0a00")
-    )
+    s24_literals = bytes.fromhex("1b5b326d3e201b5b32326d000a0a0a00")
+
+    def _decode_sp_mem(off: int, *, store: bool) -> tuple[int, int, int] | None:
+        base_sp = 0xF90003E0 if store else 0xF94003E0
+        base_x27 = 0xF9000360 if store else 0xF9400360
+        w0 = word(off)
+        if w0 & 0xFFC003E0 == base_sp:
+            return 4, w0 & 0x1F, ((w0 >> 10) & 0xFFF) * 8
+        if w0 & 0xFFC003FF == 0x914003FB and off + 4 < rup_end:
+            w1 = word(off + 4)
+            if w1 & 0xFFC003E0 == base_x27:
+                return 8, w1 & 0x1F, (((w0 >> 10) & 0xFFF) << 12) + ((w1 >> 10) & 0xFFF) * 8
+        return None
+
+    legacy_anchor = bytes.fromhex("430800d1e38301f9")
+    if data.find(legacy_anchor, rup_start, rup_end) != -1:
+        s24_off = find_unique_anchor(
+            data,
+            rup_bounds,
+            legacy_anchor,
+            "Site 24 (renderUserPrompt rule block)",
+        )
+        s24_va = VM_BASE + s24_off
+        s24_orig = bytes(data[s24_off : s24_off + 72])
+        w_slice, w_rule_ptr, w_rule_len = (
+            struct.unpack_from("<I", data, s24_off + 0x5C)[0],
+            struct.unpack_from("<I", data, s24_off + 0x6C)[0],
+            struct.unpack_from("<I", data, s24_off + 0x70)[0],
+        )
+        if (
+            w_slice & 0xFFC003FF != 0x910003E0
+            or w_rule_ptr & 0xFFC003FF != 0xF90003E0
+            or w_rule_len & 0xFFC003FF != 0xF90003E1
+        ):
+            raise RuntimeError("renderUserPrompt: rule slice or string spill slots moved")
+        rup_slice_slot = (w_slice >> 10) & 0xFFF
+        rup_rule_ptr_slot = ((w_rule_ptr >> 10) & 0xFFF) * 8
+        rup_rule_len_slot = ((w_rule_len >> 10) & 0xFFF) * 8
+        add_x4_styles = struct.pack("<I", 0x910003E4 | (rup_styles_off << 10))
+        zero_rule_slots = struct.pack(
+            "<III",
+            _str_sp(31, rup_slice_slot),
+            _str_sp(31, rup_rule_ptr_slot),
+            _str_sp(31, rup_rule_len_slot),
+        )
+        s24_patched = (
+            encode_adrp(s24_va, bg_byte_va, 4)
+            + ldrb_w5_x4
+            + bytes.fromhex("bf000071a61d8052c500851a")
+            + strb_w5_x4
+            + add_x4_styles
+            + bytes.fromhex("050085d2850000f9823c00f9")
+            + zero_rule_slots
+            + bytes.fromhex("10000014")
+            + s24_literals
+        )
+    else:
+        # v1.5.32+: upstream extracted `render.userPromptSeparator(termWidth, styles)` so the
+        # 72B call block (whole-Styles copy + bl + rule.ptr/len stores) sits right before the
+        # `termWidth <= 2` test, and `styles` sits past 0x11000 (needs 2-insn sp add).
+        if "userPromptSeparator" not in funcs:
+            raise RuntimeError("Site 24 (renderUserPrompt): missing render.userPromptSeparator symbol")
+        cmp_hits = [
+            (o, branch_target(word(o + dec[0] + 4), o + dec[0] + 4))
+            for o in range(rup_start + 72, rup_end - 16, 4)
+            if (dec := _decode_sp_mem(o, store=False)) is not None
+            and word(o + dec[0]) == (0xF100081F | (dec[1] << 5))  # cmp xR, #2
+            and (word(o + dec[0] + 4) & 0xFF00001F) == 0x5400000D  # b.le fast_exit
+        ]
+        if len(cmp_hits) != 1 or cmp_hits[0][1] is None:
+            raise RuntimeError(f"Site 24 (renderUserPrompt): expected 1 `termWidth <= 2` check, found {len(cmp_hits)}")
+        s24_end, fast_exit = cmp_hits[0]
+        s24_off = s24_end - 72
+        s24_va = VM_BASE + s24_off
+        s24_orig = bytes(data[s24_off : s24_off + 72])
+
+        # Recover slice & rule spill slots from the untouched `termWidth <= 2` fast exit so
+        # both stock and already-patched binaries resolve identically.
+        slice_dec = _decode_x27_sp_add(data, fast_exit)
+        if slice_dec is None or word(fast_exit + slice_dec[0]) != 0xA9007F7F:
+            raise RuntimeError("renderUserPrompt: unexpected [1]string slice init in termWidth <= 2 path")
+        rup_slice_slot = slice_dec[1]
+        cat3_calls = [
+            c for c in _calls_to(data, (fast_exit, min(rup_end, fast_exit + 0x100)), funcs["concatstring3"][0])
+            if word(c + 4) == 0xA97FFBFD  # ldp x29, x30, [sp, #-0x8]
+        ]
+        if len(cat3_calls) != 1:
+            raise RuntimeError(f"renderUserPrompt: expected 1 concatstring3 in termWidth <= 2 path, found {len(cat3_calls)}")
+        fast_cat3 = cat3_calls[0]
+        ptr_dec = _decode_sp_mem(fast_cat3 - 8, store=False)
+        len_dec = _decode_sp_mem(fast_cat3 - 40, store=False)
+        if ptr_dec is None or ptr_dec[:2] != (8, 1) or len_dec is None or len_dec[:2] != (8, 2):
+            raise RuntimeError("renderUserPrompt: rule.ptr / rule.len loads moved in termWidth <= 2 path")
+        rup_rule_ptr_slot, rup_rule_len_slot = ptr_dec[2], len_dec[2]
+        ptr_delta = rup_styles_off - rup_rule_ptr_slot
+        len_delta = rup_styles_off - rup_rule_len_slot
+        if not (1 <= ptr_delta <= 256 and 1 <= len_delta <= 256):
+            raise RuntimeError(
+                f"renderUserPrompt: rule spill deltas ({hex(ptr_delta)}, {hex(len_delta)}) outside STUR range"
+            )
+        if rup_styles_off <= 0xFFF:
+            raise RuntimeError(f"renderUserPrompt: unexpected small frame styles offset {hex(rup_styles_off)}")
+        zero_rule_slots = struct.pack(
+            "<II",
+            0xF8000000 | (((-ptr_delta) & 0x1FF) << 12) | (4 << 5) | 31,  # stur xzr, [x4, #-ptr_delta]
+            0xF8000000 | (((-len_delta) & 0x1FF) << 12) | (4 << 5) | 31,  # stur xzr, [x4, #-len_delta]
+        )
+        s24_patched = (
+            encode_adrp(s24_va, bg_byte_va, 4)
+            + ldrb_w5_x4
+            + bytes.fromhex("bf000071a61d8052c500851a")
+            + strb_w5_x4
+            + _encode_sp_add(8, 4, rup_styles_off)
+            + bytes.fromhex("050085d2850000f9823c00f9")
+            + zero_rule_slots
+            + encode_b(s24_va + 52, s24_va + 72)
+            + s24_literals
+        )
+        if s24_orig != s24_patched:
+            copy_styles = _copy_styles_insn(data, funcs["resolveStyles"])
+            if not (
+                word(s24_off) == 0x910023E1  # add x1, sp, #8
+                and _decode_sp_add(data, s24_off + 4) == (8, 3, rup_styles_off)
+                and word(s24_off + 12) == copy_styles
+                and word(s24_off + 48) == 0xAA0203E0  # mov x0, x2 (proves x2 is live termWidth)
+                and branch_target(word(s24_off + 52), s24_off + 52) == funcs["userPromptSeparator"][0]
+                and _decode_sp_mem(s24_off + 56, store=True) == (8, 0, rup_rule_ptr_slot)
+                and _decode_sp_mem(s24_off + 64, store=True) == (8, 1, rup_rule_len_slot)
+            ):
+                raise RuntimeError("Site 24 (renderUserPrompt): unexpected userPromptSeparator call block")
+            assert_unreachable(data, rup_bounds, (s24_off + 4, s24_off + 72), "Site 24 (renderUserPrompt rule block)")
+
     if s24_orig == s24_patched:
         s24_orig = None
     chev_va = s24_va + 56
     nl3_va = s24_va + 68
 
-    add_x27_slice = 0x910003FB | (rup_slice_slot << 10)
     s22_pat_at = lambda off: encode_adr(VM_BASE + off, chev_va, 1) + bytes.fromhex("1f2003d5620180d2")
     s22_matches = [
         o
-        for o in range(rup_start + 12, rup_end - 24, 4)
-        if struct.unpack_from("<III", data, o - 12) == (add_x27_slice, 0xA9007F7F, 0xAA1F03E0)
+        for o in range(rup_start + 16, rup_end - 24, 4)
+        if struct.unpack_from("<II", data, o - 8) == (0xA9007F7F, 0xAA1F03E0)
+        and (
+            _decode_x27_sp_add(data, o - 12) == (4, rup_slice_slot)
+            or _decode_x27_sp_add(data, o - 16) == (8, rup_slice_slot)
+        )
         and struct.unpack_from("<I", data, o + 12)[0] & 0xFFE0FFFF == 0xAA0003E3
         and branch_target(struct.unpack_from("<I", data, o + 20)[0], o + 20) == funcs["concatstring2"][0]
         and (
@@ -823,13 +919,29 @@ def _resolve_palette_and_typography_sites(
     s22_patched = s22_pat_at(s22_off)
     s22_orig = _recoverable(data, s22_off, s22_patched)
 
-    joins = _calls_to(data, funcs["renderUserPrompt"], funcs["stringsJoin"][0])
-    if len(joins) != 1 or struct.unpack_from("<I", data, joins[0] + 4 + 0x24)[0] != 0xA97FFBFD:
+    joins = _calls_to(data, rup_bounds, funcs["stringsJoin"][0])
+    if len(joins) != 1:
         raise RuntimeError("renderUserPrompt: expected one strings.Join before the final rule concat")
     s25_off = joins[0] + 4
     s25_va = VM_BASE + s25_off
-    s25_orig = struct.pack("<I", _ldr_sp(2, rup_rule_len_slot))
-    s25_patched = bytes.fromhex("09000014")
+    if word(s25_off + 0x24) == 0xA97FFBFD:
+        epi_off = s25_off + 0x24
+        s25_orig = struct.pack("<I", _ldr_sp(2, rup_rule_len_slot))
+    elif (
+        s25_off + 0x30 <= rup_end
+        and word(s25_off + 0x2C) == 0xA97FFBFD
+        and branch_target(word(s25_off + 0x28), s25_off + 0x28) == funcs["concatstring3"][0]
+        and (word(s25_off + 4) & 0xFFC003FF) == 0xF9400362
+    ):
+        epi_off = s25_off + 0x2C
+        lo = ((word(s25_off + 4) >> 10) & 0xFFF) * 8
+        hi = rup_rule_len_slot - lo
+        if hi < 0 or (hi & 0xFFF) != 0 or (hi >> 12) > 0xFFF:
+            raise RuntimeError(f"renderUserPrompt: cannot reconstruct rule.len load split for {hex(rup_rule_len_slot)}")
+        s25_orig = struct.pack("<I", 0x914003FB | ((hi >> 12) << 10))
+    else:
+        raise RuntimeError("renderUserPrompt: expected epilogue after final rule concat")
+    s25_patched = encode_b(s25_va, VM_BASE + epi_off)
 
     # 26-29. render.StickyPrompt & ConversationModel
     sp_start, sp_end = funcs["StickyPrompt"]
@@ -1412,43 +1524,71 @@ def _resolve_code_theme_sites(
     s58d_off = hc_calls[0]
     s58d_va = VM_BASE + s58d_off
 
-    # 58e. render.newMarkdownInputs -> `ldr x9, [x9]`
+    # 58e. render.newMarkdownInputs -> `ldr xR, [xR]` (x9 through v1.5.31, x10 in v1.5.32+)
     nmi_bounds = funcs["newMarkdownInputs"]
-    nmi_hits = [
-        o
-        for o in range(nmi_bounds[0] + 16, nmi_bounds[1] - 12, 4)
-        if word(o - 16) == 0xC8DFFD29
-        and word(o - 12) == 0xB5000069
-        and (word(o - 8) & 0x9F00001F) == 0x90000009
-        and (word(o - 4) & 0xFFC003FF) == 0x91000129
-        and (word(o) == 0xF9400129 or branch_target(word(o), o) == mk_leaf_off)
-        and (word(o + 4) & 0xFFC003FF) == 0xF90003E9
-        and word(o + 8) == 0xD503201F
-        and (word(o + 12) & 0x9F00001F) == 0x9000000A
-    ]
+    nmi_hits: list[tuple[int, int, int, int]] = []  # (off, reg, scratch, ldr_word)
+    for o in range(nmi_bounds[0] + 16, nmi_bounds[1] - 12, 4):
+        w_ldar = word(o - 16)
+        if (w_ldar & 0xFFFFFC00) != 0xC8DFFC00:
+            continue
+        r = w_ldar & 0x1F
+        if r != ((w_ldar >> 5) & 0x1F) or not (1 <= r <= 15):
+            continue
+        ldr_r = 0xF9400000 | (r << 5) | r
+        w_adrp_next = word(o + 12)
+        s = w_adrp_next & 0x1F
+        if (
+            word(o - 12) == (0xB5000060 | r)
+            and (word(o - 8) & 0x9F00001F) == (0x90000000 | r)
+            and (word(o - 4) & 0xFFC003FF) == (0x91000000 | (r << 5) | r)
+            and (word(o) == ldr_r or branch_target(word(o), o) == mk_leaf_off)
+            and (word(o + 4) & 0xFFC003FF) == (0xF90003E0 | r)
+            and word(o + 8) == 0xD503201F
+            and (w_adrp_next & 0x9F000000) == 0x90000000
+            and 1 <= s <= 15
+            and s != r
+        ):
+            nmi_hits.append((o, r, s, ldr_r))
     if len(nmi_hits) != 1:
         raise RuntimeError(f"render.newMarkdownInputs: expected 1 themeGen load, found {len(nmi_hits)}")
-    s58e_off = nmi_hits[0]
+    s58e_off, nmi_reg, nmi_scratch, nmi_ldr = nmi_hits[0]
     s58e_va = VM_BASE + s58e_off
 
-    # 58f. render.(*markdownCache).render -> `ldr x14, [x14]`
+    # 58f. render.(*markdownCache).render -> `ldr xR, [xR]` (x14 through v1.5.31, x15 in v1.5.32+)
     mcr_bounds = funcs["markdownCacheRender"]
-    mcr_hits = [
-        o
-        for o in range(mcr_bounds[0] + 20, mcr_bounds[1] - 8, 4)
-        if word(o - 20) == 0xC8DFFDCE
-        and word(o - 16) == 0xB500006E
-        and (word(o - 12) & 0x9F00001F) == 0x9000000E
-        and (word(o - 8) & 0xFFC003FF) == 0x910001CE
-        and (word(o - 4) & 0xFFC003FF) == 0xF94003EF
-        and (word(o) == 0xF94001CE or branch_target(word(o), o) == mc_leaf_off)
-        and word(o + 4) == 0xEB0F01DF
-        and (word(o + 8) & 0xFF00001F) == 0x54000001
-    ]
+    mcr_hits: list[tuple[int, int, int, int]] = []  # (off, reg, cmp_reg, ldr_word)
+    for o in range(mcr_bounds[0] + 36, mcr_bounds[1] - 8, 4):
+        w_ldar = word(o - 20)
+        if (w_ldar & 0xFFFFFC00) != 0xC8DFFC00:
+            continue
+        r = w_ldar & 0x1F
+        if r != ((w_ldar >> 5) & 0x1F) or not (4 <= r <= 17):
+            continue
+        w_cmp_ldr = word(o - 4)
+        if (w_cmp_ldr & 0xFFC003E0) != 0xF94003E0:
+            continue
+        cmp_reg = w_cmp_ldr & 0x1F
+        if not (4 <= cmp_reg <= 17) or cmp_reg == r:
+            continue
+        ldr_r = 0xF9400000 | (r << 5) | r
+        if (
+            (word(o - 36) & 0xFFFFFC1F) == 0xD63F0000  # blr xFn -> x4..x15 caller-saved
+            and (word(o - 32) & 0xFF00001F) == 0xB5000002  # cbnz x2, ...
+            and (word(o - 28) & 0x9F00001F) == (0x90000000 | r)
+            and (word(o - 24) & 0xFFC003FF) == (0x91000000 | (r << 5) | r)
+            and word(o - 16) == (0xB5000060 | r)
+            and (word(o - 12) & 0x9F00001F) == (0x90000000 | r)
+            and (word(o - 8) & 0xFFC003FF) == (0x91000000 | (r << 5) | r)
+            and (word(o) == ldr_r or branch_target(word(o), o) == mc_leaf_off)
+            and word(o + 4) == (0xEB00001F | (cmp_reg << 16) | (r << 5))
+            and (word(o + 8) & 0xFF00001F) == 0x54000001
+        ):
+            mcr_hits.append((o, r, cmp_reg, ldr_r))
     if len(mcr_hits) != 1:
         raise RuntimeError(f"markdownCache.render: expected 1 themeGen check load, found {len(mcr_hits)}")
-    s58f_off = mcr_hits[0]
+    s58f_off, mcr_reg, mcr_cmp_reg, mcr_ldr = mcr_hits[0]
     s58f_va = VM_BASE + s58f_off
+    mc_scratch = next(reg for reg in (12, 11, 10, 9, 8) if reg not in (mcr_reg, mcr_cmp_reg))
 
     bne = lambda insns: 0x54000001 | ((insns & 0x7FFFF) << 5)
     ldrb = lambda rt, rn, imm12: 0x39400000 | (imm12 << 10) | (rn << 5) | rt
@@ -1495,25 +1635,25 @@ def _resolve_code_theme_sites(
     )
 
     mk_leaf = (
-        pack(0xF9400129)
-        + encode_adrp(mk_leaf_va + 4, bg_byte_va, 10)
+        pack(nmi_ldr)
+        + encode_adrp(mk_leaf_va + 4, bg_byte_va, nmi_scratch)
         + pack(
-            ldrb(10, 10, bg_imm12),
-            0x7103F95F,
-            0x9A9F17EA,
-            0xCA0AFD29,
+            ldrb(nmi_scratch, nmi_scratch, bg_imm12),
+            0x7103F81F | (nmi_scratch << 5),
+            0x9A9F17E0 | nmi_scratch,
+            0xCA00FC00 | (nmi_scratch << 16) | (nmi_reg << 5) | nmi_reg,
         )
         + encode_b(mk_leaf_va + 24, s58e_va + 4)
     )
 
     mc_leaf = (
-        pack(0xF94001CE)
-        + encode_adrp(mc_leaf_va + 4, bg_byte_va, 12)
+        pack(mcr_ldr)
+        + encode_adrp(mc_leaf_va + 4, bg_byte_va, mc_scratch)
         + pack(
-            ldrb(12, 12, bg_imm12),
-            0x7103F99F,
-            0x9A9F17EC,
-            0xCA0CFDCE,
+            ldrb(mc_scratch, mc_scratch, bg_imm12),
+            0x7103F81F | (mc_scratch << 5),
+            0x9A9F17E0 | mc_scratch,
+            0xCA00FC00 | (mc_scratch << 16) | (mcr_reg << 5) | mcr_reg,
         )
         + encode_b(mc_leaf_va + 24, s58f_va + 4)
     )
@@ -1553,7 +1693,7 @@ def _resolve_code_theme_sites(
             "render.newMarkdownInputs -> include light/dark polarity in markdownCache key",
             s58e_va,
             s58e_off,
-            pack(0xF9400129),
+            pack(nmi_ldr),
             encode_b(s58e_va, mk_leaf_va),
         ),
         PatchSite(
@@ -1561,7 +1701,7 @@ def _resolve_code_theme_sites(
             "render.(*markdownCache).render -> verify light/dark polarity before caching markdown",
             s58f_va,
             s58f_off,
-            pack(0xF94001CE),
+            pack(mcr_ldr),
             encode_b(s58f_va, mc_leaf_va),
         ),
     )
