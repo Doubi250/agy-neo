@@ -5,7 +5,7 @@ on:
     branches: [main]
   workflow_dispatch:
   schedule:
-    - cron: '30 */12 * * *'
+    - cron: '52 2,14 * * *'
 
 jobs:
   verify-win64:

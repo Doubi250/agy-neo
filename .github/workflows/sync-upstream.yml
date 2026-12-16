@@ -9,7 +9,7 @@ on:
         required: false
         default: false
   schedule:
-    - cron: '15 */12 * * *'
+    - cron: '37 2,14 * * *'
 
 permissions:
   contents: write
@@ -212,10 +212,17 @@ jobs:
           if (-not $merged) {
             git push origin HEAD:main 2>&1 | Out-String
             if ($LASTEXITCODE -eq 0) {
+              $merged = $true
               git push origin --delete auto/sync-upstream 2>$null | Out-Null
               Write-Host "::notice::Merged verified upstream sync directly to main (PR auto-merge unavailable under current Actions settings)."
             } else {
               Write-Warning "PR #$prNum could not be auto-merged and direct push to main was rejected; keeping branch auto/sync-upstream."
+            }
+          }
+          if ($merged) {
+            $openIssue = (gh issue list -R $repoFlag --label upstream-sync --state open --json number --jq '.[0].number' 2>$null | Out-String).Trim()
+            if ($openIssue) {
+              gh issue close $openIssue -R $repoFlag --comment "Resolved automatically by clean upstream sync to ``main``." 2>$null | Out-Null
             }
           }
 
@@ -229,7 +236,10 @@ jobs:
             Get-Content "$env:RUNNER_TEMP\sync-report.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
           $repoFlag = '${{ github.repository }}'
-          $hasIssues = (gh repo view -R $repoFlag --json hasIssuesEnabled --jq '.hasIssuesEnabled' 2>$null | Out-String).Trim()
+          $hasIssues = (gh repo view $repoFlag --json hasIssuesEnabled --jq '.hasIssuesEnabled' | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to inspect repository Issues setting for $repoFlag"
+          }
           if ($hasIssues -ne 'true') {
             Write-Host "::warning::Manual x64 adaptation required (repository Issues are disabled; see Job Summary for full report)."
             exit 0

@@ -18,6 +18,8 @@ import time
 import unittest.mock
 import uuid
 
+from agy_patch_win import disasm
+from agy_patch_win.caves import FUNC_FLAG_CAVE, FUNC_FLAG_OFFSET, pclntab_func_flag_offset
 from agy_patch_win.ops import (
     _atomic_replace_binary,
     _binary_lock,
@@ -29,7 +31,7 @@ from agy_patch_win.ops import (
     site_state,
 )
 from agy_patch_win.paths import backup_path_for
-from agy_patch_win.pe import parse_pe, sha256_file
+from agy_patch_win.pe import GOPCLN_MAGIC_120, PEInfo, PESection, parse_pe, sha256_file
 from agy_patch_win.registry import (
     GROUP_SPECS,
     GroupSpec,
@@ -254,6 +256,109 @@ def verify_upstream_alias_inheritance() -> None:
     print("[OK] upstream symbol-alias inheritance unit tests passed (3 cases)")
 
 
+def verify_cave_pclntab_guards() -> None:
+    """Run hermetic unit tests for `pclntab_func_flag_offset` runtime ABI guards (iced-x86 & stdlib fallback)."""
+    import struct
+
+    text_va = 0x140001000
+    rdata_va = 0x140010000
+    text_raw = 0x400
+    rdata_raw = 0x1400
+    buf = bytearray(0x2000)
+
+    # Synthesize runtime.isAsyncSafePoint & runtime.(*unwinder).resolveInternal guard snippets in `.text`
+    asp_off = text_raw + 0x10
+    asp_code = bytes.fromhex("0fb67a2940f6c7040f8510000000c3")
+    buf[asp_off : asp_off + len(asp_code)] = asp_code
+    asp_bounds = (asp_off, asp_off + len(asp_code))
+
+    unw_off = text_raw + 0x40
+    unw_code = bytes.fromhex("440fb64a2941f6c101740866440fd67820eb0441f6c102c3")
+    buf[unw_off : unw_off + len(unw_code)] = unw_code
+    unw_bounds = (unw_off, unw_off + len(unw_code))
+
+    func_off = text_raw + 0x100
+    func_rel = func_off - text_raw
+
+    # Synthesize minimal Go 1.20+ pclntab in `.rdata`
+    pcln_off = rdata_raw + 0x40
+    functab_rel = 0x80
+    functab_off = pcln_off + functab_rel
+    info_rel = 0x20
+    fi = functab_off + info_rel
+    struct.pack_into("<IBBBB", buf, pcln_off, GOPCLN_MAGIC_120, 0, 0, 1, 8)
+    struct.pack_into("<QQQQQQQQ", buf, pcln_off + 8, 1, 0, text_va, 0x60, 0, 0, 0, functab_rel)
+    struct.pack_into("<II", buf, functab_off, func_rel, info_rel)
+    struct.pack_into("<I", buf, functab_off + 8, func_rel + 0x100)
+    struct.pack_into("<I", buf, fi, func_rel)
+    flag_off = fi + FUNC_FLAG_OFFSET
+    buf[flag_off] = 0x00
+
+    tsec = PESection(".text", text_va, 0x1000, text_raw, 0x1000)
+    rsec = PESection(".rdata", rdata_va, 0xC00, rdata_raw, 0xC00)
+    pe = PEInfo(
+        image_base=0x140000000,
+        opt_off=0,
+        cert_dir_off=0,
+        cert_dir_size=0,
+        checksum_off=0,
+        sections={".text": tsec, ".rdata": rsec},
+        section_list=(tsec, rsec),
+        pclntab_off=pcln_off,
+        pclntab_va=rdata_va + (pcln_off - rdata_raw),
+        nfunc=1,
+        text_va=text_va,
+        funcname_base=pcln_off + 0x60,
+        functab_base=functab_off,
+        noptrbss_lo=0,
+        noptrbss_hi=0,
+        types_va=0,
+        etypes_va=0,
+    )
+
+    modes = [False, True] if disasm.HAS_ICED_X86 else [False]
+    orig_flag = disasm.HAS_ICED_X86
+    try:
+        for use_iced in modes:
+            disasm.HAS_ICED_X86 = use_iced
+            # 1. Stock flag (0x00) and patched flag (FUNC_FLAG_CAVE) both resolve cleanly
+            buf[flag_off] = 0x00
+            assert pclntab_func_flag_offset(buf, pe, func_off, asp_bounds, unw_bounds) == flag_off
+            buf[flag_off] = FUNC_FLAG_CAVE
+            assert pclntab_func_flag_offset(buf, pe, func_off, asp_bounds, unw_bounds) == flag_off
+
+            # 2. Unexpected _func.flag fails loudly
+            buf[flag_off] = 0x02
+            try:
+                pclntab_func_flag_offset(buf, pe, func_off, asp_bounds, unw_bounds)
+                raise AssertionError("Expected RuntimeError for unexpected _func.flag")
+            except RuntimeError as exc:
+                assert "Unexpected _func.flag" in str(exc), exc
+            buf[flag_off] = 0x00
+
+            # 3. Corrupted isAsyncSafePoint offset fails loudly
+            bad_asp = bytearray(buf)
+            bad_asp[asp_off + 3] = 0x2A
+            try:
+                pclntab_func_flag_offset(bad_asp, pe, func_off, asp_bounds, unw_bounds)
+                raise AssertionError("Expected RuntimeError for shifted isAsyncSafePoint offset")
+            except RuntimeError as exc:
+                assert "isAsyncSafePoint" in str(exc), exc
+
+            # 4. Corrupted unwinder FuncFlagTopFrame check fails loudly
+            bad_unw = bytearray(buf)
+            bad_unw[unw_off + 8] = 0x04
+            try:
+                pclntab_func_flag_offset(bad_unw, pe, func_off, asp_bounds, unw_bounds)
+                raise AssertionError("Expected RuntimeError for broken unwinder FuncFlagTopFrame guard")
+            except RuntimeError as exc:
+                assert "resolveInternal" in str(exc), exc
+    finally:
+        disasm.HAS_ICED_X86 = orig_flag
+
+    print(f"[OK] pclntab leaf-cave ABI guard unit tests passed (4 cases x {len(modes)} mode(s))")
+
+
 def _run_exe_check(binary: pathlib.Path, args: list[str], expect_version: str | None = None) -> None:
     res = subprocess.run(
         [str(binary), *args],
@@ -473,6 +578,7 @@ def main() -> int:
     verify_degradation_plan()
     verify_ops_safety()
     verify_upstream_alias_inheritance()
+    verify_cave_pclntab_guards()
     if args.wire_only:
         binary = args.binary or resolve_default_binary()
         info = verify_wire_loopback(binary)

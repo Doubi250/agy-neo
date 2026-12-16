@@ -57,6 +57,29 @@ _IMM_OPKINDS = (
     else ()
 )
 
+GPR8_REGS: tuple[int, ...] = (
+    (
+        Register.AL,
+        Register.CL,
+        Register.DL,
+        Register.BL,
+        Register.SPL,
+        Register.BPL,
+        Register.SIL,
+        Register.DIL,
+        Register.R8L,
+        Register.R9L,
+        Register.R10L,
+        Register.R11L,
+        Register.R12L,
+        Register.R13L,
+        Register.R14L,
+        Register.R15L,
+    )
+    if HAS_ICED_X86
+    else ()
+)
+
 GPR32_REGS: tuple[int, ...] = (
     (
         Register.EAX,

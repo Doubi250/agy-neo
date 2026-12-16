@@ -7,11 +7,13 @@ import struct
 from .caves import (
     ELAPSED_CODE_ROOM,
     ELAPSED_DATA_BUDGET,
+    FUNC_FLAG_CAVE,
     GAP_LEAF_ROOM,
     LIGHT_LEAF_ROOM,
     VERB_LEAF_ROOM,
     halloween_logo_slices,
     paint_cave_layout,
+    pclntab_func_flag_offset,
 )
 from .pe import PEInfo
 from .symbols import all_known_symbols
@@ -52,7 +54,7 @@ from agy_patch.pending import (
     PENDING_LIGHT_STEP,
     PENDING_VERBS,
     SPINNER_BREATH,
-    SPINNER_STOCK,
+    SPINNER_STOCK_FRAMES,
     STAGE_SECONDS,
     STATUS_RESERVE,
     SWARM_MARK,
@@ -276,17 +278,26 @@ def _resolve_spinner_sites(
         )
     )
 
-    # 49c. Spinner frame slice header in `.data`
+    # 49c. Spinner frame slice header in `.data` (match the 8 frame strings regardless of `.rdata` packing order)
     rdata = pe.section(".rdata")
     dsec = pe.section(".data")
     r_bounds = (rdata.raw_ptr, rdata.raw_ptr + rdata.raw_size)
     d_bounds = (dsec.raw_ptr, dsec.raw_ptr + dsec.raw_size)
-    sp_runs = find_all(data, SPINNER_STOCK, r_bounds)
-    if len(sp_runs) != 1:
-        raise RuntimeError(f"Expected 1 braille spinner run in .rdata, found {len(sp_runs)}")
-    sp_va = pe.off_to_va(sp_runs[0])
-    arr_pat = b"".join(struct.pack("<QQ", sp_va + 4 * i, 4) for i in range(8))
-    arr_hits = find_all(data, arr_pat, d_bounds)
+    r_va_lo = rdata.va
+    r_va_hi = rdata.va + rdata.raw_size
+    frame_bytes = tuple(f.encode() for f in SPINNER_STOCK_FRAMES)
+    arr_hits: list[int] = []
+    for o0 in find_all(data, frame_bytes[0], r_bounds):
+        for arr_off in find_all(data, struct.pack("<QQ", pe.off_to_va(o0), 4), d_bounds):
+            if arr_off + 16 * len(frame_bytes) > d_bounds[1]:
+                continue
+            if all(
+                (pair := struct.unpack_from("<QQ", data, arr_off + 16 * i))[1] == 4
+                and r_va_lo <= pair[0] <= r_va_hi - 4
+                and data[rdata.raw_ptr + (pair[0] - r_va_lo) : rdata.raw_ptr + (pair[0] - r_va_lo) + 4] == fb
+                for i, fb in enumerate(frame_bytes)
+            ):
+                arr_hits.append(arr_off)
     if len(arr_hits) != 1:
         raise RuntimeError(f"Expected 1 braille frame table in .data, found {len(arr_hits)}")
     stock_hdr = struct.pack("<QQQ", pe.off_to_va(arr_hits[0]), 8, 8)
@@ -306,7 +317,9 @@ def _resolve_spinner_sites(
         )
     )
 
-    # 49d. Unregister Halloween theme in `halloween.init.0`
+    # 49d. Unregister Halloween theme and logo, and mark dead `halloween.paint` with
+    # abi.FuncFlagAsm | abi.FuncFlagTopFrame so Go async preemption and stack unwinding
+    # never touch the shared executable leaf cave.
     h0 = funcs["halloweenInit0"]
     reg_leas = find_rip_leas(data, pe, h0)
     if len(reg_leas) != 2 or reg_leas[0][1:] != (0x48, 0x05, reg_leas[0][3]):
@@ -332,6 +345,42 @@ def _resolve_spinner_sites(
             reg_call,
             encode_call_rel32(pe.off_to_va(reg_call), pe.off_to_va(funcs["themeRegister"][0])),
             nops(5),
+        )
+    )
+    h1_start, h1_end = funcs["halloweenInit1"]
+    h1_head = bytes(data[h1_start : h1_start + 4])
+    if h1_head not in (b"\x49\x3b\x66\x10", b"\xc3\x3b\x66\x10"):
+        raise RuntimeError(f"halloween.init.1 no longer opens with its Go stack check ({h1_head.hex()})")
+    if not any(
+        (off := pe.try_va_to_off(tva)) is not None and data[off : off + 9] == b"halloween"
+        for _, _, _, tva in find_rip_leas(data, pe, (h1_start + 4, h1_end))
+    ):
+        raise RuntimeError("halloween.init.1 no longer registers the 'halloween' logo key")
+    sites.append(
+        PatchSite(
+            "spinner",
+            "halloween.init.1 -> return early so 'halloween' is never registered in logo.registry",
+            pe.off_to_va(h1_start),
+            h1_start,
+            b"\x49",
+            b"\xc3",
+        )
+    )
+    flag_off = pclntab_func_flag_offset(
+        data,
+        pe,
+        funcs["halloweenPaint"][0],
+        funcs["isAsyncSafePoint"],
+        funcs["unwinderResolveInternal"],
+    )
+    sites.append(
+        PatchSite(
+            "spinner",
+            "pclntab halloween.paint -> set abi.FuncFlagAsm|FuncFlagTopFrame (disable async preemption and SIGPROF unwind in leaf cave)",
+            pe.off_to_va(flag_off),
+            flag_off,
+            b"\x00",
+            bytes([FUNC_FLAG_CAVE]),
         )
     )
 
