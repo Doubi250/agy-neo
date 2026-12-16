@@ -54,6 +54,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
             "getMaxTokensForStep",
             "stepToMessage",
             "autoCompactOverrideSpec",
+            "halloweenRenderLogoWith",
             "osGetenv",
             "stringsTrimSpace",
         ),
@@ -140,7 +141,8 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     GroupSpec(
         name="spinner",
         required=(
-            "halloweenInit0", "themeRegister", "halloweenInit", "halloweenRunningLight", "halloweenPaint",
+            "halloweenInit0", "halloweenInit1", "themeRegister", "halloweenInit", "halloweenRunningLight", "halloweenPaint",
+            "halloweenRenderLogoWith", "isAsyncSafePoint", "unwinderResolveInternal",
             "renderPendingLight", "themerenderRunningLight", "themeRunningLightAt", "lipglossColor",
             "refreshActivityLabel", "concatstring2", "populateLayout", "pendingDecoration",
             "concatstring3", "runningLightWindow",
@@ -154,7 +156,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         required=(
             "refreshActivityLabel", "activityCandidate", "compactingLabel", "fmtDuration",
             "agentStateLabel", "timeSub", "timeSince", "convTstring", "convT64", "stringsRepeat",
-            "halloweenPaint", "messageListViewportHeight", "managerStore", "currentModelLabel",
+            "halloweenPaint", "halloweenRenderLogoWith", "messageListViewportHeight", "managerStore", "currentModelLabel",
         ),
         any_of=(("pendingLineLayout", "pendingLineView"),),
         needs=None,
@@ -191,7 +193,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     GroupSpec(
         name="code-theme",
         required=(
-            "halloweenInit", "codeBlockRender", "quickHighlight", "highlightCode",
+            "halloweenInit", "halloweenRenderLogoWith", "codeBlockRender", "quickHighlight", "highlightCode",
             "sharedStyles", "newMarkdownInputs", "markdownCacheRender",
         ),
         any_of=(),

@@ -1372,7 +1372,7 @@ def _resolve_code_theme_sites(
     github_va = VM_BASE + github_off
     light_va = VM_BASE + light_off
 
-    cave_off = _code_theme_leaf_base(data)
+    cave_off = _code_theme_leaf_base(funcs)
     cave_va = VM_BASE + cave_off
     qh_off = funcs["quickHighlight"][0]
     qh_va = VM_BASE + qh_off
@@ -1526,10 +1526,10 @@ def _resolve_code_theme_sites(
         s58a,
         PatchSite(
             "code-theme",
-            "__TEXT fill -> adaptive light/dark code-theme & markdown-cache leaves",
+            "halloween.renderLogoWith -> adaptive light/dark code-theme & markdown-cache leaves",
             cave_va,
             cave_off,
-            b"\x00" * len(cave_code),
+            _recoverable(data, cave_off, cave_code),
             cave_code,
         ),
         PatchSite(

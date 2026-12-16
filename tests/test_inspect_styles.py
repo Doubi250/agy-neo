@@ -8,7 +8,10 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STOCK = ROOT / "releases/1.5.30/unpacked/antigravity"
+STOCK = next(
+    (p for p in (Path.home() / ".local/bin/agy-bin.v1.5.31.orig", ROOT / "releases/1.5.31/unpacked/antigravity") if p.is_file()),
+    Path.home() / ".local/bin/agy-bin.v1.5.31.orig",
+)
 
 
 class StyleInspectorTests(unittest.TestCase):
@@ -27,8 +30,8 @@ class StyleInspectorTests(unittest.TestCase):
         self.assertIn("unavailable", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    @unittest.skipUnless(STOCK.is_file(), "requires local agy v1.5.30 stock binary")
-    def test_v1530_layout_and_glamour(self):
+    @unittest.skipUnless(STOCK.is_file(), "requires local agy v1.5.31 stock binary")
+    def test_v1531_layout_and_glamour(self):
         result = self.inspect(STOCK)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("types.SchemeColors (23 fields", result.stdout)

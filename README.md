@@ -4,7 +4,7 @@
 
 agy-neo patches Google's Antigravity CLI to let conversations grow to **512K tokens** before automatic compaction. The status line shows how much context you've used and when Gemini's prompt cache may expire.
 
-**Requires `agy 1.5.30` on an Apple silicon Mac.** After installation, just run `agy` as usual.
+**Requires `agy 1.5.31` on an Apple silicon Mac.** After installation, just run `agy` as usual.
 
 <p align="center">
   <img src="./assets/hero.svg" width="900" alt="A terminal session tracing the spinner code. A four-point star pulses beside Stargazing. The status line shows the Neon model, Git branch, token rate, context use and prompt cache.">
@@ -16,20 +16,20 @@ agy-neo patches Google's Antigravity CLI to let conversations grow to **512K tok
 
 The installer backs up Google's executable and signs the patched copy locally. Keep the backup so you can [revert](#revert-the-binary).
 
-- **Tool safety.** The patch turns off a model-based safety check that runs before some tool calls. It also removes the built-in guidelines from the system prompt. Read the [five prompt changes](./templates/v1.5.30/prompt_overrides.json) before using it on a sensitive project.
+- **Tool safety.** The patch turns off a model-based safety check that runs before some tool calls. It also removes the built-in guidelines from the system prompt. Read the [five prompt changes](./templates/v1.5.31/prompt_overrides.json) before using it on a sensitive project.
 - **Background requests.** By default, agy resends the prompt to keep Gemini's cache warm while you're idle. These requests can count toward usage. To turn them off for a session, run `AGY_CACHE_KEEPALIVE=off agy`.
 - **Updates.** Automatic updates are off. Running `agy update` manually replaces the patched executable. Check that agy-neo supports the new version first.
 
 ## Install
 
-You'll need Python 3.12 or later, `jq`, and the Xcode Command Line Tools. Start with Google's unmodified `agy 1.5.30` at `~/.local/bin/agy` or `~/.local/bin/agy-bin`. Run these commands from the repository root.
+You'll need Python 3.12 or later, `jq`, and the Xcode Command Line Tools. Start with Google's unmodified `agy 1.5.31` at `~/.local/bin/agy` or `~/.local/bin/agy-bin`. Run these commands from the repository root.
 
 ```sh
 python3 patch_agy.py --apply
 python3 probe_agy.py doctor
 ```
 
-For this release, look for **167 sites** and **21/21 groups**. Start `agy` and enter `/context` to check the active limit. You can then [enable the status line](#status-line).
+For this release, look for **169 sites** and **21/21 groups**. Start `agy` and enter `/context` to check the active limit. You can then [enable the status line](#status-line).
 
 <details>
 <summary>Which files does the installer change?</summary>
@@ -37,7 +37,7 @@ For this release, look for **167 sites** and **21/21 groups**. Start `agy` and e
 | Location | What goes there |
 | --- | --- |
 | `~/.local/bin/agy` | A [launcher](./hub-wrapper.sh) that reads your preferences and starts `agy-bin`. |
-| `~/.local/bin/agy-bin` | The patched executable. The installer keeps the original beside it as `agy-bin.v1.5.30.orig`. |
+| `~/.local/bin/agy-bin` | The patched executable. The installer keeps the original beside it as `agy-bin.v1.5.31.orig`. |
 | `~/.gemini/antigravity-cli/` | The status line, terminal title script and [agy-neo.conf](./agy-neo.conf). Reapplying preserves your existing preferences. |
 | `~/.gemini/config/` | Two [media skills](#images-and-audio) and an audio hook. The installer merges the hook into `hooks.json`. |
 
@@ -125,7 +125,7 @@ An explicit `--model` takes priority over the model in `--settings`. See the [ga
 
 ## System prompt
 
-In a clean profile, the [five overrides](./templates/v1.5.30/README.md) cut the system instruction from 13,562 to 6,363 characters. All 15 tool definitions stayed the same. Your own rules, skills and MCP servers affect the final size.
+In a clean profile, the [five overrides](./templates/v1.5.31/README.md) cut the system instruction from 13,638 to 6,363 characters. All 15 tool definitions stayed the same. Your own rules, skills and MCP servers affect the final size.
 
 The patch also drops the reminder that appears after a turn with one tool call. To inspect the prompt for an empty workspace, run `python3 capture_prompt.py`. It records a request locally and replaces the previous capture under `.cache/system-prompt/`. Keep these files private. If you use `--out`, choose a new directory because the script clears it first.
 
@@ -141,11 +141,11 @@ The [audio hook](./hooks/scripts/audio_read_guard.sh) blocks direct reads of lar
 python3 patch_agy.py --revert
 ```
 
-This restores the original binary from the matching backup and signs it locally. The launcher, scripts, preferences, skills and audio hook stay installed. To run Google's original executable directly, use `~/.local/bin/agy-bin.v1.5.30.orig`.
+This restores the original binary from the matching backup and signs it locally. The launcher, scripts, preferences, skills and audio hook stay installed. To run Google's original executable directly, use `~/.local/bin/agy-bin.v1.5.31.orig`.
 
 ## Upgrading to a new `agy` release
 
-Run `python3 check_agy_update.py` to see if Google has published a newer build. This checkout supports [agy 1.5.30](./templates/v1.5.30/README.md). Wait for a matching patch before installing a newer version.
+Run `python3 check_agy_update.py` to see if Google has published a newer build. This checkout supports [agy 1.5.31](./templates/v1.5.31/README.md). Wait for a matching patch before installing a newer version.
 
 <details>
 <summary>Maintainers · Test a new release on copies</summary>
@@ -184,7 +184,7 @@ Start with the [maintenance map](./AGENTS.md) to find the code behind a feature.
 Run from the release commit. The archive includes tracked files only. Local binaries, settings and prompt captures stay out of it.
 
 ```sh
-version=v1.5.30
+version=v1.5.31
 mkdir -p dist
 git archive --format=zip --prefix="agy-neo-$version/" --output="dist/agy-neo-$version.zip" HEAD
 unzip -tq "dist/agy-neo-$version.zip"

@@ -113,12 +113,22 @@ def _resolve_context_window_sites(
     usage percentage against the same effective threshold.
     """
     # 7a. utils.GetCheckpointConfig -> remove hardcoded min(threshold, 256000) (0x3e800) ceiling
-    s7a_off = find_unique_anchor(
-        data,
-        funcs["GetCheckpointConfig"],
-        bytes.fromhex("e35740b9"),
-        "Site 7a (GetCheckpointConfig 256K clamp)",
-    )
+    word = lambda o: struct.unpack_from("<I", data, o)[0]
+    s7a_orig = bytes.fromhex("04009dd26400a0f27f00046b04009dd26400a0f26330849a")
+    s7a_patched = bytes.fromhex("1f2003d5" * 6)
+    g0, g1 = funcs["GetCheckpointConfig"]
+    s7a_hits = [
+        o
+        for o in range(g0 + 4, g1 - 28, 4)
+        if bytes(data[o : o + 24]) in (s7a_orig, s7a_patched)
+        and (word(o - 4) & 0xFFC003FF) == 0xB94003E3  # ldr w3, [sp, #imm]
+        and (word(o + 24) & 0xFFC003FF) == 0xB90003E3  # str w3, [sp, #imm]
+    ]
+    if len(s7a_hits) != 1:
+        raise RuntimeError(
+            f"Site 7a (GetCheckpointConfig 256K clamp): expected 1 match in {hex(g0)}..{hex(g1)}, found {len(s7a_hits)}"
+        )
+    s7a_off = s7a_hits[0]
     s7a_va = VM_BASE + s7a_off
 
     # 7c. chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep -> disable 64K USER_INPUT step clamp
@@ -131,7 +141,6 @@ def _resolve_context_window_sites(
     s7c_va = VM_BASE + s7c_off
 
     # 7d. serializers.DefaultSerializer.stepToMessage -> route STEP_TYPE_USER_INPUT (0xe) to zero-limit branch
-    word = lambda o: struct.unpack_from("<I", data, o)[0]
     s7d_start, s7d_end = funcs["stepToMessage"]
     s7d_hits = [
         o + 8
@@ -157,7 +166,7 @@ def _resolve_context_window_sites(
         raise RuntimeError(
             f"AutoCompactOverrideSpec: expected adjacent os.Getenv + strings.TrimSpace calls, found {len(getenv_calls)}/{len(trim_calls)}"
         )
-    leaf_off = _auto_compact_leaf_base(data)
+    leaf_off = _auto_compact_leaf_base(funcs)
     leaf_va = VM_BASE + leaf_off
     leaf_bytes = (
         struct.pack("<I", 0xB5000061)  # cbnz x1, +0x0c (ret)
@@ -185,8 +194,8 @@ def _resolve_context_window_sites(
             name="utils.GetCheckpointConfig -> remove 256K (0x3e800) ceiling",
             va=s7a_va,
             offset=s7a_off,
-            original=bytes.fromhex("04009dd26400a0f27f00046b04009dd26400a0f26330849a"),
-            patched=bytes.fromhex("1f2003d5" * 6),
+            original=s7a_orig,
+            patched=s7a_patched,
         ),
         *_checkpoint_override_sites(data, funcs),
         PatchSite(
@@ -215,10 +224,10 @@ def _resolve_context_window_sites(
         ),
         PatchSite(
             domain="context-window",
-            name='__TEXT fill -> AutoCompactOverrideSpec leaf: return "512K" when env override is unset',
+            name='halloween.renderLogoWith -> AutoCompactOverrideSpec leaf: return "512K" when env override is unset',
             va=leaf_va,
             offset=leaf_off,
-            original=bytes(len(leaf_bytes)),
+            original=_recoverable(data, leaf_off, leaf_bytes),
             patched=leaf_bytes,
         ),
     )

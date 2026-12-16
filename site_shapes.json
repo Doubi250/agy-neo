@@ -44,6 +44,9 @@
  "halloween.init.0 -> Halloween is not registered (its logo rows hold the spinner frames)": [
   "c9ecc984c52e940d"
  ],
+ "halloween.init.1 -> return early so 'halloween' is never registered in logo.registry": [
+  "1ba3faa43171395a"
+ ],
  "halloween.paint -> elapsedSuffix's effort tables and state formats": [
   "6a494d4b967bcd33",
   "7f0e122f831f0af2",
@@ -52,6 +55,21 @@
  "halloween.paint -> the breathing star's frames, the Gemini band, the long-turn colors, the pending line's verbs, and the tool marks": [
   "28119556bb8e78ec",
   "4e9616ff532eb62c"
+ ],
+ "halloween.renderLogoWith -> AutoCompactOverrideSpec leaf: return \"512K\" when env override is unset": [
+  "3c1bc4246a32eb77"
+ ],
+ "halloween.renderLogoWith -> adaptive light/dark code-theme & markdown-cache leaves": [
+  "1905d21c6db92f8e"
+ ],
+ "halloween.renderLogoWith -> elapsedSuffix's two detours and effort matcher": [
+  "ab3e6d77dd011bd8"
+ ],
+ "halloween.renderLogoWith -> pendingLineLayout's leaf: a blank row above the line, under any decoration": [
+  "714daae5516458ea"
+ ],
+ "halloween.renderLogoWith -> runningLightAt's leaf: seconds into the turn -> a color from blue through purple to rose": [
+  "dcadb72dca041846"
  ],
  "jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice (disable cross-process restart auto-resume)": [
   "b4201b5ad27f77f8"

@@ -31,16 +31,18 @@ from .asm import (
 )
 from .caves import (
     ELAPSED_CODE,
+    FUNC_FLAG_CAVE,
     GAP_LEAF_ROOM,
     LIGHT_LEAF_ROOM,
     _elapsed_base,
     _gap_leaf_base,
     _halloween_logo_slices,
     _light_detour_base,
+    _pclntab_func_flag_offset,
 )
 from .symbols import all_known_symbols
 
-SPINNER_STOCK = "⣾ ⣷ ⣯ ⣟ ⡿ ⢿ ⣻ ⣽ ".encode()
+SPINNER_STOCK_FRAMES = ("⣾ ", "⣷ ", "⣯ ", "⣟ ", "⡿ ", "⢿ ", "⣻ ", "⣽ ")
 GEMINI_BLUE, GEMINI_PURPLE, GEMINI_ROSE = 0x4796E3, 0x9177C7, 0xCA6673
 LONG_TURN, STAGE_SECONDS, TURN_STAGES = 60, 12, 16
 SPINNER_BREATH = (
@@ -221,7 +223,7 @@ def _elapsed_detours(
     if frame + m_slot > 0x7FF8 or (frame + m_slot) % 8 or kind >> 24 or (kind & 0xFFF) % 8:
         raise RuntimeError("elapsedSuffix: the caller's m or the state kind is out of reach of one load")
     tiers = _aside_tiers()
-    base = _elapsed_base(data)
+    base = _elapsed_base(funcs)
     va = VM_BASE + base
     gemini_off, gemini_blob, _ = _gemini_fill(data, funcs)
     paint_end = funcs["halloweenPaint"][1]
@@ -416,13 +418,22 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     table = b"".join(struct.pack("<QQ", at[f], len(f)) for f in frames)
     site("halloween logo rows -> the breathing star's 24 frames", table_va - VM_BASE, read(table_va, len(table)), table)
 
-    # 49c. Spinner frame slice
+    # 49c. Spinner frame slice (match the 8 frame strings regardless of __rodata packing order)
     ro_bounds = _section_file_bounds(data, "__TEXT", "__rodata")
     data_bounds = _section_file_bounds(data, "__DATA", "__data")
-    stock_run = _find_all(data, SPINNER_STOCK, ro_bounds)
-    if len(stock_run) != 1:
-        raise RuntimeError(f"Expected one braille spinner run, found {len(stock_run)}")
-    stock_arr = _find_all(data, b"".join(struct.pack("<QQ", VM_BASE + stock_run[0] + 4 * i, 4) for i in range(8)), data_bounds)
+    frame_bytes = tuple(f.encode() for f in SPINNER_STOCK_FRAMES)
+    stock_arr: list[int] = []
+    for o0 in _find_all(data, frame_bytes[0], ro_bounds):
+        for arr_off in _find_all(data, struct.pack("<QQ", VM_BASE + o0, 4), data_bounds):
+            if arr_off + 16 * len(frame_bytes) > data_bounds[1]:
+                continue
+            if all(
+                (pair := struct.unpack_from("<QQ", data, arr_off + 16 * i))[1] == 4
+                and VM_BASE + ro_bounds[0] <= pair[0] <= VM_BASE + ro_bounds[1] - 4
+                and data[pair[0] - VM_BASE : pair[0] - VM_BASE + 4] == fb
+                for i, fb in enumerate(frame_bytes)
+            ):
+                stock_arr.append(arr_off)
     if len(stock_arr) != 1:
         raise RuntimeError(f"Expected one braille frame table, found {len(stock_arr)}")
     stock_hdr = struct.pack("<QQQ", VM_BASE + stock_arr[0], 8, 8)
@@ -432,12 +443,43 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         raise RuntimeError(f"Expected one spinner frame slice, found {len(hdrs)}")
     site("spinner frame slice -> 24 frames of the breathing star", hdrs[0], stock_hdr, our_hdr)
 
-    # 49d. Unregister Halloween theme
+    # 49d. Unregister Halloween theme and logo, and mark dead halloween.renderLogoWith with
+    # abi.FuncFlagAsm | abi.FuncFlagTopFrame so Go async preemption and SIGPROF stack unwinding
+    # never touch the shared executable leaf cave.
     site(
         "halloween.init.0 -> Halloween is not registered (its logo rows hold the spinner frames)",
         reg_call,
         encode_bl(VM_BASE + reg_call, VM_BASE + funcs["themeRegister"][0]),
         NOP,
+    )
+    h1_start, h1_end = funcs["halloweenInit1"]
+    h1_ret = bytes.fromhex("c0035fd6")  # ret
+    h1_head = bytes(data[h1_start : h1_start + 4])
+    if h1_head not in (bytes.fromhex("900b40f9"), h1_ret):  # ldr x16, [x28, #0x10] | ret
+        raise RuntimeError(f"halloween.init.1 no longer opens with its Go stack check ({h1_head.hex()})")
+    if not any(
+        (va := _adrp_add_at(data, o, 2)) is not None
+        and data[va - VM_BASE : va - VM_BASE + 9] == b"halloween"
+        for o in range(h1_start, h1_end - 4, 4)
+    ):
+        raise RuntimeError("halloween.init.1 no longer registers the 'halloween' logo key")
+    site(
+        "halloween.init.1 -> return early so 'halloween' is never registered in logo.registry",
+        h1_start,
+        stock_or_none(h1_start, h1_ret),
+        h1_ret,
+    )
+    flag_off = _pclntab_func_flag_offset(
+        data,
+        funcs["halloweenRenderLogoWith"][0],
+        funcs["isAsyncSafePoint"],
+        funcs["unwinderResolveInternal"],
+    )
+    site(
+        "pclntab halloween.renderLogoWith -> set abi.FuncFlagAsm|FuncFlagTopFrame (disable async preemption and SIGPROF unwind in leaf cave)",
+        flag_off,
+        b"\x00",
+        bytes([FUNC_FLAG_CAVE]),
     )
 
     # 49e. Gemini band colors in Halloween's tables
@@ -555,7 +597,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     movz = lambda rd, imm, sh=0: 0xD2800000 | (sh // 16) << 21 | (imm << 5) | rd
     movk = lambda rd, imm, sh: 0xF2800000 | (sh // 16) << 21 | (imm << 5) | rd
     la_ldp = 0xA9400C02 | ((PALETTE_DIM // 8) << 15)
-    light_va = VM_BASE + _light_detour_base(data)
+    light_va = VM_BASE + _light_detour_base(funcs)
 
     def light(back: int) -> bytes:
         code = pack(
@@ -630,9 +672,9 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         dim_patched,
     )
     site(
-        "__TEXT fill -> runningLightAt's leaf: seconds into the turn -> a color from blue through purple to rose",
+        "halloween.renderLogoWith -> runningLightAt's leaf: seconds into the turn -> a color from blue through purple to rose",
         light_va - VM_BASE,
-        bytes(len(detour)),
+        stock_or_none(light_va - VM_BASE, detour),
         detour,
     )
 
@@ -716,7 +758,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     if nn_pos == -1 or nn_pos >= _text_tail_cave(data)[0]:
         raise RuntimeError("no blank line in __TEXT's data to open the pending block with")
     nn = nn_pos
-    leaf = _gap_leaf_base(data)
+    leaf = _gap_leaf_base(funcs)
     cbnz = lambda pc, target, rt: struct.pack("<I", 0xB5000000 | (((target - pc) // 4) & 0x7FFFF) << 5 | rt)
 
     if join == c + 0x1C:
@@ -797,9 +839,9 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     if len(code) > GAP_LEAF_ROOM:
         raise RuntimeError(f"the pending gap's leaf takes {len(code)}B; it has {GAP_LEAF_ROOM}B")
     site(
-        f"__TEXT fill -> {pv_name}'s leaf: a blank row above the line, under any decoration",
+        f"halloween.renderLogoWith -> {pv_name}'s leaf: a blank row above the line, under any decoration",
         leaf,
-        bytes(len(code)),
+        stock_or_none(leaf, code),
         code,
     )
     site(
@@ -1029,10 +1071,10 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     sites.append(
         PatchSite(
             "pending-line",
-            "__TEXT fill -> elapsedSuffix's two detours and effort matcher",
+            "halloween.renderLogoWith -> elapsedSuffix's two detours and effort matcher",
             detours["code_va"],
             code_off,
-            bytes(len(detours["code"])),
+            _recoverable(data, code_off, detours["code"]),
             detours["code"],
         )
     )
