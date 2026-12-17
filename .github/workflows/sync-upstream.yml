@@ -221,10 +221,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if (Test-Path "$env:RUNNER_TEMP\sync-report.md") {
-            Get-Content "$env:RUNNER_TEMP\sync-report.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          if (Test-Path $reportPath) {
+            Get-Content $reportPath | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
           $repoFlag = '${{ github.repository }}'
+          $owner = '${{ github.repository_owner }}'
           $hasIssues = (gh repo view $repoFlag --json hasIssuesEnabled --jq '.hasIssuesEnabled' | Out-String).Trim()
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to inspect repository Issues setting for $repoFlag"
@@ -237,9 +239,39 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "Failed to create or update label 'upstream-sync'"
           }
-          $issueNum = gh issue list -R $repoFlag --label upstream-sync --state open --json number --jq '.[0].number'
+
+          $upHead = ''
+          try {
+            $upHead = (git rev-parse --short=12 upstream/main 2>$null | Out-String).Trim()
+          } catch {}
+          $ver = ''
+          try {
+            $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
+            $ver = [string]$info.latest_version
+          } catch {}
+          $hasTemplates = $false
+          if (-not [string]::IsNullOrWhiteSpace($ver)) {
+            if (Test-Path "templates\v$ver\prompt_overrides.json") {
+              $hasTemplates = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($upHead)) {
+              git cat-file -e "upstream/main:templates/v$ver/prompt_overrides.json" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $hasTemplates = $true
+              }
+            }
+          }
+          $notifyKey = "${upHead}:v${ver}:templates=$($hasTemplates.ToString().ToLowerInvariant())"
+          $marker = "<!-- upstream-sync-key:$notifyKey -->"
+          Add-Content -Path $reportPath -Value "`n---`n@$owner Upstream sync requires Windows x64 adaptation (``$notifyKey``).`n$marker"
+
+          $issueNum = (gh issue list -R $repoFlag --label upstream-sync --state open --json number --jq '.[0].number' | Out-String).Trim()
           if ($issueNum) {
-            gh issue edit $issueNum -R $repoFlag --body-file "$env:RUNNER_TEMP\sync-report.md"
+            $existingText = (gh issue view $issueNum -R $repoFlag --json body,comments --jq '(.body // "") + "\n" + ([.comments[].body] | join("\n"))' 2>$null | Out-String)
+            gh issue edit $issueNum -R $repoFlag --body-file $reportPath
+            if ($existingText -notmatch [regex]::Escape($marker)) {
+              $commentBody = "@$owner New upstream sync state requires Windows x64 adaptation: ``$notifyKey``.`n`nSee updated Issue body for full diagnostic report and disassembly.`n$marker"
+              gh issue comment $issueNum -R $repoFlag --body $commentBody
+            }
           } else {
-            gh issue create -R $repoFlag --title "[Upstream Sync] Manual x64 adaptation needed" --label upstream-sync --body-file "$env:RUNNER_TEMP\sync-report.md"
+            gh issue create -R $repoFlag --title "[Upstream Sync] Manual x64 adaptation needed" --label upstream-sync --body-file $reportPath
           }
