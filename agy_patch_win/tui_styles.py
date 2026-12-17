@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 
 from . import disasm
-from .caves import CODE_THEME_LEAF_ROOM, COLOR_SCHEME_LEAF_ROOM, STB_LEAF_ROOM, halloween_logo_slices
+from .caves import CODE_THEME_LEAF_ROOM, COLOR_SCHEME_LEAF_ROOM, RUP_LEAF_ROOM, STB_LEAF_ROOM, halloween_logo_slices
 from .pe import PEInfo, go_struct_field_offsets
 from .pending import _gemini_fill
 from .x64 import (
@@ -938,79 +938,214 @@ def _resolve_palette_and_typography_sites(
     # 24, 22, 25. render.renderUserPrompt
     rup_s, rup_e = funcs["renderUserPrompt"]
     rup_styles_off = go_frame_size(data, (rup_s, rup_e)) + 0x10
-    s24_anchor = find_unique_anchor(
-        data, (rup_s, rup_s + 0x60), b"\x48\x8d\x51\xfe\x48\x89\x94\x24", "renderUserPrompt lea [rcx-2]"
-    )
-    s24_off = s24_anchor + 12
-    s24_end = find_unique_anchor(data, (s24_off + 0x40, rup_e), b"\x48\x83\xfa\x02\x7e\x39", "renderUserPrompt after rule") - 8
-    if data[s24_end : s24_end + 4] != b"\x48\x8b\x94\x24":
-        raise RuntimeError("renderUserPrompt Site 24: unexpected instruction before `cmp rdx, 2`")
-    s24_span = s24_end - s24_off
-    if s24_span < 0x90 or s24_span > 0xD0:
-        raise RuntimeError(f"renderUserPrompt Site 24: unexpected span {s24_span}B")
-    s24_va = pe.off_to_va(s24_off)
-    s24_end_va = pe.off_to_va(s24_end)
-    chev_off = s24_end - 16
-    chev_va = s24_end_va - 16
-
-    if data[chev_off : chev_off + len(CHEV_BYTES)] == CHEV_BYTES:
-        # Already patched: extract the 4 cleared stack spill slots from `mov qword [rsp+disp32], rax`
-        zero_start = data.find(b"\x31\xc0\x48\x89\x84\x24", s24_off, chev_off)
-        if zero_start == -1:
-            raise RuntimeError("renderUserPrompt Site 24: cannot recover zeroed rule slots from patched binary")
-        rule_slots = [struct.unpack_from("<I", data, zero_start + 2 + i * 8 + 4)[0] for i in range(4)]
-        s24_orig: bytes | None = None
-    else:
-        # Stock: extract the 4 rule spill slots around `call strings.Repeat` and `call Style.Render`
-        rep_calls = find_calls_to(data, pe, (s24_off, s24_end), pe.off_to_va(funcs["stringsRepeat"][0]))
-        if len(rep_calls) != 1:
-            raise RuntimeError("renderUserPrompt Site 24: expected 1 strings.Repeat call in rule block")
-        rc = rep_calls[0]
-        if data[rc + 5 : rc + 9] != b"\x48\x89\x9c\x24" or data[rc + 13 : rc + 17] != b"\x48\x89\x84\x24":
-            raise RuntimeError("renderUserPrompt Site 24: unexpected strings.Repeat spill encoding")
-        slot_rlen = struct.unpack_from("<I", data, rc + 9)[0]
-        slot_rptr = struct.unpack_from("<I", data, rc + 17)[0]
-        ren_calls = find_calls_to(data, pe, (rc + 20, s24_end), pe.off_to_va(funcs["styleRender"][0]))
-        if len(ren_calls) != 1:
-            raise RuntimeError("renderUserPrompt Site 24: expected 1 Style.Render call in rule block")
-        rnc = ren_calls[0]
-        if data[rnc + 5 : rnc + 9] != b"\x48\x89\x84\x24" or data[rnc + 13 : rnc + 17] != b"\x48\x89\x9c\x24":
-            raise RuntimeError("renderUserPrompt Site 24: unexpected Style.Render spill encoding")
-        slot_sptr = struct.unpack_from("<I", data, rnc + 9)[0]
-        slot_slen = struct.unpack_from("<I", data, rnc + 17)[0]
-        rule_slots = [slot_rlen, slot_rptr, slot_sptr, slot_slen]
-        s24_orig = bytes(data[s24_off:s24_end])
-
-    s24_head = (
-        b"\x80\x3d" + struct.pack("<i", bg_byte_va - (s24_va + 7)) + b"\x00"
-        + b"\x75\x07"
-        + b"\xc6\x05" + struct.pack("<i", bg_byte_va - (s24_va + 16)) + b"\xed"
-    )
-    assert len(s24_head) == 16
     rup_user_off = rup_styles_off + styles_fields["UserMsg"]
-    s24_body_ops = [
-        b"\x48\xc7\x84\x24" + struct.pack("<II", rup_user_off + props_off, 0x2800),
-        b"\x48\x89\x8c\x24" + struct.pack("<I", rup_user_off + width_off),
-        b"\x31\xc0",  # xor eax, eax
-    ]
-    for sl in rule_slots:
-        s24_body_ops.append(b"\x48\x89\x84\x24" + struct.pack("<I", sl))
-    s24_body_ops.append(("jmp32", s24_end_va))
-    s24_code = s24_head + assemble_x64(s24_va + len(s24_head), s24_body_ops)
-    if len(s24_code) > chev_off - s24_off:
-        raise RuntimeError(f"renderUserPrompt Site 24 code ({len(s24_code)}B) exceeds {chev_off - s24_off}B")
-    s24_patched = s24_code + nops((chev_off - s24_off) - len(s24_code)) + CHEV_BYTES + nops(16 - len(CHEV_BYTES))
-    assert len(s24_patched) == s24_span
-    sites.append(
-        PatchSite(
-            "palette-typography",
-            "render.renderUserPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth) & omit rule",
-            s24_va,
-            s24_off,
-            s24_orig,
-            s24_patched,
+    layout = _gemini_fill(pe, funcs)[3]
+
+    legacy_s24_needle = b"\x48\x8d\x51\xfe\x48\x89\x94\x24"
+    if data.find(legacy_s24_needle, rup_s, min(rup_e, rup_s + 0x60)) != -1:
+        # <= v1.5.31 inline rule construction inside renderUserPrompt
+        s24_anchor = find_unique_anchor(
+            data, (rup_s, rup_s + 0x60), legacy_s24_needle, "renderUserPrompt lea [rcx-2]"
         )
-    )
+        s24_off = s24_anchor + 12
+        s24_end = find_unique_anchor(data, (s24_off + 0x40, rup_e), b"\x48\x83\xfa\x02\x7e\x39", "renderUserPrompt after rule") - 8
+        if data[s24_end : s24_end + 4] != b"\x48\x8b\x94\x24":
+            raise RuntimeError("renderUserPrompt Site 24: unexpected instruction before `cmp rdx, 2`")
+        s24_span = s24_end - s24_off
+        if s24_span < 0x90 or s24_span > 0xD0:
+            raise RuntimeError(f"renderUserPrompt Site 24: unexpected span {s24_span}B")
+        s24_va = pe.off_to_va(s24_off)
+        s24_end_va = pe.off_to_va(s24_end)
+        chev_off = s24_end - 16
+        chev_va = s24_end_va - 16
+
+        if data[chev_off : chev_off + len(CHEV_BYTES)] == CHEV_BYTES:
+            # Already patched: extract the 4 cleared stack spill slots from `mov qword [rsp+disp32], rax`
+            zero_start = data.find(b"\x31\xc0\x48\x89\x84\x24", s24_off, chev_off)
+            if zero_start == -1:
+                raise RuntimeError("renderUserPrompt Site 24: cannot recover zeroed rule slots from patched binary")
+            rule_slots = [struct.unpack_from("<I", data, zero_start + 2 + i * 8 + 4)[0] for i in range(4)]
+            s24_orig: bytes | None = None
+        else:
+            # Stock: extract the 4 rule spill slots around `call strings.Repeat` and `call Style.Render`
+            rep_calls = find_calls_to(data, pe, (s24_off, s24_end), pe.off_to_va(funcs["stringsRepeat"][0]))
+            if len(rep_calls) != 1:
+                raise RuntimeError("renderUserPrompt Site 24: expected 1 strings.Repeat call in rule block")
+            rc = rep_calls[0]
+            if data[rc + 5 : rc + 9] != b"\x48\x89\x9c\x24" or data[rc + 13 : rc + 17] != b"\x48\x89\x84\x24":
+                raise RuntimeError("renderUserPrompt Site 24: unexpected strings.Repeat spill encoding")
+            slot_rlen = struct.unpack_from("<I", data, rc + 9)[0]
+            slot_rptr = struct.unpack_from("<I", data, rc + 17)[0]
+            ren_calls = find_calls_to(data, pe, (rc + 20, s24_end), pe.off_to_va(funcs["styleRender"][0]))
+            if len(ren_calls) != 1:
+                raise RuntimeError("renderUserPrompt Site 24: expected 1 Style.Render call in rule block")
+            rnc = ren_calls[0]
+            if data[rnc + 5 : rnc + 9] != b"\x48\x89\x84\x24" or data[rnc + 13 : rnc + 17] != b"\x48\x89\x9c\x24":
+                raise RuntimeError("renderUserPrompt Site 24: unexpected Style.Render spill encoding")
+            slot_sptr = struct.unpack_from("<I", data, rnc + 9)[0]
+            slot_slen = struct.unpack_from("<I", data, rnc + 17)[0]
+            rule_slots = [slot_rlen, slot_rptr, slot_sptr, slot_slen]
+            s24_orig = bytes(data[s24_off:s24_end])
+
+        s24_head = (
+            b"\x80\x3d" + struct.pack("<i", bg_byte_va - (s24_va + 7)) + b"\x00"
+            + b"\x75\x07"
+            + b"\xc6\x05" + struct.pack("<i", bg_byte_va - (s24_va + 16)) + b"\xed"
+        )
+        assert len(s24_head) == 16
+        s24_body_ops = [
+            b"\x48\xc7\x84\x24" + struct.pack("<II", rup_user_off + props_off, 0x2800),
+            b"\x48\x89\x8c\x24" + struct.pack("<I", rup_user_off + width_off),
+            b"\x31\xc0",  # xor eax, eax
+        ]
+        for sl in rule_slots:
+            s24_body_ops.append(b"\x48\x89\x84\x24" + struct.pack("<I", sl))
+        s24_body_ops.append(("jmp32", s24_end_va))
+        s24_code = s24_head + assemble_x64(s24_va + len(s24_head), s24_body_ops)
+        if len(s24_code) > chev_off - s24_off:
+            raise RuntimeError(f"renderUserPrompt Site 24 code ({len(s24_code)}B) exceeds {chev_off - s24_off}B")
+        s24_patched = s24_code + nops((chev_off - s24_off) - len(s24_code)) + CHEV_BYTES + nops(16 - len(CHEV_BYTES))
+        assert len(s24_patched) == s24_span
+        sites.append(
+            PatchSite(
+                "palette-typography",
+                "render.renderUserPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth) & omit rule",
+                s24_va,
+                s24_off,
+                s24_orig,
+                s24_patched,
+            )
+        )
+    else:
+        # v1.5.32+: upstream extracted `render.userPromptSeparator(termWidth, styles)` into a 43B call block
+        # right before `cmp termWidth, 2; jle fast_exit`. Detour to a call-free leaf in `halloween.paint`
+        # while keeping `CHEV_BYTES` at `s24_end - 16`.
+        if "userPromptSeparator" not in funcs:
+            raise RuntimeError("renderUserPrompt Site 24: missing render.userPromptSeparator symbol")
+        cmp_hits: list[tuple[int, int, int]] = []
+        for o in range(rup_s + 0x40, min(rup_e - 14, rup_s + 0x100)):
+            if data[o : o + 4] == b"\x48\x8b\x94\x24" and data[o + 8 : o + 12] == b"\x48\x83\xfa\x02":
+                dec = decode_jcc_target(data, o + 12, pe.off_to_va(o + 12))
+                if dec is not None and dec[0] == 0xE:  # jle fast_exit
+                    tw_slot = struct.unpack_from("<I", data, o + 4)[0]
+                    cmp_hits.append((o, tw_slot, pe.va_to_off(dec[2])))
+        if len(cmp_hits) != 1:
+            raise RuntimeError(f"renderUserPrompt Site 24: expected 1 `termWidth <= 2` check, found {len(cmp_hits)}")
+        s24_end, tw_slot, fast_exit_off = cmp_hits[0]
+
+        tw_save_pat = b"\x48\x89\x8c\x24" + struct.pack("<I", tw_slot)
+        tw_save_off = find_unique_anchor(data, (rup_s, s24_end), tw_save_pat, "renderUserPrompt termWidth save")
+        if data[tw_save_off + 8 : tw_save_off + 12] != b"\x48\x89\x9c\x24" or data[tw_save_off + 16 : tw_save_off + 20] != b"\x48\x89\x84\x24":
+            raise RuntimeError("renderUserPrompt Site 24: unexpected arg spill sequence before userPromptSeparator")
+        s24_off = tw_save_off + 24
+        s24_span = s24_end - s24_off
+        if s24_span < 24 or s24_span > 0x60:
+            raise RuntimeError(f"renderUserPrompt Site 24: unexpected userPromptSeparator block span {s24_span}B")
+        s24_va = pe.off_to_va(s24_off)
+        s24_end_va = pe.off_to_va(s24_end)
+        chev_off = s24_end - 16
+        chev_va = s24_end_va - 16
+
+        # Recover rule.ptr / rule.len spill slots from the untouched `termWidth <= 2` fast exit
+        # so both stock and already-patched binaries resolve identically.
+        cs3_va = pe.off_to_va(funcs["concatstring3"][0])
+        fast_cat3s = [
+            c
+            for c in find_calls_to(data, pe, (fast_exit_off, min(rup_e, fast_exit_off + 0x100)), cs3_va)
+            if bytes(data[c + 5 : c + 7]) == b"\xc9\xc3"
+        ]
+        if len(fast_cat3s) != 1:
+            raise RuntimeError(
+                f"renderUserPrompt Site 24: expected 1 concatstring3 in termWidth <= 2 path, found {len(fast_cat3s)}"
+            )
+        fc = fast_cat3s[0]
+        if data[fc - 8 : fc - 4] != b"\x48\x8b\x9c\x24":
+            raise RuntimeError("renderUserPrompt Site 24: rule.ptr load moved in termWidth <= 2 path")
+        slot_rptr = struct.unpack_from("<I", data, fc - 4)[0]
+        rlen_movs = find_all(data, b"\x48\x8b\x8c\x24", (max(fast_exit_off, fc - 0x30), fc - 8))
+        if len(rlen_movs) != 1:
+            raise RuntimeError(
+                f"renderUserPrompt Site 24: expected 1 rule.len load in termWidth <= 2 path, found {len(rlen_movs)}"
+            )
+        slot_rlen = struct.unpack_from("<I", data, rlen_movs[0] + 4)[0]
+
+        rup_leaf_off = layout["rup_leaf"]
+        rup_leaf_va = pe.off_to_va(rup_leaf_off)
+        rup_leaf_head = (
+            b"\x80\x3d" + struct.pack("<i", bg_byte_va - (rup_leaf_va + 7)) + b"\x00"
+            + b"\x75\x07"
+            + b"\xc6\x05" + struct.pack("<i", bg_byte_va - (rup_leaf_va + 16)) + b"\xed"
+        )
+        assert len(rup_leaf_head) == 16
+        rup_leaf_ops = [
+            b"\x48\xc7\x84\x24" + struct.pack("<II", rup_user_off + props_off, 0x2800),
+            b"\x48\x89\x8c\x24" + struct.pack("<I", rup_user_off + width_off),
+            b"\x31\xc0",  # xor eax, eax
+            b"\x48\x89\x84\x24" + struct.pack("<I", slot_rptr),
+            b"\x48\x89\x84\x24" + struct.pack("<I", slot_rlen),
+            ("jmp32", s24_end_va),
+        ]
+        rup_leaf_code = rup_leaf_head + assemble_x64(rup_leaf_va + len(rup_leaf_head), rup_leaf_ops)
+        if len(rup_leaf_code) > RUP_LEAF_ROOM:
+            raise RuntimeError(f"renderUserPrompt leaf ({len(rup_leaf_code)}B) exceeds {RUP_LEAF_ROOM}B")
+
+        s24_jmp = encode_jmp_rel32(s24_va, rup_leaf_va)
+        s24_patched = s24_jmp + nops((chev_off - s24_off) - len(s24_jmp)) + CHEV_BYTES + nops(16 - len(CHEV_BYTES))
+        assert len(s24_patched) == s24_span
+
+        s24_cur = bytes(data[s24_off:s24_end])
+        if s24_cur == s24_patched:
+            s24_orig = None
+        else:
+            ups_va = pe.off_to_va(funcs["userPromptSeparator"][0])
+            expected_call = encode_call_rel32(s24_va + 22, ups_va)
+            expected_stock_head = (
+                b"\x48\x89\xe7"
+                + b"\x48\x8d\xb4\x24" + struct.pack("<I", rup_styles_off)
+                + b"\x48\x89\xc8"
+            )
+            expected_stock_tail = (
+                b"\x48\x89\x84\x24" + struct.pack("<I", slot_rptr)
+                + b"\x48\x89\x9c\x24" + struct.pack("<I", slot_rlen)
+            )
+            if not (
+                s24_span == 43
+                and s24_cur[:14] == expected_stock_head
+                and s24_cur[14] == 0xB9
+                and s24_cur[19:22] == b"\xf3\x48\xa5"
+                and s24_cur[22:27] == expected_call
+                and s24_cur[27:43] == expected_stock_tail
+            ):
+                raise RuntimeError("renderUserPrompt Site 24: unexpected userPromptSeparator call block")
+            if disasm.HAS_ICED_X86:
+                for ins_off, insn in disasm.decode_function(data, pe, (rup_s, rup_e)):
+                    target = insn.near_branch_target
+                    if target and s24_va < target < s24_end_va:
+                        raise RuntimeError(
+                            f"renderUserPrompt Site 24: unexpected branch into rule block from {hex(ins_off)}"
+                        )
+            s24_orig = s24_cur
+
+        sites.append(
+            PatchSite(
+                "palette-typography",
+                "render.renderUserPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth) & omit rule",
+                s24_va,
+                s24_off,
+                s24_orig,
+                s24_patched,
+            )
+        )
+        sites.append(
+            PatchSite(
+                "palette-typography",
+                "halloween.paint -> renderUserPrompt full-width bar & rule-zeroing leaf",
+                rup_leaf_va,
+                rup_leaf_off,
+                recoverable(data, rup_leaf_off, rup_leaf_code),
+                rup_leaf_code,
+            )
+        )
 
     # Site 22: renderUserPrompt first line `> ` -> Faint `\x1b[2m> \x1b[22m`
     cs2_va = pe.off_to_va(funcs["concatstring2"][0])
@@ -1021,8 +1156,13 @@ def _resolve_palette_and_typography_sites(
         p = c_off - 18
         if data[p] in (0x48, 0x4C) and data[p + 1] == 0x8D and data[p + 2] == 0x1D and data[p + 7] == 0xB9:
             sln = struct.unpack_from("<I", data, p + 8)[0]
-            if sln in (2, 11):
+            str_va = pe.off_to_va(p + 7) + struct.unpack_from("<i", data, p + 3)[0]
+            if sln == len(CHEV_TEXT) and str_va == chev_va:
                 s22_hits.append(p)
+            elif sln == 2:
+                str_off = pe.try_va_to_off(str_va)
+                if str_off is not None and bytes(data[str_off : str_off + 2]) == b"> ":
+                    s22_hits.append(p)
     if len(s22_hits) != 1:
         raise RuntimeError(f"renderUserPrompt Site 22: expected 1 first-line chevron load, found {len(s22_hits)}")
     s22_off = s22_hits[0]
@@ -1365,7 +1505,6 @@ def _resolve_palette_and_typography_sites(
     s34a_off, s34a_span = stb_tail_hits[0]
     s34a_va = pe.off_to_va(s34a_off)
 
-    layout = _gemini_fill(pe, funcs)[3]
     stb_leaf_off = layout["stb_leaf"]
     stb_leaf_va = pe.off_to_va(stb_leaf_off)
     rerender_va = pe.off_to_va(funcs["RerenderAll"][0])

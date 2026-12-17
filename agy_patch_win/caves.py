@@ -18,7 +18,8 @@ ELAPSED_DATA_BUDGET = 0x540
 GAP_LEAF_ROOM = 0x70
 LIGHT_LEAF_ROOM = 0xD0
 VERB_LEAF_ROOM = 0x60
-ELAPSED_CODE_ROOM = 0x260
+ELAPSED_CODE_ROOM = 0x200
+RUP_LEAF_ROOM = 0x60
 STB_LEAF_ROOM = 0x40
 COLOR_SCHEME_LEAF_ROOM = 0x60
 CODE_THEME_LEAF_ROOM = 0x120
@@ -33,7 +34,8 @@ def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dic
     light_detour = (gap_leaf + GAP_LEAF_ROOM + 15) & ~0xF
     verb_leaf = (light_detour + LIGHT_LEAF_ROOM + 15) & ~0xF
     elapsed_code = (verb_leaf + VERB_LEAF_ROOM + 15) & ~0xF
-    stb_leaf = (elapsed_code + ELAPSED_CODE_ROOM + 15) & ~0xF
+    rup_leaf = (elapsed_code + ELAPSED_CODE_ROOM + 15) & ~0xF
+    stb_leaf = (rup_leaf + RUP_LEAF_ROOM + 15) & ~0xF
     color_scheme_leaf = (stb_leaf + STB_LEAF_ROOM + 15) & ~0xF
     code_theme_leaf = (color_scheme_leaf + COLOR_SCHEME_LEAF_ROOM + 15) & ~0xF
     auto_compact_leaf = (code_theme_leaf + CODE_THEME_LEAF_ROOM + 15) & ~0xF
@@ -50,6 +52,7 @@ def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dic
         "light_detour": light_detour,
         "verb_leaf": verb_leaf,
         "elapsed_code": elapsed_code,
+        "rup_leaf": rup_leaf,
         "stb_leaf": stb_leaf,
         "color_scheme_leaf": color_scheme_leaf,
         "code_theme_leaf": code_theme_leaf,

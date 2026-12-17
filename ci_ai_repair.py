@@ -468,7 +468,7 @@ def render_sanitized_pr_body(
         "- `python -X utf8 sync_upstream.py --self-test`",
         "- `python -X utf8 auto_heal_claude.py --self-test`",
         "- `python -X utf8 ci_ai_repair.py --self-test`",
-        "- `python -X utf8 sync_upstream.py --apply --wire --accept-win64-trial --require-win64-metadata`",
+        "- `python -X utf8 sync_upstream.py --apply --wire --accept-win64-trial --accept-ai-repair --require-win64-metadata`",
         "",
     ]
     return "\n".join(lines)
@@ -549,6 +549,7 @@ def verify_and_finalize(
             "--apply",
             "--wire",
             "--accept-win64-trial",
+            "--accept-ai-repair",
             "--binary",
             str(isolated_bin),
             "--manifest-json",

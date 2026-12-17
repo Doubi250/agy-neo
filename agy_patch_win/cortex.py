@@ -880,7 +880,7 @@ def _resolve_prompt_pins_sites(
     flag_str = b"freeze-customization-prompt"
 
     flag_lea_offs: list[int] = []
-    scan_end = min(fn_end, fn_start + 0x200)
+    scan_end = min(fn_end, fn_start + 0x300)
     for off in range(fn_start, scan_end - 7):
         if data[off : off + 3] == b"\x48\x8d\x0d":  # lea rcx, [rip + disp32]
             target_va = pe.off_to_va(off + 7) + struct.unpack_from("<i", data, off + 3)[0]
@@ -902,15 +902,48 @@ def _resolve_prompt_pins_sites(
     if gate_off < fn_start:
         raise RuntimeError("PromptPins.lookupOrPin: gate offset before function start")
 
-    # Find the final `cmp byte ptr [rdx], 0; je rel32` (`80 3a 00 0f 84 <4B>`) ending the flag gate.
-    end_marker = b"\x80\x3a\x00\x0f\x84"
-    end_hits = find_all(data, end_marker, (flag_lea_off, min(fn_end, flag_lea_off + 0x80)))
-    if len(end_hits) != 1:
+    def _skip_align_nops(pos: int, limit: int) -> int:
+        while pos < limit:
+            if data[pos] == 0x90:
+                pos += 1
+            elif pos + 2 <= limit and data[pos : pos + 2] == b"\x66\x90":
+                pos += 2
+            elif pos + 3 <= limit and data[pos : pos + 3] == b"\x0f\x1f\x00":
+                pos += 3
+            elif pos + 4 <= limit and data[pos : pos + 3] == b"\x0f\x1f\x40":
+                pos += 4
+            elif pos + 5 <= limit and data[pos : pos + 4] == b"\x0f\x1f\x44\x00":
+                pos += 5
+            elif pos + 6 <= limit and data[pos : pos + 5] == b"\x66\x0f\x1f\x44\x00":
+                pos += 6
+            elif pos + 7 <= limit and data[pos : pos + 3] == b"\x0f\x1f\x80":
+                pos += 7
+            elif pos + 8 <= limit and data[pos : pos + 4] == b"\x0f\x1f\x84\x00":
+                pos += 8
+            elif pos + 9 <= limit and data[pos : pos + 5] == b"\x66\x0f\x1f\x84\x00":
+                pos += 9
+            else:
+                break
+        return pos
+
+    # Find the final `cmp byte ptr [rdx], 0; [align nop...]; je rel32` ending the flag gate.
+    win_hi = min(fn_end, flag_lea_off + 0x90)
+    resume_hits: list[int] = []
+    for cmp_off in find_all(data, b"\x80\x3a\x00", (flag_lea_off, win_hi)):
+        je_off = _skip_align_nops(cmp_off + 3, min(win_hi, cmp_off + 19))
+        if je_off + 6 <= win_hi and data[je_off : je_off + 2] == b"\x0f\x84":
+            resume_hits.append(je_off + 6)
+    if len(resume_hits) != 1:
         raise RuntimeError(
-            f"PromptPins.lookupOrPin: expected 1 final bool-flag check (`cmp byte [rdx],0; je`), found {len(end_hits)}"
+            f"PromptPins.lookupOrPin: expected 1 final bool-flag check (`cmp byte [rdx],0; je`), found {len(resume_hits)}"
         )
-    resume_off = end_hits[0] + 9  # right after `80 3a 00 0f 84 <disp32>`
-    patched = encode_jmp_rel8(pe.off_to_va(gate_off), pe.off_to_va(resume_off)) + nops(5)
+    resume_off = resume_hits[0]
+    gate_va = pe.off_to_va(gate_off)
+    resume_va = pe.off_to_va(resume_off)
+    if -128 <= (resume_va - (gate_va + 2)) <= 127:
+        patched = encode_jmp_rel8(gate_va, resume_va) + nops(5)
+    else:
+        patched = encode_jmp_rel32(gate_va, resume_va) + nops(2)
     cur = bytes(data[gate_off : gate_off + 7])
     if cur == patched:
         orig: bytes | None = None

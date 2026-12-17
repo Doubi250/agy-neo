@@ -103,6 +103,7 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
             "stringsRepeat",
             "stringsJoin",
             "concatstring2",
+            "concatstring3",
             "styleRender",
         ),
         any_of=(),
