@@ -70,18 +70,26 @@ use_local_gateway() {
   export AGY_LLM_GATEWAY_TIER_PRO="${AGY_LLM_GATEWAY_TIER_PRO:-gemini-4-carbon-high}"
 }
 
-# Only inline --settings selects the Gemini gateway. Prompt text and file paths
-# are opaque, including examples containing --hub or a modelProvider key.
+# Only inline --settings selects the Gemini gateway on the CLI. Prompt text and file paths
+# are opaque, including examples containing --hub or a modelProvider key. Public `agy --hub`
+# (v1.6.0+) uses Google sign-in by default like plain `agy`, routing to the local gateway only
+# when AGY_LOCAL_GATEWAY=on, ANTIGRAVITY_VSCODE_HOST=1, or --settings selects gemini.
 typeset -a args=("$@")
-integer gateway=0 explicit_model=0 hub=0 i
+integer gateway=0 gateway_off=0 explicit_model=0 hub=0 i
 inline_model=""
-if [[ "${AGY_LOCAL_GATEWAY:l}" == (1|true|on|yes) || ( "${1:-}" == acp && "${AGY_ACP_GATEWAY:-0}" == 1 ) ]]; then
+[[ "${AGY_LOCAL_GATEWAY:l}" == (0|false|off|no) ]] && gateway_off=1
+if (( !gateway_off )) && [[ "${AGY_LOCAL_GATEWAY:l}" == (1|true|on|yes) || ( "${1:-}" == acp && "${AGY_ACP_GATEWAY:-0}" == 1 ) ]]; then
   gateway=1
 fi
 for (( i=1; i <= ${#args}; ++i )); do
   case "${args[i]}" in
     --) break ;;
-    --hub|--hub=true) gateway=1; hub=1; continue ;;
+    --hub|--hub=true)
+      hub=1
+      (( !gateway_off )) && [[ "${ANTIGRAVITY_VSCODE_HOST:l}" == (1|true|yes) ]] && gateway=1
+      continue
+      ;;
+    --hub-port) (( ++i )); continue ;;
     --model) explicit_model=1; (( ++i )); continue ;;
     --model=*) explicit_model=1; continue ;;
     -p|--print|--prompt|-i|--prompt-interactive) (( ++i )); continue ;;
@@ -89,7 +97,7 @@ for (( i=1; i <= ${#args}; ++i )); do
     --settings=*) prefix="--settings=" ;;
     *) continue ;;
   esac
-  [[ "${AGY_LOCAL_GATEWAY:l}" == (0|false|off|no) ]] && continue
+  (( gateway_off )) && continue
   settings=${args[i]#"$prefix"}
   [[ "$settings" == *'"modelProvider"'* || "$settings" == *'"model"'* ]] || continue
   # Clear only the top-level selector so agy uses modelapiccpa with session affinity.

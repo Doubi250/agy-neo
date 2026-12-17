@@ -203,6 +203,29 @@ class ShellTests(unittest.TestCase):
                                  {"modelProvider": "", "other": {"modelProvider": "gemini"}})
             self.assertEqual(self.wrapper(*args, AGY_LOCAL_GATEWAY="off"), ["512K", "", "", *args])
 
+    def test_hub_gateway_policy(self):
+        (self.config / "agy-gateway.env").write_text("AGY_LLM_GATEWAY_MODELS=gemini-4-carbon-high\n")
+        # Public CLI --hub (v1.6.0+) defaults to Google sign-in unless gateway routing is requested.
+        self.assertEqual(self.wrapper("--hub", "--hub-port", "4401"), ["512K", "", "", "--hub", "--hub-port", "4401"])
+        # Explicit AGY_LOCAL_GATEWAY=on and VS Code host route --hub through the local gateway.
+        for env in ({"AGY_LOCAL_GATEWAY": "on"}, {"ANTIGRAVITY_VSCODE_HOST": "1"}):
+            _, models, url, *actual = self.wrapper("--hub", **env)
+            self.assertEqual(models, "gemini-4-carbon-high")
+            self.assertTrue(url)
+            self.assertEqual(actual, ["--hub"])
+        # Explicit AGY_LOCAL_GATEWAY=off overrides VS Code host and inline --settings.
+        self.assertEqual(
+            self.wrapper("--hub", ANTIGRAVITY_VSCODE_HOST="1", AGY_LOCAL_GATEWAY="off"),
+            ["512K", "", "", "--hub"],
+        )
+        # Under --hub, inline settings modelProvider=gemini enables gateway without prepending --model=.
+        settings = '{"modelProvider":"gemini","model":"gpt-6.3-astra(high)"}'
+        _, models, url, *actual = self.wrapper("--hub", "--settings", settings)
+        self.assertEqual(models, "gemini-4-carbon-high")
+        self.assertTrue(url)
+        self.assertEqual(actual[0], "--hub")
+        self.assertEqual(actual[1], "--settings")
+
     def test_gateway_model_selection(self):
         settings = '{"modelProvider":"gemini","model":"gpt-6.3-astra(high)"}'
         args = self.wrapper("--settings", settings)[3:]
@@ -224,7 +247,8 @@ class ShellTests(unittest.TestCase):
         # The CLI's estimate (12,800) and real prompt usage (153,600) need not agree.
         for version, ceiling, expected in (("1.5.28", 1048576, "30%"), ("1.5.30", 512000, "30%"),
                                            ("1.5.31", 512000, "30%"), ("1.5.32", 512000, "30%"),
-                                           ("1.5.32", 256000, "60%"), ("1.5.32", 838860, "18%")):
+                                           ("1.6.0", 512000, "30%"), ("1.6.0", 256000, "60%"),
+                                           ("1.6.0", 838860, "18%")):
             payload = {"version": version, "context_window": {
                 "total_input_tokens": 12800, "context_window_size": 1048576,
                 "used_percentage": 12800 * 100 / ceiling,
