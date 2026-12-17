@@ -80,7 +80,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         name="palette-typography",
         required=(
             "typesInit", "resolveStyles", "lipglossColor", "halloweenInit",
-            "renderUserPrompt", "concatstring2", "stringsJoin", "StickyPrompt",
+            "renderUserPrompt", "concatstring2", "concatstring3", "stringsJoin", "StickyPrompt",
             "pinHeader", "stickyPromptItem", "stickyPromptAt", "SetTerminalBackground", "RerenderAll",
         ),
         any_of=(("glamourStyle", "glamourStyleForScheme"),),

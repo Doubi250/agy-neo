@@ -223,8 +223,8 @@ class ShellTests(unittest.TestCase):
     def test_actual_usage_against_active_window(self):
         # The CLI's estimate (12,800) and real prompt usage (153,600) need not agree.
         for version, ceiling, expected in (("1.5.28", 1048576, "30%"), ("1.5.30", 512000, "30%"),
-                                           ("1.5.31", 512000, "30%"), ("1.5.31", 256000, "60%"),
-                                           ("1.5.31", 838860, "18%")):
+                                           ("1.5.31", 512000, "30%"), ("1.5.32", 512000, "30%"),
+                                           ("1.5.32", 256000, "60%"), ("1.5.32", 838860, "18%")):
             payload = {"version": version, "context_window": {
                 "total_input_tokens": 12800, "context_window_size": 1048576,
                 "used_percentage": 12800 * 100 / ceiling,

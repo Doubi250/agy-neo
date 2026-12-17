@@ -144,12 +144,17 @@ def _resolve_context_window_sites(
     s7d_start, s7d_end = funcs["stepToMessage"]
     s7d_hits = [
         o + 8
-        for o in range(s7d_start, s7d_end - 12, 4)
-        if (w0 := word(o)) & 0xFFFFFC00 == 0xB9800800  # ldrsw xR, [xR, #8]
-        and (reg := w0 & 0x1F) == ((w0 >> 5) & 0x1F)
-        and word(o + 4) == (0x7100381F | (reg << 5))  # cmp wR, #0xe (STEP_TYPE_USER_INPUT)
+        for o in range(s7d_start, s7d_end - 32, 4)
+        if (w0 := word(o)) & 0xFFFFFC00 == 0xB9800800  # ldrsw xRt, [xRn, #8]
+        and word(o + 4) == (0x7100381F | ((reg := w0 & 0x1F) << 5))  # cmp wRt, #0xe (STEP_TYPE_USER_INPUT)
         and word(o + 8) in (0x540000C0, 0x54000060)  # b.eq +0x18 (stock) | +0x0c (patched)
-        and word(o + 12) == (0x71005C1F | (reg << 5))  # cmp wR, #0x17 (STEP_TYPE_SYSTEM_MESSAGE)
+        and word(o + 12) == (0x71005C1F | (reg << 5))  # cmp wRt, #0x17 (STEP_TYPE_SYSTEM_MESSAGE)
+        and word(o + 16) == 0x54000061  # b.ne +0x0c (default limit)
+        and (w5 := word(o + 20)) & 0xFFFFFFE0 == 0xAA1F03E0  # mov xLimit, xzr
+        and (lim := w5 & 0x1F) != 31
+        and word(o + 24) == 0x14000002  # b +0x08 (skip default limit)
+        and (word(o + 28) & 0xFFE0FFFF) == (0xAA0003E0 | lim)  # mov xLimit, xDefault
+        and word(o + 32) == (0xF100001F | (lim << 5))  # cmp xLimit, #0
     ]
     if len(s7d_hits) != 1:
         raise RuntimeError(
