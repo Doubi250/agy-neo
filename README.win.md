@@ -67,9 +67,9 @@ python -X utf8 sync_upstream.py --binary D:\ProgramData\Scoop\apps\agy-neo\curre
 - **Scoop release gate (`latest_verified_win64` in [`upstream_state.json`](./upstream_state.json)) & manual repair helper ([`auto_heal_claude.py`](./auto_heal_claude.py))**:
   - `upstream_state.json` records `latest_verified_win64` (`version`, `build`, `url`, `sha512`) only after `upstream_first` and `probe_agy_win.py --wire` succeed; `Doubi250/scoop-local` gates `checkver`/`autoupdate` on this field so unadapted upstream releases are never pushed prematurely.
   - `auto_heal_claude.py` remains available for manual, opt-in invocation in an isolated Git worktree (it is no longer auto-triggered during Scoop `post_install`).
-- **Automation & privacy-hardened AI repair (`ai-repair` Environment)** (`.github/workflows/sync-upstream.yml`, [`ci_ai_repair.py`](./ci_ai_repair.py)):
-  - Runs every 12h on `windows-latest`, merges clean `upstream/main` or `--wire`-verified ARM64-only updates into `main`.
-  - When `--wire` fails on a clean/trial sync, when a scheduled `needs_manual_port` run finds matching upstream `templates/v<ver>/` with no open `auto/ai-repair-v<ver>` PR, or when `workflow_dispatch` enables `run_ai_repair`, the `ai-repair` job enters the `ai-repair` GitHub Environment (required reviewer approval, `main`-only deployment policy, Environment Secrets for API base URL/key/model, stripped GitHub tokens from AI subprocess env, redacted logs/PR body), verifies all active sites with `--wire`, and opens a review PR without auto-merging.
+- **Automation (zero-AI)** (`.github/workflows/sync-upstream.yml`, `.github/workflows/ci-win64.yml`):
+  - `sync-upstream.yml` runs every 12h on `windows-latest`, auto-merges clean `upstream/main` or `--wire`-verified ARM64-only updates into `main`, and opens/updates an `upstream-sync` Issue with `iced-x86` failure diagnostics whenever manual or external-agent x64 porting is needed.
+  - `ci-win64.yml` runs on `push` to `main`, `pull_request` to `main`, `workflow_dispatch`, and every 12h against Google's official `windows_amd64.json` release (`--wire`).
 
 ## Harness & Companion Components
 
@@ -77,4 +77,4 @@ python -X utf8 sync_upstream.py --binary D:\ProgramData\Scoop\apps\agy-neo\curre
 - **Hook** (`hooks/audio_read_guard.py`): registered under `audio-read-guard` in `~/.gemini/config/hooks.json` to block raw >500 KB WAV / >10 MB compressed audio reads and guide `ffmpeg` transcoding.
 - **`agy-powerline` Patch #8** (`agy_powerline/cache_keepalive_patch.js`): adds `BigInt`-safe 52-bit `cache_keepalive` decoding (`$cache`) reading `~/.gemini/antigravity-cli/agy-neo.conf`.
 - **`consult_gemini` MCP** (`consult_gemini_mcp.py`, `consult_gemini/`): cross-platform Hub IPC (Windows uses `127.0.0.1:0` loopback + token auth in `hub.json`, `msvcrt.locking`, detached daemon, threaded stdin reader).
-- **CI** (`.github/workflows/ci-win64.yml`): runs every 12h on `windows-latest` against Google's official `windows_amd64.json` release.
+- **CI** (`.github/workflows/ci-win64.yml`): runs on `main` pushes, PRs, and every 12h on `windows-latest` against Google's official `windows_amd64.json` release.

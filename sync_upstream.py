@@ -1423,78 +1423,8 @@ GROUP_SPECS = (
         is False
     )
 
-    # Verify post-AI-repair state advancement helper handles both trial-eligible and needs_manual_port upstream changes
-    ai_state = {"synced_commit": "0000000000000000000000000000000000000000"}
-    ai_up = {"status": "needs_manual_port", "synced_commit": ai_state["synced_commit"], "head_commit": "1111111111111111111111111111111111111111", "win64_trial_eligible": False, "needs_human": True}
-    ai_bi_ok = {"status": "verified", "needs_human": False}
-    ai_res = {"needs_human": True, "upstream": ai_up, "binary": ai_bi_ok}
-    assert finalize_verified_upstream_sync(
-        ai_state, ai_up, ai_bi_ok, ai_res, apply=True, skip_binary=False, wire=True, accept_win64_trial=True, accept_ai_repair=True
-    ) is False
-    assert ai_state["synced_commit"] == ai_up["head_commit"] and ai_up["status"] == "synced_via_ai_repair" and ai_res["needs_human"] is False
-
-    # Without --accept-ai-repair, needs_manual_port must remain blocking even if binary verified
-    ai_state2 = {"synced_commit": "0000000000000000000000000000000000000000"}
-    ai_up2 = {"status": "needs_manual_port", "synced_commit": ai_state2["synced_commit"], "head_commit": "2222222222222222222222222222222222222222", "win64_trial_eligible": False, "needs_human": True}
-    ai_res2 = {"needs_human": True, "upstream": ai_up2, "binary": ai_bi_ok}
-    assert finalize_verified_upstream_sync(
-        ai_state2, ai_up2, ai_bi_ok, ai_res2, apply=True, skip_binary=False, wire=True, accept_win64_trial=True, accept_ai_repair=False
-    ) is False
-    assert ai_state2["synced_commit"] != ai_up2["head_commit"] and ai_res2["needs_human"] is True
-
     print("[OK] sync_upstream.py self-tests passed (classify_path, parse_upstream_groups, auto_promote_templates, upstream_first, ast_inherited, win64_release_gate, win64_trial_gate)")
     return 0
-
-
-def finalize_verified_upstream_sync(
-    state: dict[str, Any],
-    up: dict[str, Any] | None,
-    bi: dict[str, Any] | None,
-    result: dict[str, Any],
-    *,
-    apply: bool,
-    skip_binary: bool,
-    wire: bool,
-    accept_win64_trial: bool,
-    accept_ai_repair: bool,
-) -> bool:
-    """Advance `synced_commit` for trial-eligible or AI-repaired upstream merges after `--wire` succeeds.
-
-    Returns `True` iff the caller should exit with code `3` (trial-eligible dry-run with `--skip-binary`).
-    """
-    if up is None:
-        return False
-    binary_verified = bi is not None and bi.get("status") == "verified" and not bi.get("needs_human")
-    if up.get("win64_trial_eligible"):
-        if apply and (accept_win64_trial or accept_ai_repair) and not skip_binary and wire and bi is not None:
-            if binary_verified:
-                state["synced_commit"] = up["head_commit"]
-                up["status"] = "synced_via_win64_trial"
-                up["synced_commit"] = up["head_commit"]
-                up["needs_human"] = False
-                result["needs_human"] = False
-            else:
-                result["needs_human"] = True
-            return False
-        if skip_binary:
-            return True
-        result["needs_human"] = True
-        return False
-
-    if (
-        accept_ai_repair
-        and apply
-        and not skip_binary
-        and wire
-        and up.get("status") == "needs_manual_port"
-        and binary_verified
-    ):
-        state["synced_commit"] = up["head_commit"]
-        up["status"] = "synced_via_ai_repair"
-        up["synced_commit"] = up["head_commit"]
-        up["needs_human"] = False
-        result["needs_human"] = False
-    return False
 
 
 def main() -> int:
@@ -1524,11 +1454,6 @@ def main() -> int:
         "--accept-win64-trial",
         action="store_true",
         help="Allow `win64_trial_eligible` upstream ARM64-only changes to advance `synced_commit` iff `--apply --wire` Windows verification succeeds.",
-    )
-    ap.add_argument(
-        "--accept-ai-repair",
-        action="store_true",
-        help="Allow CI AI-repaired `needs_manual_port` upstream merges (always opened as manual-review PRs) to advance `synced_commit` iff `--apply --wire` Windows verification succeeds.",
     )
     ap.add_argument("--json", action="store_true", help="Print JSON summary.")
     ap.add_argument("--self-test", action="store_true", help="Run hermetic unit tests and exit.")
@@ -1569,17 +1494,21 @@ def main() -> int:
         if bi["needs_human"]:
             result["needs_human"] = True
 
-    trial_exit = finalize_verified_upstream_sync(
-        state,
-        up,
-        bi,
-        result,
-        apply=args.apply,
-        skip_binary=args.skip_binary,
-        wire=args.wire,
-        accept_win64_trial=args.accept_win64_trial,
-        accept_ai_repair=args.accept_ai_repair,
-    )
+    trial_exit = False
+    if up is not None and up.get("win64_trial_eligible"):
+        if args.apply and args.accept_win64_trial and not args.skip_binary and args.wire and bi is not None:
+            if bi.get("status") == "verified" and not bi.get("needs_human"):
+                state["synced_commit"] = up["head_commit"]
+                up["status"] = "synced_via_win64_trial"
+                up["synced_commit"] = up["head_commit"]
+                up["needs_human"] = False
+                result["needs_human"] = False
+            else:
+                result["needs_human"] = True
+        elif args.skip_binary:
+            trial_exit = True
+        else:
+            result["needs_human"] = True
 
     if args.apply and json.dumps(state, sort_keys=True) != before_state:
         STATE_PATH.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
