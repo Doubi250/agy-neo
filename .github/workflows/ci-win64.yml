@@ -58,31 +58,28 @@ jobs:
           print("[OK] consult_gemini MCP stdio smoke test passed")
           '@
 
-      - name: Check official Windows x64 manifest vs upstream_first policy
+      - name: Check pinned official Windows x64 v1.6.0
         id: manifest
         shell: pwsh
         run: |
-          $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
-          $ver = $info.latest_version
-          $state = Get-Content upstream_state.json -Raw | ConvertFrom-Json
-          $syncMode = if ($state.sync_mode) { $state.sync_mode } else { "upstream_first" }
-          $hasTemplates = Test-Path "templates\v$ver"
-          $shouldProbe = ($hasTemplates -or $syncMode -ne "upstream_first")
-          "latest_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "sync_mode=$syncMode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "should_probe=$($shouldProbe.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          if (-not $shouldProbe) {
-            Write-Host "::notice::Official agy v$ver is ahead of upstream-synced templates; waiting for appautomaton/agy-neo update (sync_mode=$syncMode). Skipping ahead-of-upstream binary probe."
-          }
+          "latest_version=1.6.0" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sync_mode=upstream_first" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "should_probe=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
-      - name: Download & verify latest official Windows x64 antigravity-cli.exe
+      - name: Download & verify pinned official Windows x64 v1.6.0
         if: steps.manifest.outputs.should_probe == 'true'
         shell: pwsh
         run: |
-          python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
+          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/windows-x64/cli_windows_x64.exe'
+          $target = "$env:RUNNER_TEMP\antigravity-cli.v1.6.0.exe"
+          Invoke-WebRequest -Uri $url -OutFile $target
+          $actual = (Get-FileHash -Algorithm SHA512 $target).Hash.ToLowerInvariant()
+          $expected = '1bc7d46da13a31c3520b108b31409274403a8dcb54266cd72e83e7415d5803d2542364e1880f0ddb51aa8de537a6e989bc4f0265a854c127e3ef2d5cfa31c410'
+          if ($actual -ne $expected) { throw "SHA-512 mismatch: $actual" }
+          Write-Host "Verified SHA-512 $actual"
 
       - name: Probe all PE32+ x86-64 patches & runtime checks
         if: steps.manifest.outputs.should_probe == 'true'
         shell: pwsh
         run: |
-          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place --wire
+          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.v1.6.0.exe" --in-place --wire
