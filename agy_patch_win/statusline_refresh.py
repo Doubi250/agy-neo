@@ -446,21 +446,51 @@ def _resolve_site_15_ticker_gate(
         original: bytes | None = None
     else:
         if disasm.HAS_ICED_X86:
-            def _decode_case_block(start_off: int, label: str) -> tuple[int, list[tuple[str, int] | bytes]]:
-                shape: list[tuple[str, int] | bytes] = []
+            def _decode_case_block(start_off: int, label: str) -> tuple[int, list[object]]:
+                """Decode one select-case body, normalizing alignment-only conditional branches."""
+                decoded: list[tuple[int, object]] = []
                 end_off: int | None = None
                 for off, insn in disasm.decode_function(data, pe, (start_off, min(u_end, start_off + 200))):
                     if disasm.is_nop_insn(insn):
                         continue
-                    if insn.mnemonic in (disasm.Mnemonic.CALL, disasm.Mnemonic.JMP) and insn.op0_kind == disasm.OpKind.NEAR_BRANCH64:
-                        shape.append((str(insn.mnemonic), insn.near_branch_target))
-                    else:
-                        shape.append(bytes(data[off : off + insn.len]))
+                    decoded.append((off, insn))
                     if insn.mnemonic == disasm.Mnemonic.JMP:
                         end_off = off + insn.len
                         break
                 if end_off is None:
                     raise RuntimeError(f"userInputLoop (reworked): could not find trailing jmp in {label}")
+
+                # Go may insert different NOP padding in the duplicate case bodies.  Keep
+                # exact bytes for ordinary instructions, but compare conditional branches
+                # by mnemonic and their normalized target (non-NOP instruction index).
+                near_kinds = (
+                    disasm.OpKind.NEAR_BRANCH64,
+                    disasm.OpKind.NEAR_BRANCH32,
+                    disasm.OpKind.NEAR_BRANCH16,
+                )
+                block_offsets = [off for off, _ in decoded]
+                shape: list[object] = []
+                for off, insn in decoded:
+                    if insn.op0_kind in near_kinds:
+                        if insn.mnemonic in (disasm.Mnemonic.CALL, disasm.Mnemonic.JMP):
+                            shape.append((str(insn.mnemonic), insn.near_branch_target))
+                            continue
+                        try:
+                            target_off = pe.va_to_off(insn.near_branch_target)
+                        except (KeyError, ValueError):
+                            target_off = -1
+                        target_idx = next(
+                            (idx for idx, block_off in enumerate(block_offsets) if block_off >= target_off),
+                            None,
+                        )
+                        target = (
+                            ("internal", target_idx)
+                            if target_idx is not None and target_off >= start_off and target_off < end_off
+                            else ("external", insn.near_branch_target)
+                        )
+                        shape.append(("conditional", str(insn.mnemonic), target))
+                    else:
+                        shape.append(bytes(data[off : off + insn.len]))
                 return end_off, shape
 
             handler_end, handler_shape = _decode_case_block(handler_off, f"case {case_index}")
