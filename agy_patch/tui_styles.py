@@ -357,10 +357,22 @@ def _resolve_site_15_ticker_gate(
     twin_off = twin_va - VM_BASE
 
     # 7. The gate: 15s since the last statusline update -> triggerStatusLineUpdate, then the twin.
+    handler_len = next(
+        (
+            i + 4
+            for i in range(52, min(160, u_end - max(handler_off, twin_off)), 4)
+            if word(twin_off + i) >> 26 == 0x05
+            and (t := branch_target(word(twin_off + i), twin_off + i)) is not None
+            and u_start <= t < min(handler_off, twin_off)
+        ),
+        None,
+    )
+    if handler_len is None:
+        raise RuntimeError(f"Site 15 (reworked loop): twin {hex(twin_va)} has no loop-back branch within 160B")
     assert_unreachable(
         data,
         u_bounds,
-        (handler_off + 4, handler_off + 56),
+        (handler_off + 4, handler_off + handler_len),
         "Site 15 (reworked loop) handler interior",
     )
     gate_va = VM_BASE + handler_off
@@ -404,15 +416,17 @@ def _resolve_site_15_ticker_gate(
                 orig_words += struct.pack("<I", w)
         original = bytes(orig_words)
     else:
-        # Authoring path: the twin must be an equivalent handler — same instructions, branches
-        # compared by target — and must load the manager from the prologue's slot.
+        # Authoring path: the twin must be an equivalent handler across its full body — same
+        # instructions, external branches compared by opcode and target — and must load the
+        # manager from the prologue's slot within the 56-byte gate canvas.
         def shape(off: int) -> list:
             out = []
-            for i in range(0, 56, 4):
+            for i in range(0, handler_len, 4):
                 w = word(off + i)
-                if w >> 26 in (0x05, 0x25):
-                    t = branch_target(w, off + i)
-                    out.append(("br", VM_BASE + t) if t is not None else w)
+                t = branch_target(w, off + i)
+                if t is not None and not (off <= t < off + handler_len):
+                    op = w & 0xFC000000 if w >> 26 in (0x05, 0x25) else (w & 0xFFF8001F if (w >> 25) & 0x3F == 0x1B else w & 0xFF00001F)
+                    out.append(("br", op, VM_BASE + t))
                 else:
                     out.append(w)
             return out
