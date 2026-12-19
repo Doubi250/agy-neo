@@ -2,13 +2,13 @@
   "upstream_repo": "appautomaton/agy-neo",
   "upstream_branch": "main",
   "sync_mode": "upstream_first",
-  "synced_commit": "eff0a9d0d0e6c41df4d94f31ff56fef57c84a1d6",
-  "latest_verified_agy_version": "1.5.32",
+  "synced_commit": "5bd8ecf4c90c08839e291129e78e454e11fd91af",
+  "latest_verified_agy_version": "1.6.0",
   "latest_verified_win64": {
-    "version": "1.5.32",
-    "build": "6473668667244544",
-    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.32-6473668667244544/windows-x64/cli_windows_x64.exe",
-    "sha512": "4a5492fed2cf8ee1b1fd3918c8ea321652847832eacbe7140ae5a66f168303e5b9ed3da0383789e705b58c0048dd1f164839e26219a08e61e0c6670d16e3a3e9"
+    "version": "1.6.0",
+    "build": "6289397793030144",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/windows-x64/cli_windows_x64.exe",
+    "sha512": "46ee993d922181586014b1a216a3463fd7fab42e6d13403bd3a6211472284ba4ecf61bb6c7d26aa3fa1c5f885a2fcfb1e5c27e6886800a86a5ca782d3881d130"
   },
   "tracked_groups": [
     "context-window",
