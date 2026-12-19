@@ -1,0 +1,45 @@
+name: Verify pinned agy v1.6.0 Windows wire
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-v160-wire:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install iced-x86
+        shell: pwsh
+        run: python -m pip install --quiet --only-binary=:all: iced-x86
+
+      - name: Compile and self-tests
+        shell: pwsh
+        run: |
+          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py auto_heal_claude.py
+          python -X utf8 probe_agy_win.py --guards-only
+          python -X utf8 sync_upstream.py --self-test
+          python -X utf8 auto_heal_claude.py --self-test
+
+      - name: Download and verify pinned official v1.6.0
+        shell: pwsh
+        run: |
+          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/windows-x64/cli_windows_x64.exe'
+          $target = Join-Path $env:RUNNER_TEMP 'antigravity-cli.v1.6.0.exe'
+          Invoke-WebRequest -Uri $url -OutFile $target
+          $actual = (Get-FileHash -Algorithm SHA512 $target).Hash.ToLowerInvariant()
+          $expected = '1bc7d46da13a31c3520b108b31409274403a8dcb54266cd72e83e7415d5803d2542364e1880f0ddb51aa8de537a6e989bc4f0265a854c127e3ef2d5cfa31c410'
+          if ($actual -ne $expected) { throw "SHA-512 mismatch: $actual" }
+          Write-Host "Verified SHA-512 $actual"
+
+      - name: Probe all Windows PE patches and wire behavior
+        shell: pwsh
+        run: python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.v1.6.0.exe" --in-place --wire
