@@ -503,9 +503,13 @@ def _resolve_site_15_ticker_gate(
             for off, insn in disasm.decode_function(data, pe, u_bounds):
                 if insn.op0_kind in (disasm.OpKind.NEAR_BRANCH64, disasm.OpKind.NEAR_BRANCH32, disasm.OpKind.NEAR_BRANCH16):
                     tgt = insn.near_branch_target
-                    if handler_va < tgt < handler_va + handler_len:
+                    source_va = pe.off_to_va(off)
+                    if (
+                        handler_va < tgt < handler_va + handler_len
+                        and not (handler_va <= source_va < handler_va + handler_len)
+                    ):
                         raise RuntimeError(
-                            f"userInputLoop (reworked): branch at {hex(pe.off_to_va(off))} lands inside handler interior ({hex(tgt)})"
+                            f"userInputLoop (reworked): external branch at {hex(source_va)} lands inside handler interior ({hex(tgt)})"
                         )
         else:
             def _find_case_jmp_end(start_off: int) -> tuple[int, int] | None:
