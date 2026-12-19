@@ -624,7 +624,8 @@
  ],
  "store.(*Manager).userInputLoop -> 15s idle statusline refresh": [
   "e0487ca4a5699246",
-  "2755312e1bba487d"
+  "2755312e1bba487d",
+  "dce059918af04b72"
  ],
  "store.(*textDrip).flush -> nil next step: the same question": [
   "2ac4072cf4eaf252"

@@ -150,8 +150,22 @@ def _extract_rgba_types(data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tu
 
 def _extract_pending_deco_slots(
     data: bytes | bytearray, pe: PEInfo, pv: tuple[int, int], pd_call: int, concat3_va: int
-) -> dict[str, int]:
-    """Extract `pendingLineLayout` spill slots and branch offsets around `pendingDecoration`."""
+) -> dict[str, int | bool]:
+    """Extract `pendingLineLayout` spill slots and branch offsets around `pendingDecoration`.
+
+    Go grows the frame for the v1.6.0 idle warning path, so the `ok` byte spill
+    can move beyond the signed-disp8 window.  Accept both `movzx ecx,[rsp+u8]`
+    and the disp32 form emitted by the stock binary.
+    """
+
+    def find_ok_slot(lo: int, hi: int) -> tuple[int, bool] | None:
+        short_idx = data.find(b"\x0f\xb6\x4c\x24", lo, hi)
+        if short_idx >= 0:
+            return data[short_idx + 4], False
+        wide_idx = data.find(b"\x0f\xb6\x8c\x24", lo, hi)
+        if wide_idx >= 0:
+            return struct.unpack_from("<I", data, wide_idx + 4)[0], True
+        return None
     # Expect optional alignment NOPs then `test rbx, rbx; jne join` (`48 85 db 75 <rel8>`) after `pd_call + 5`
     test_off = None
     for cand in range(pd_call + 5, min(pv[1] - 5, pd_call + 13)):
@@ -169,11 +183,11 @@ def _extract_pending_deco_slots(
         if data[tail_off : tail_off + 4] != b"\x4c\x8b\x84\x24":
             raise RuntimeError("pendingLineLayout: unexpected patched tail start")
         len_slot = struct.unpack_from("<I", data, tail_off + 4)[0]
-        ok_idx = data.find(b"\x0f\xb6\x4c\x24", tail_off, join_off)
+        ok_info = find_ok_slot(tail_off, join_off)
         isp_idx = data.find(b"\x80\xbc\x24", tail_off, join_off)
-        if ok_idx < 0 or isp_idx < 0:
+        if ok_info is None or isp_idx < 0:
             raise RuntimeError("pendingLineLayout: missing ok/is_pending slots in patched tail")
-        ok_slot = data[ok_idx + 4]
+        ok_slot, ok_disp32 = ok_info
         is_pending_slot = struct.unpack_from("<I", data, isp_idx + 3)[0]
         after_deco_off = isp_idx + 10 + struct.unpack_from("<b", data, isp_idx + 9)[0]
         leaf_off = pe.va_to_off(decode_rel32(data, join_off, pe.off_to_va(join_off), 0xE9))
@@ -196,6 +210,7 @@ def _extract_pending_deco_slots(
             "ptr_slot": ptr_slot,
             "len_slot": len_slot,
             "ok_slot": ok_slot,
+            "ok_disp32": ok_disp32,
             "is_pending_slot": is_pending_slot,
         }
 
@@ -205,11 +220,11 @@ def _extract_pending_deco_slots(
     #     `movzx ecx, [rsp+ok_slot]` (`0f b6 4c 24 <u8>`)
     #     ... `jmp after_deco` (`eb <rel8>`)
     isp_idx = data.find(b"\x0f\xb6\x94\x24", tail_off, join_off)
-    ok_idx = data.find(b"\x0f\xb6\x4c\x24", tail_off, join_off)
-    if isp_idx < 0 or ok_idx < 0 or data[join_off - 2] != 0xEB:
+    ok_info = find_ok_slot(tail_off, join_off)
+    if isp_idx < 0 or ok_info is None or data[join_off - 2] != 0xEB:
         raise RuntimeError("pendingLineLayout: unexpected stock empty-deco tail before join")
     is_pending_slot = struct.unpack_from("<I", data, isp_idx + 4)[0]
-    ok_slot = data[ok_idx + 4]
+    ok_slot, ok_disp32 = ok_info
     after_deco_off = join_off + struct.unpack_from("<b", data, join_off - 1)[0]
 
     # Inside `join_off`:
@@ -237,6 +252,7 @@ def _extract_pending_deco_slots(
         "ptr_slot": ptr_slot,
         "len_slot": len_slot,
         "ok_slot": ok_slot,
+        "ok_disp32": ok_disp32,
         "is_pending_slot": is_pending_slot,
     }
 
@@ -666,7 +682,11 @@ def _resolve_spinner_sites(
             b"\x4d\x85\xc0",                                                 # test r8, r8
             ("jcc8", 0x5, pe.off_to_va(join_off)),                           # jne join
             b"\x31\xc0\x31\xdb\x31\xff",                                     # xor eax,eax; xor ebx,ebx; xor edi,edi
-            b"\x0f\xb6\x4c\x24" + bytes([slots["ok_slot"]]),                 # movzx ecx, byte ptr [rsp + ok_slot]
+            (
+                b"\x0f\xb6\x8c\x24" + struct.pack("<I", int(slots["ok_slot"]))
+                if bool(slots.get("ok_disp32")) or int(slots["ok_slot"]) > 0xFF
+                else b"\x0f\xb6\x4c\x24" + bytes([int(slots["ok_slot"])])
+            ),                                                               # movzx ecx, byte ptr [rsp + ok_slot]
             b"\x80\xbc\x24" + struct.pack("<I", slots["is_pending_slot"]) + b"\x00",  # cmp byte ptr [rsp+is_pending], 0
             ("jmp8", pe.off_to_va(slots["after_deco_off"])),                 # jmp after_deco
         ],

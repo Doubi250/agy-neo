@@ -81,6 +81,17 @@ TOOL_MARK_FUNCS = (
 )
 
 
+def _receiver_spill(data: bytes | bytearray, fn: tuple[int, int]) -> int | None:
+    """Return the receiver `x0` spill offset (`frame + 8`), matching `stp x0, x1` or `str x0`."""
+    want = _go_frame(data, fn) + 8
+    for _, w in _words(data, (fn[0], min(fn[1], fn[0] + 0x40))):
+        if w & 0xFFC07FFF == 0xA90007E0 and ((w >> 15) & 0x7F) * 8 == want:
+            return want
+        if (sl := _sp_slot(w, 0xF90003E0)) is not None and sl == (0, want):
+            return want
+    return None
+
+
 def _pending_line_fn(funcs: dict[str, tuple[int, int]]) -> tuple[str, tuple[int, int]]:
     """Return `(method_name, bounds)` for `pendingLineLayout` (v1.5.19+) or `pendingLineView` (<=v1.5.18)."""
     if "pendingLineLayout" in funcs:
@@ -208,7 +219,7 @@ def _elapsed_detours(
     pv_name, pv = _pending_line_fn(funcs)
     rf, cl = funcs["refreshActivityLabel"], funcs["compactingLabel"]
     frame = _go_frame(data, cl)
-    m_slot = next((((w >> 15) & 0x7F) * 8 for _, w in _words(data, (pv[0], pv[0] + 0x30)) if w & 0xFFC07FFF == 0xA90007E0), None)
+    m_slot = _receiver_spill(data, pv)
     _, _, start = _turn_start(data, rf)
     kind = start - 0x10
     stores = [
@@ -585,7 +596,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     for callee, caller in ((la, tr), (tr, rp), (rp, pv)):
         if not _calls_to(data, caller, callee[0]):
             raise RuntimeError(f"{hex(VM_BASE + callee[0])} is no longer called from {hex(VM_BASE + caller[0])}")
-    m_slot = next((((w >> 15) & 0x7F) * 8 for _, w in _words(data, (pv[0], pv[0] + 0x30)) if w & 0xFFC07FFF == 0xA90007E0), None)
+    m_slot = _receiver_spill(data, pv)
     ms_slot = next((sl[1] for _, w in _words(data, (la[0], la[0] + 0x40)) if (sl := _sp_slot(w, 0xF90003E0)) and sl[0] == 2), None)
     if m_slot is None or ms_slot is None:
         raise RuntimeError(f"{pv_name}'s m spill or runningLightAt's time spill moved")
@@ -1091,12 +1102,15 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     )
 
     # 50e-50g. pendingLineView / pendingLineLayout: always run right-hand layout, reserve budgets, call elapsedSuffix.
-    m_slot = next((((w >> 15) & 0x7F) * 8 for _, w in _words(data, (pv[0], pv[0] + 0x30)) if w & 0xFFC07FFF == 0xA90007E0), None)
+    m_slot = _receiver_spill(data, pv)
     if m_slot is None:
         raise RuntimeError(f"{pv_name}: the receiver spill is gone")
+    ac_calls = _calls_to(data, pv, ac[0])
+    if len(ac_calls) != 1:
+        raise RuntimeError(f"{pv_name}: expected one activityCandidate call, found {len(ac_calls)}")
     reserve = [
         o
-        for o, w in _words(data, pv)
+        for o, w in _words(data, (ac_calls[0], pv[1]))
         if w & 0xFFC00000 == 0xD1000000
         and ((w >> 5) & 0x1F) != 31
         and ((w >> 10) & 0xFFF) in (3, STATUS_RESERVE, LABEL_RESERVE, 50)
