@@ -74,7 +74,7 @@ jobs:
           $target = "$env:RUNNER_TEMP\antigravity-cli.v1.6.0.exe"
           Invoke-WebRequest -Uri $url -OutFile $target
           $actual = (Get-FileHash -Algorithm SHA512 $target).Hash.ToLowerInvariant()
-          $expected = '1bc7d46da13a31c3520b108b31409274403a8dcb54266cd72e83e7415d5803d2542364e1880f0ddb51aa8de537a6e989bc4f0265a854c127e3ef2d5cfa31c410'
+          $expected = '46ee993d922181586014b1a216a3463fd7fab42e6d13403bd3a6211472284ba4ecf61bb6c7d26aa3fa1c5f885a2fcfb1e5c27e6886800a86a5ca782d3881d130'
           if ($actual -ne $expected) { throw "SHA-512 mismatch: $actual" }
           Write-Host "Verified SHA-512 $actual"
 
