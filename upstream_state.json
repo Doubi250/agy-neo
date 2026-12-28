@@ -46,6 +46,7 @@
       "templates/v"
     ],
     "manual_review_prefixes": [
+      "agy_patch/ctx_ui.py",
       "skills/",
       "hooks/",
       "consult_gemini/",
@@ -88,3 +89,4 @@
     ]
   }
 }
+
