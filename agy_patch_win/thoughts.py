@@ -59,17 +59,33 @@ def _resolve_thought_grouping_sites(
         raise RuntimeError("canUpgradeTrailingThoughtToToolGroup: unexpected prologue")
 
     fl = funcs["findLastToolGroup"]
-    high_pat = b"\x41\x81\x39high\x75"
-    high_hits = [
-        o for o in find_all(data, high_pat, fl)
-        if data[o + 9 : o + 12] == b"\x48\x8b\x1b"
-        and o >= fl[0] + 6
-        and (data[o - 6 : o - 1] == b"\x49\x83\xfa\x04\x75" or data[o - 6 : o] == encode_jmp_rel8(pe.off_to_va(o - 6), pe.off_to_va(o + 9)) + nops(4))
-    ]
+    high_pat = b"\x41\x81\x39high"
+    high_hits: list[tuple[int, int]] = []
+    for o in find_all(data, high_pat, fl):
+        if o < fl[0] + 6:
+            continue
+        # Skip optional 1-2B alignment NOP (`90` or `66 90`) between `cmp dword [r9], "high"` and `jne rel8`.
+        jne_pos = o + 7
+        if data[jne_pos : jne_pos + 2] == b"\x66\x90":
+            jne_pos += 2
+        elif data[jne_pos] == 0x90:
+            jne_pos += 1
+        if jne_pos + 5 > fl[1] or data[jne_pos] != 0x75:
+            continue
+        after_jne = jne_pos + 2
+        # Distinguish the PlannerResponse/thought check from the second `high` item-copy check:
+        # - v1.6.4+: `cmp rbx, r15` (`4c 39 fb`) reloading `CortexStep.Step` interface
+        # - <= v1.6.2: `mov rbx, [rbx]` (`48 8b 1b`)
+        if data[after_jne : after_jne + 3] not in (b"\x4c\x39\xfb", b"\x48\x8b\x1b"):
+            continue
+        h_off = o - 6
+        h_patched = encode_jmp_rel8(pe.off_to_va(h_off), pe.off_to_va(after_jne)) + nops(4)
+        if data[h_off : h_off + 5] == b"\x49\x83\xfa\x04\x75" or data[h_off : h_off + 6] == h_patched:
+            high_hits.append((h_off, after_jne))
     if len(high_hits) != 1:
         raise RuntimeError(f"findLastToolGroupAbsIdx: expected 1 `high` verbosity check, found {len(high_hits)}")
-    high_off = high_hits[0] - 6
-    high_patched = encode_jmp_rel8(pe.off_to_va(high_off), pe.off_to_va(high_off + 15)) + nops(4)
+    high_off, high_after_jne = high_hits[0]
+    high_patched = encode_jmp_rel8(pe.off_to_va(high_off), pe.off_to_va(high_after_jne)) + nops(4)
 
     cm = funcs["canMergeConsecutiveThoughts"]
     it_calls = find_calls_to(data, pe, cm, pe.off_to_va(funcs["isThoughtOnlyGroup"][0]))

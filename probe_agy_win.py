@@ -49,16 +49,21 @@ def verify_audio_guard() -> None:
     with tempfile.TemporaryDirectory(prefix="agy-guard-test-") as td:
         td_path = pathlib.Path(td)
         small_wav = td_path / "small.wav"
+        mid_wav = td_path / "mid.wav"
         large_wav = td_path / "large.wav"
         large_mp3 = td_path / "large.mp3"
         note_txt = td_path / "note.txt"
         small_wav.write_bytes(b"\x00" * 1024)
-        large_wav.write_bytes(b"\x00" * (600 * 1024))
+        mid_wav.write_bytes(b"\x00" * (1024 * 1024))
+        large_wav.write_bytes(b"\x00" * (2500 * 1024))
         large_mp3.write_bytes(b"\x00" * (11 * 1024 * 1024))
         note_txt.write_text("hello", encoding="utf-8")
 
         res_small = json.loads(evaluate_payload(json.dumps({"toolCall": {"args": {"Path": str(small_wav)}}})))
         assert res_small["decision"] == "allow", f"small wav should allow: {res_small}"
+
+        res_mid = json.loads(evaluate_payload(json.dumps({"toolCall": {"args": {"Path": str(mid_wav)}}})))
+        assert res_mid["decision"] == "allow", f"1 MB wav should allow under 2 MB limit: {res_mid}"
 
         res_large_wav = json.loads(evaluate_payload(json.dumps({"toolCall": {"args": {"Path": str(large_wav)}}})))
         assert res_large_wav["decision"] == "deny" and "ffmpeg" in res_large_wav["reason"], res_large_wav
@@ -71,7 +76,7 @@ def verify_audio_guard() -> None:
 
         res_other_tool = json.loads(evaluate_payload(json.dumps({"toolCall": {"args": {"CommandLine": "echo test.wav"}}})))
         assert res_other_tool["decision"] == "allow", res_other_tool
-    print("[OK] hooks/audio_read_guard.py unit tests passed (5 cases)")
+    print("[OK] hooks/audio_read_guard.py unit tests passed (6 cases)")
 
 
 def verify_degradation_plan() -> None:
@@ -113,13 +118,17 @@ def verify_degradation_plan() -> None:
     assert set(skipped_sp) == {"spinner", "pending-verbs", "pending-line", "tool-marks", "cot-rendering", "thought-block"}, skipped_sp
     assert "cache-keepalive" in applied_sp and "context-window" in applied_sp
 
-    # 5. User exclusions toggle prompt-pins / keepalive-interval cleanly and cascade dependencies
-    _, applied_ex, skipped_ex = plan_patch_groups(dummy_ok, excluded_groups=("prompt-pins", "keepalive-interval"))
-    assert set(skipped_ex) == {"prompt-pins", "keepalive-interval"}, skipped_ex
-    assert len(applied_ex) == len(GROUP_SPECS) - 2
+    # 5. User exclusions toggle prompt-pins / keepalive-interval / context-window-ui cleanly and cascade dependencies
+    _, applied_ex, skipped_ex = plan_patch_groups(
+        dummy_ok, excluded_groups=("prompt-pins", "keepalive-interval", "context-window-ui")
+    )
+    assert set(skipped_ex) == {"prompt-pins", "keepalive-interval", "context-window-ui"}, skipped_ex
+    assert len(applied_ex) == len(GROUP_SPECS) - 3
     _, applied_ex_ka, skipped_ex_ka = plan_patch_groups(dummy_ok, excluded_groups=("cache-keepalive",))
     assert set(skipped_ex_ka) == {"cache-keepalive", "keepalive-interval"}, skipped_ex_ka
-    print("[OK] core/cosmetic tiering, exclusions & degradation unit tests passed (5 cases)")
+    _, applied_ex_cw, skipped_ex_cw = plan_patch_groups(dummy_ok, excluded_groups=("context-window",))
+    assert set(skipped_ex_cw) == {"context-window", "context-window-ui"}, skipped_ex_cw
+    print("[OK] core/cosmetic tiering, exclusions & degradation unit tests passed (6 cases)")
 
 
 def verify_ops_safety() -> None:

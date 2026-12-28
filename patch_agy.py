@@ -99,7 +99,7 @@ else:
 
 def main() -> int:
     if sys.platform == "win32":
-        return _win_main(description="Windows PE32+ x86-64 patcher for Google Antigravity CLI (`agy`, all 22 groups).")
+        return _win_main(description="Windows PE32+ x86-64 patcher for Google Antigravity CLI (`agy`, all 25 groups).")
     return _ops_main(description=__doc__)
 
 

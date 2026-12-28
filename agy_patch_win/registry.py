@@ -1,4 +1,4 @@
-"""Declarative resolver registry for all 24 Windows patch groups."""
+"""Declarative resolver registry for all 25 Windows patch groups."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .cortex import (
     _resolve_tui_brand_sites,
     _resolve_work_efficiently_sites,
 )
+from .ctx_ui import _resolve_context_window_ui_sites
 from .keepalive import _resolve_keepalive_interval_sites, _resolve_keepalive_sites
 from .pe import PEInfo, parse_pe
 from .pending import (
@@ -57,9 +58,17 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
         required=(
             "GetCheckpointConfig",
             "applyFeatureProviderCheckpointOverrideConfig",
+            "applyCheckpointExperimentOverride",
+            "getConfigFromFeatureProvider",
+            "mergeConfigsDedup",
+            "checkpointMaxTokenLimit",
             "getMaxTokensForStep",
             "stepToMessage",
             "autoCompactOverrideSpec",
+            "halloweenInit",
+            "halloweenRenderLogoWith",
+            "isAsyncSafePoint",
+            "unwinderResolveInternal",
             "osGetenv",
             "stringsTrimSpace",
         ),
@@ -67,8 +76,26 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
         resolve=lambda data, pe, funcs, ver, strict: _resolve_context_window_sites(data, pe, funcs),
     ),
     GroupSpec(
+        name="context-window-ui",
+        required=(
+            "halloweenInit",
+            "halloweenRenderLogoWith",
+            "autoCompactOverrideSpec",
+            "selectorUpdate",
+            "overrideNote",
+            "contextUpdate",
+            "contextFooter",
+            "scrollPanelHandleScroll",
+            "serverBackendContextWindow",
+        ),
+        any_of=(),
+        resolve=lambda data, pe, funcs, ver, strict: _resolve_context_window_ui_sites(data, pe, funcs),
+        tier="cosmetic",
+        depends_on=("context-window",),
+    ),
+    GroupSpec(
         name="auto-update",
-        required=("triggerUpdateShared", "osGetenv"),
+        required=("triggerUpdateShared", "envIsOnOrDefault"),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_auto_update_sites(data, pe, funcs),
     ),
@@ -80,8 +107,8 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="tool-monitors",
-        required=(),
-        any_of=(("isMonitorEnabledCore", "isMonitorEnabled"),),
+        required=("isMonitorEnabledCore",),
+        any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_monitor_sites(data, pe, funcs),
     ),
     GroupSpec(
@@ -291,14 +318,14 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="work-efficiently",
-        required=("workEfficientlyShouldInclude", "workEfficientlyReminderHook"),
+        required=("workEfficientlyShouldInclude", "prehooksInit", "prehooksDeprecatedEmptyHook"),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_work_efficiently_sites(data, pe, funcs),
     ),
     GroupSpec(
         name="subagent-models",
-        required=("populatePlatformModels", "mapaccess2Faststr"),
-        any_of=(("subagentModelsFromAvailable", "subagentModelsFromAvailableLower"),),
+        required=("populatePlatformModels", "mapaccess2Faststr", "subagentModelsFromAvailableLower"),
+        any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_subagent_model_sites(data, pe, funcs),
     ),
     GroupSpec(
@@ -311,25 +338,26 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
         name="cache-keepalive",
         required=(
             "setToolResultRoleToUser",
+            "buildGatewayHTTPRequest",
             "ccpaGenerate",
             "keepAlivePings",
-            "keepAlivesBeforeRequest",
             "trimLastBlock",
             "halloweenInit",
             "osGetenv",
-            "scheduleNextPingLocked",
-            "mapdeleteFaststr",
-            "keepAlivesPing",
-            "keepAlivesStopLocked",
             "BuildStatusLineData",
             "buildResponseFromAdminModelList",
+            "keepAliveSessionStartRequest",
+            "keepAliveSessionScheduleNextPingLocked",
+            "keepAliveSessionPing",
+            "keepAliveSessionStopLocked",
+            "keepAliveTrajectoryID",
         ),
-        any_of=((("buildGatewayHTTPRequest",), ("StreamGenerateContentFromGateway", "GenerateContentFromGateway")),),
+        any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_keepalive_sites(data, pe, funcs),
     ),
     GroupSpec(
         name="keepalive-interval",
-        required=("scheduleNextPingLocked",),
+        required=("keepAliveSessionScheduleNextPingLocked",),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_keepalive_interval_sites(data, pe, funcs),
         tier="cosmetic",

@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import struct
 
-from agy_patch.cortex import DEFAULT_AUTO_COMPACT_SPEC
+from agy_patch.cortex import CONTEXT_WINDOW_PRESETS, DEFAULT_AUTO_COMPACT_SPEC
 
 from . import disasm, prompt_templates
-
+from .caves import (
+    AUTO_COMPACT_LEAF_ROOM,
+    FUNC_FLAG_CAVE,
+    ctx_state_vas,
+    pclntab_func_flag_offset,
+    render_logo_cave_layout,
+)
 from .pe import PEInfo
 from .x64 import (
     NOP,
     PatchSite,
+    assemble_x64,
     decode_jcc_target,
     decode_rel32,
     encode_jcc_rel8,
@@ -20,34 +27,74 @@ from .x64 import (
     encode_jmp_rel32,
     find_all,
     find_calls_to,
+    find_rip_leas,
     find_unique_anchor,
     nops,
     recoverable,
 )
 
-AUTO_COMPACT_LEAF_ROOM = 0x30
 
+def _encode_auto_compact_leaf(leaf_va: int, env_seed_va: int) -> bytes:
+    """Encode the call-free `AutoCompactOverrideSpec` leaf honoring live TUI choice & seeding `env_seed`.
 
-def _encode_auto_compact_leaf(leaf_va: int) -> bytes:
-    """Encode the 23B `AutoCompactOverrideSpec` default-'512K' leaf (`call`-free, tail-`ret`)."""
-    #   test rbx, rbx ; 48 85 db
-    #   jnz  done     ; 75 0c
-    #   lea  rax, [rip+disp -> "512K"] ; 48 8d 05 <disp32>
-    #   mov  ebx, 4   ; bb 04 00 00 00
-    # done:
-    #   leave         ; c9
-    #   ret           ; c3
-    str_va = leaf_va + 19
-    disp_str = str_va - (leaf_va + 12)
-    leaf_bytes = (
-        bytes.fromhex("4885db750c488d05")
-        + struct.pack("<i", disp_str)
-        + bytes.fromhex("bb")
-        + struct.pack("<I", len(DEFAULT_AUTO_COMPACT_SPEC))
-        + bytes.fromhex("c9c3")
-        + DEFAULT_AUTO_COMPACT_SPEC
-    )
-    assert len(leaf_bytes) == 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
+    Inputs on entry (from `strings.TrimSpace` return): `rax = str.ptr`, `rbx = str.len`.
+    - If `ctx_choice` (`env_seed_va + 1`) is in 1..4, return preset `("256K","375K","512K","700K")[choice-1]`.
+    - Else if `rbx == 0` (env unset), write `env_seed = 3` (512K) and return `"512K"`.
+    - Else match 4-byte case-insensitive preset (`256K`/`375K`/`512K`/`700K`), store 1..4 (or 0) to `env_seed`,
+      and return the original `(rax, rbx)` untouched.
+    """
+    ctx_choice_va = env_seed_va + 1
+    presets_blob = b"".join(CONTEXT_WINDOW_PRESETS)
+    ops: list = [
+        ("rip_mem", b"\x0f\xb6\x0d", ctx_choice_va),        # movzx ecx, byte ptr [rip -> ctx_choice]
+        b"\x85\xc9",                                         # test ecx, ecx
+        ("jcc8", 0x4, ".check_env"),                         # je .check_env
+        b"\xff\xc9",                                         # dec ecx
+        b"\x83\xf9\x03",                                     # cmp ecx, 3
+        ("jcc8", 0x7, ".check_env"),                         # ja .check_env
+        ("lea64", (0x48, 0x05), ".presets"),                 # lea rax, [rip -> .presets]
+        b"\x48\x8d\x04\x88",                                 # lea rax, [rax + rcx*4]
+        b"\xbb\x04\x00\x00\x00",                             # mov ebx, 4
+        b"\xc9\xc3",                                         # leave; ret
+        ".check_env",
+        b"\x48\x85\xdb",                                     # test rbx, rbx
+        ("jcc8", 0x5, ".non_empty"),                         # jne .non_empty
+        b"\xb2\x03",                                         # mov dl, 3 (512K seed)
+        ("rip_mem", b"\x88\x15", env_seed_va),               # mov byte ptr [rip -> env_seed], dl
+        ("lea64", (0x48, 0x05), ".preset_512k"),             # lea rax, [rip -> "512K"]
+        b"\xbb" + struct.pack("<I", len(DEFAULT_AUTO_COMPACT_SPEC)),  # mov ebx, 4
+        b"\xc9\xc3",                                         # leave; ret
+        ".non_empty",
+        b"\x31\xd2",                                         # xor edx, edx (seed = 0)
+        b"\x48\x83\xfb\x04",                                 # cmp rbx, 4
+        ("jcc8", 0x5, ".store_seed"),                        # jne .store_seed
+        b"\x8b\x08",                                         # mov ecx, dword ptr [rax]
+        b"\x81\xc9\x00\x00\x00\x20",                         # or ecx, 0x20000000 (lowercase 4th byte)
+        ("lea64", (0x48, 0x35), ".presets"),                 # lea rsi, [rip -> .presets]
+        b"\xbf\x01\x00\x00\x00",                             # mov edi, 1
+        ".loop",
+        b"\x44\x8b\x06",                                     # mov r8d, dword ptr [rsi]
+        b"\x41\x81\xc8\x00\x00\x00\x20",                     # or r8d, 0x20000000
+        b"\x44\x39\xc1",                                     # cmp ecx, r8d
+        ("jcc8", 0x4, ".matched"),                           # je .matched
+        b"\x48\x83\xc6\x04",                                 # add rsi, 4
+        b"\xff\xc7",                                         # inc edi
+        b"\x83\xff\x04",                                     # cmp edi, 4
+        ("jcc8", 0x6, ".loop"),                              # jbe .loop
+        ("jmp8", ".store_seed"),
+        ".matched",
+        b"\x89\xfa",                                         # mov edx, edi
+        ".store_seed",
+        ("rip_mem", b"\x88\x15", env_seed_va),               # mov byte ptr [rip -> env_seed], dl
+        b"\xc9\xc3",                                         # leave; ret
+        ".presets",
+        presets_blob[:8],
+        ".preset_512k",
+        presets_blob[8:],
+    ]
+    leaf_bytes = assemble_x64(leaf_va, ops)
+    if len(leaf_bytes) > AUTO_COMPACT_LEAF_ROOM:
+        raise RuntimeError(f"AutoCompactOverrideSpec leaf ({len(leaf_bytes)}B) exceeds {AUTO_COMPACT_LEAF_ROOM}B")
     return leaf_bytes
 
 
@@ -529,7 +576,7 @@ def _resolve_context_window_sites(
         )
     )
 
-    # #7e. store.AutoCompactOverrideSpec -> default to "512K" when AGY_CLI_AUTO_COMPACT_OVERRIDE is unset
+    # #7e. store.AutoCompactOverrideSpec -> honor live TUI preset choice, seed env_seed, default "512K"
     # Put 5B `jmp leaf_va` inside trailing `int3` padding of AutoCompactOverrideSpec, and jump to it from epilogue `c9 c3`.
     ac_start, ac_end = funcs["autoCompactOverrideSpec"]
     getenv_va = pe.off_to_va(funcs["osGetenv"][0])
@@ -543,7 +590,6 @@ def _resolve_context_window_sites(
     if epi_bytes not in (b"\xc9\xc3",) and epi_bytes[0] != 0xEB:
         raise RuntimeError(f"AutoCompactOverrideSpec: unexpected epilogue bytes {epi_bytes.hex()}")
 
-    # Place 5B `jmp leaf_va` inside trailing `int3` padding of AutoCompactOverrideSpec, and jump to it from epilogue `c9 c3`.
     if epi_bytes[0] == 0xEB:
         relay_off = epi_off + 2 + struct.unpack_from("<b", data, epi_off + 1)[0]
         relay_va = pe.off_to_va(relay_off)
@@ -556,45 +602,31 @@ def _resolve_context_window_sites(
         relay_off = pad_start
         relay_va = pe.off_to_va(relay_off)
 
-    leaf_len = 19 + len(DEFAULT_AUTO_COMPACT_SPEC)
-    text_sec = pe.section(".text")
-    text_end = text_sec.raw_ptr + text_sec.raw_size
-    cave_start, cave_end = pe.text_tail_cave(data)
-
-    candidates: list[int] = []
-    if epi_bytes[0] == 0xEB and data[relay_off] == 0xE9:
-        existing_va = decode_rel32(data, relay_off, relay_va, 0xE9)
-        if existing_va is not None:
-            existing_off = pe.try_va_to_off(existing_va)
-            if existing_off is not None and bytes(data[existing_off : existing_off + leaf_len]) == _encode_auto_compact_leaf(existing_va):
-                candidates.append(existing_off)
-
-    # Prefer legacy 0x30-aligned tail slot (v1.5.22/v1.5.23), then aligned/tight tail slot, then dead `halloween.paint` cave.
-    for cand in ((text_end - AUTO_COMPACT_LEAF_ROOM) & ~0xF, (cave_start + 15) & ~0xF, cave_end - leaf_len):
-        if cave_start <= cand and cand + leaf_len <= cave_end and cand not in candidates:
-            candidates.append(cand)
-    if "halloweenPaint" in funcs:
-        from .pending import _gemini_fill
-
-        paint_leaf = _gemini_fill(pe, funcs)[3]["auto_compact_leaf"]
-        if paint_leaf not in candidates:
-            candidates.append(paint_leaf)
-
-    if not candidates:
-        raise RuntimeError(
-            f".text tail cave too small ({cave_end - cave_start}B) for AutoCompactOverrideSpec leaf and no halloween.paint cave available"
-        )
-    leaf_off = candidates[0]
+    env_seed_va, _ = ctx_state_vas(data, pe, funcs)
+    logo_layout = render_logo_cave_layout(funcs)
+    leaf_off = logo_layout["auto_compact_leaf"]
     leaf_va = pe.off_to_va(leaf_off)
-    leaf_bytes = _encode_auto_compact_leaf(leaf_va)
+    leaf_bytes = _encode_auto_compact_leaf(leaf_va, env_seed_va)
     relay_bytes = encode_jmp_rel32(relay_va, leaf_va)
     epi_patched = encode_jmp_rel8(pe.off_to_va(epi_off), relay_va)
+
+    logo_flag_off = pclntab_func_flag_offset(
+        data, pe, funcs["halloweenRenderLogoWith"][0], funcs["isAsyncSafePoint"], funcs["unwinderResolveInternal"]
+    )
 
     sites.extend(
         (
             PatchSite(
                 "context-window",
-                'store.AutoCompactOverrideSpec -> branch epilogue to default-"512K" relay',
+                "pclntab -> mark halloween.renderLogoWith leaf cave FuncFlagAsm | FuncFlagTopFrame (0x05)",
+                pe.off_to_va(logo_flag_off),
+                logo_flag_off,
+                b"\x00",
+                bytes([FUNC_FLAG_CAVE]),
+            ),
+            PatchSite(
+                "context-window",
+                'store.AutoCompactOverrideSpec -> branch epilogue to preset/default-"512K" relay',
                 pe.off_to_va(epi_off),
                 epi_off,
                 b"\xc9\xc3",
@@ -602,7 +634,7 @@ def _resolve_context_window_sites(
             ),
             PatchSite(
                 "context-window",
-                "store.AutoCompactOverrideSpec -> relay jump to .text tail leaf",
+                "store.AutoCompactOverrideSpec -> relay jump to halloween.renderLogoWith leaf",
                 relay_va,
                 relay_off,
                 b"\xCC" * 5,
@@ -610,7 +642,7 @@ def _resolve_context_window_sites(
             ),
             PatchSite(
                 "context-window",
-                '.text tail -> AutoCompactOverrideSpec leaf ("512K" default)',
+                'halloween.renderLogoWith -> AutoCompactOverrideSpec leaf (TUI preset / "512K" default)',
                 leaf_va,
                 leaf_off,
                 recoverable(data, leaf_off, leaf_bytes),
@@ -626,39 +658,45 @@ def _resolve_auto_update_sites(
 ) -> tuple[PatchSite, ...]:
     """Disable silent background updates in updater.triggerUpdateShared while keeping manual `agy update`."""
     tu_bounds = funcs["triggerUpdateShared"]
-    getenv_va = pe.off_to_va(funcs["osGetenv"][0])
-    calls = find_calls_to(data, pe, tu_bounds, getenv_va)
+    env_va = pe.off_to_va(funcs["envIsOnOrDefault"][0])
+    calls = find_calls_to(data, pe, tu_bounds, env_va)
     if len(calls) != 1:
-        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 os.Getenv call, found {len(calls)}")
+        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 env.IsOnOrDefault call, found {len(calls)}")
     ge_call = calls[0]
 
-    # Stock pattern before ge_call: `lea rax, [rip+disp]` (7B), `mov ebx, 0x1b` (5B), optional nop (3B), `call os.Getenv`
-    # Check env string is AGY_CLI_DISABLE_AUTO_UPDATE (len 27 = 0x1b)
-    if data[ge_call - 8 : ge_call - 3] == b"\xbb\x1b\x00\x00\x00":
-        lea_off = ge_call - 15
-    elif data[ge_call - 5 : ge_call] == b"\xbb\x1b\x00\x00\x00":
-        lea_off = ge_call - 12
-    else:
-        raise RuntimeError("updater.triggerUpdateShared: unexpected mov ebx, 0x1b before os.Getenv")
-    # Decode disabled target VA from `test dl, dl; jne disabled_va` after `cmp [rax], "true"`
+    # Stock pattern before `call env.IsOnOrDefault`:
+    #   lea rax, [rip -> "AGY_CLI_DISABLE_AUTO_UPDATE"] (7B: 48 8d 05 <disp32>)
+    #   mov ebx, 0x1b                                   (5B: bb 1b 00 00 00)
+    #   xor ecx, ecx                                    (2B: 31 c9)
+    #   [optional alignment nop(s)]
+    #   call env.IsOnOrDefault
+    pos = ge_call
+    while pos > tu_bounds[0] and data[pos - 1] == 0x90:
+        pos -= 1
+    if pos < tu_bounds[0] + 14 or data[pos - 7 : pos] != b"\xbb\x1b\x00\x00\x00\x31\xc9":
+        raise RuntimeError("updater.triggerUpdateShared: expected `mov ebx, 0x1b; xor ecx, ecx` before env.IsOnOrDefault")
+    lea_off = pos - 14
+
+    # Decode disabled target VA from `test cl, cl; jne disabled_va` (`84 c9` + jcc cc==5) after `call env.IsOnOrDefault`.
     disabled_va = None
-    for off in range(ge_call + 5, min(tu_bounds[1], ge_call + 0x40)):
-        if data[off : off + 2] == b"\x84\xd2":
+    for off in range(ge_call + 5, min(tu_bounds[1], ge_call + 0x28)):
+        if data[off : off + 2] == b"\x84\xc9":
             res = decode_jcc_target(data, off + 2, pe.off_to_va(off + 2))
             if res is not None and res[0] == 5:
                 disabled_va = res[2]
                 break
     if disabled_va is None:
-        raise RuntimeError("updater.triggerUpdateShared: failed to locate disabled target")
+        raise RuntimeError("updater.triggerUpdateShared: failed to locate disabled target after env.IsOnOrDefault")
+
     patched = encode_jmp_rel32(pe.off_to_va(lea_off), disabled_va) + nops(2)
     cur = bytes(data[lea_off : lea_off + 7])
     if cur != patched:
         if data[lea_off : lea_off + 3] != b"\x48\x8d\x05":
-            raise RuntimeError("updater.triggerUpdateShared: expected lea rax, [rip+disp] at !force entry")
-        env_va = pe.off_to_va(lea_off) + 7 + struct.unpack_from("<i", data, lea_off + 3)[0]
-        env_off = pe.va_to_off(env_va)
+            raise RuntimeError("updater.triggerUpdateShared: expected `lea rax, [rip+disp]` at !force entry")
+        env_str_va = pe.off_to_va(lea_off) + 7 + struct.unpack_from("<i", data, lea_off + 3)[0]
+        env_off = pe.va_to_off(env_str_va)
         if bytes(data[env_off : env_off + 27]) != b"AGY_CLI_DISABLE_AUTO_UPDATE":
-            raise RuntimeError("updater.triggerUpdateShared: os.Getenv key is not AGY_CLI_DISABLE_AUTO_UPDATE")
+            raise RuntimeError("updater.triggerUpdateShared: env.IsOnOrDefault key is not AGY_CLI_DISABLE_AUTO_UPDATE")
     return (
         PatchSite(
             "auto-update",
@@ -719,7 +757,7 @@ def _resolve_monitor_sites(
 def _resolve_work_efficiently_sites(
     data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
 ) -> tuple[PatchSite, ...]:
-    """Suppress `<work_efficiently>` prompt section and single-tool-turn reminder hook."""
+    """Suppress `<work_efficiently>` prompt section and verify the deprecated reminder hook stays empty."""
     si_start, si_end = funcs["workEfficientlyShouldInclude"]
     if si_end - si_start < 6:
         raise RuntimeError("WorkEfficientlySection.ShouldInclude smaller than 6 bytes")
@@ -728,28 +766,55 @@ def _resolve_work_efficiently_sites(
     if bytes(data[si_start : si_start + 6]) not in (si_stock, si_patched):
         raise RuntimeError("WorkEfficientlySection.ShouldInclude unexpected entry bytes")
 
-    hk_start, hk_end = funcs["workEfficientlyReminderHook"]
-    if hk_end - hk_start < 7:
-        raise RuntimeError("newWorkEfficientlyReminderHook.func1 smaller than 7 bytes")
-    hk_patched = bytes.fromhex("31c031db31c9c3")  # xor eax,eax; xor ebx,ebx; xor ecx,ecx; ret
-    return (
-        PatchSite(
-            "work-efficiently",
-            "mixins.(*WorkEfficientlySection).ShouldInclude -> false",
-            pe.off_to_va(si_start),
-            si_start,
-            si_stock,
-            si_patched,
-        ),
-        PatchSite(
-            "work-efficiently",
-            "prehooks.newWorkEfficientlyReminderHook.func1 -> return (nil, nil)",
-            pe.off_to_va(hk_start),
-            hk_start,
-            recoverable(data, hk_start, hk_patched),
-            hk_patched,
-        ),
+    si_site = PatchSite(
+        "work-efficiently",
+        "mixins.(*WorkEfficientlySection).ShouldInclude -> false",
+        pe.off_to_va(si_start),
+        si_start,
+        si_stock,
+        si_patched,
     )
+
+    init_bounds = funcs["prehooksInit"]
+    dep_bounds = funcs["prehooksDeprecatedEmptyHook"]
+    dep_va = pe.off_to_va(dep_bounds[0])
+    hook_name = b"work_efficiently_reminder"
+
+    # Verify `prehooks.init` binds `"work_efficiently_reminder"` (len 25 = 0x19) to `deprecatedEmptyHook.func1`:
+    #   lea rdx, [rip -> dep_va]        (7B)
+    #   mov [rax], rdx                  (3B: 48 89 10)
+    #   mov qword ptr [rax+0x10], 0x19  (8B: 48 c7 40 10 19 00 00 00)
+    #   lea rdx, [rip -> hook_name]     (7B)
+    #   mov [rax+8], rdx                (4B: 48 89 50 08)
+    bound: list[int] = []
+    for lea_off, rex, modrm, tva in find_rip_leas(data, pe, init_bounds):
+        if tva != dep_va or lea_off + 29 > init_bounds[1]:
+            continue
+        if data[lea_off + 7 : lea_off + 18] != b"\x48\x89\x10\x48\xc7\x40\x10" + struct.pack("<I", len(hook_name)):
+            continue
+        name_lea_off = lea_off + 18
+        if data[name_lea_off : name_lea_off + 3] != bytes([rex, 0x8D, modrm]):
+            continue
+        name_va = pe.off_to_va(name_lea_off + 7) + struct.unpack_from("<i", data, name_lea_off + 3)[0]
+        name_off = pe.try_va_to_off(name_va)
+        if (
+            name_off is not None
+            and bytes(data[name_off : name_off + len(hook_name)]) == hook_name
+            and data[name_lea_off + 7 : name_lea_off + 11] == b"\x48\x89\x50\x08"
+        ):
+            bound.append(lea_off)
+
+    # Verify `deprecatedEmptyHook.func1` returns `(nil, nil)` (`xor eax,eax; xor ebx,ebx; xor ecx,ecx; leave; ret`).
+    nil_ret = bytes.fromhex("31c031db31c9c9c3")
+    dep_rets = [o for o in find_all(data, b"\xc9\xc3", dep_bounds)]
+    dep_ret_ok = bool(dep_rets) and all(
+        r >= dep_bounds[0] + 6 and bytes(data[r - 6 : r + 2]) == nil_ret for r in dep_rets
+    )
+    if len(bound) != 1 or not dep_ret_ok:
+        raise RuntimeError(
+            f"work-efficiently: deprecatedEmptyHook verification failed (bound={len(bound)}, ret_ok={dep_ret_ok})"
+        )
+    return (si_site,)
 
 
 def _resolve_subagent_model_sites(

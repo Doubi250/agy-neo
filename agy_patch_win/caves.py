@@ -23,7 +23,9 @@ RUP_LEAF_ROOM = 0x60
 STB_LEAF_ROOM = 0x40
 COLOR_SCHEME_LEAF_ROOM = 0x60
 CODE_THEME_LEAF_ROOM = 0x120
-AUTO_COMPACT_LEAF_ROOM = 0x20
+AUTO_COMPACT_LEAF_ROOM = 0xC0
+CTX_UI_DATA_ROOM = 0x100
+CTX_UI_LEAF_ROOM = 0x200
 
 
 def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dict[str, int]:
@@ -38,8 +40,7 @@ def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dic
     stb_leaf = (rup_leaf + RUP_LEAF_ROOM + 15) & ~0xF
     color_scheme_leaf = (stb_leaf + STB_LEAF_ROOM + 15) & ~0xF
     code_theme_leaf = (color_scheme_leaf + COLOR_SCHEME_LEAF_ROOM + 15) & ~0xF
-    auto_compact_leaf = (code_theme_leaf + CODE_THEME_LEAF_ROOM + 15) & ~0xF
-    end = auto_compact_leaf + AUTO_COMPACT_LEAF_ROOM
+    end = code_theme_leaf + CODE_THEME_LEAF_ROOM
     if end > paint_end:
         raise RuntimeError(
             f"halloween.paint has {paint_end - paint_start}B; layout needs {end - paint_start}B"
@@ -56,7 +57,25 @@ def paint_cave_layout(funcs: dict[str, tuple[int, int]], gemini_len: int) -> dic
         "stb_leaf": stb_leaf,
         "color_scheme_leaf": color_scheme_leaf,
         "code_theme_leaf": code_theme_leaf,
+    }
+
+
+def render_logo_cave_layout(funcs: dict[str, tuple[int, int]]) -> dict[str, int]:
+    """Allocate non-overlapping data and executable leaf slots inside dead `halloween.renderLogoWith`."""
+    start, end = funcs["halloweenRenderLogoWith"]
+    ctx_ui_data = (end - CTX_UI_DATA_ROOM) & ~0xF
+    ctx_ui_leaf = (ctx_ui_data - CTX_UI_LEAF_ROOM) & ~0xF
+    auto_compact_leaf = (ctx_ui_leaf - AUTO_COMPACT_LEAF_ROOM) & ~0xF
+    if auto_compact_leaf < start:
+        raise RuntimeError(
+            f"halloween.renderLogoWith has {end - start}B; context-window cave needs {end - auto_compact_leaf}B"
+        )
+    return {
+        "logo_start": start,
+        "logo_end": end,
         "auto_compact_leaf": auto_compact_leaf,
+        "ctx_ui_leaf": ctx_ui_leaf,
+        "ctx_ui_data": ctx_ui_data,
     }
 
 
@@ -297,3 +316,15 @@ def halloween_logo_slices(
     if len(rows) != 2 or rows[0][0] + 16 * rows[0][1] != rows[1][0]:
         raise RuntimeError(f"halloween.init: expected two adjacent 14-row logo tables, found {rows}")
     return rows
+
+
+def ctx_state_vas(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[int, int]:
+    """Return `(env_seed_va, ctx_choice_va)` inside the dead 14-row logo slice header's cap high bytes.
+
+    Bytes `+21` (`env_seed`, 0..4) and `+22` (`ctx_choice`, 0..4) sit beside `bar-color` (`+23`)
+    in `.data`, are zero-initialized at startup (`cap == 14`), and are non-pointer bytes ignored by Go's GC.
+    """
+    hdr_va = halloween_logo_slices(data, pe, funcs)[0][2]
+    return hdr_va + 21, hdr_va + 22
