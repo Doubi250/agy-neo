@@ -1,6 +1,6 @@
 # 合并检查与上游同步流程说明（Windows x64 v1.6.4）
 
-在 PR #13 / PR #14 阶段，仓库曾临时将同步入口收敛为只读审阅，等待上游 `v1.6.1`–`v1.6.4` 的 Windows x64 适配完成。现在已完成上游 `v1.6.4`（`b7a19af45b6e4a67db67fdcb50515c67154de5c5`）的完整合并与 Windows x86-64 适配验证（25 个补丁组 / 186 个位点，含新增 `context-window-ui` 与 `KeepAliveSession` 重构），并恢复、加固了完整的合并检查与自动同步流水线。
+在 PR #13 / PR #14 阶段，仓库曾临时将同步入口收敛为只读审阅，等待上游 `v1.6.1`–`v1.6.4` 的 Windows x64 适配完成。现在已完成上游 `v1.6.4`（`b7a19af45b6e4a67db67fdcb50515c67154de5c5`）的完整合并与 Windows x86-64 适配验证（26 个补丁组 / 193 个位点，含上游 22 组及永久保留的 4 个 Windows 扩展组 `keepalive-interval`、`prompt-pins`、`oauth-custom-models`、`tui-brand`），并恢复、加固了完整的合并检查与自动同步流水线。
 
 ## 当前有效入口与职责边界
 
@@ -28,7 +28,7 @@
   1. 安装 `iced-x86`，对仓库全部 Python 包与脚本执行 `compileall`。
   2. 运行离线守卫与单测：`probe_agy_win.py --guards-only`、`sync_upstream.py --self-test`、`upstream_review.py --self-test`、`unittest`（`test_sync_production_gate`、`test_windows_ui_layout`、`test_inspect_styles`）以及 `consult_gemini_mcp.py` stdio JSON-RPC 冒烟测试。
   3. 遵循 `upstream_first` 解析待测官方 Windows x64 二进制：若官方最新版已有对应 `templates/v<ver>/` 则下载验证最新版；若官方最新版领先上游模板，则回退下载并验证 `upstream_state.json` 中锁定的 `latest_verified_win64`（绝不静默跳过二进制实测），并核对 SHA-512。
-  4. 对原厂二进制运行 `inspect_windows_ui_layout.py`，随后执行完整 `probe_agy_win.py --in-place --wire`（25 组全量解析、幂等重打补丁、本地回环 GenerateContent 行为校验、逐字节还原验证）并复核还原后的 SHA-512。
+  4. 对原厂二进制运行 `inspect_windows_ui_layout.py`，随后执行完整 `probe_agy_win.py --in-place --wire`（26 组全量解析、幂等重打补丁、本地回环 GenerateContent 行为校验、逐字节还原验证）并复核还原后的 SHA-512。
   5. 执行只读 `sync_upstream.py --skip-binary --json --report`，确认零工作区写入并输出 Job Summary。
 - **`upstream-regression`（`ubuntu-22.04`）**：
   - 安装 `zsh` 与 `jq`，校验 `statusline.sh` / `hub-wrapper.sh` 语法，运行基线差分测试 `test_statusline_upstream_ui.py` 与上游跨平台回归测试 `test_upgrade.py`、`test_maintenance.py`。

@@ -1,4 +1,4 @@
-"""Declarative resolver registry for all 25 Windows patch groups."""
+"""Declarative resolver registry for all 26 Windows patch groups."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from .cortex import (
     _resolve_auto_update_sites,
     _resolve_context_window_sites,
     _resolve_monitor_sites,
+    _resolve_oauth_custom_models_sites,
     _resolve_prompt_pins_sites,
     _resolve_prompt_template_sites,
     _resolve_subagent_model_sites,
@@ -368,6 +369,19 @@ _BASE_GROUP_SPECS: tuple[GroupSpec, ...] = (
         required=("promptPinsLookupOrPin",),
         any_of=(),
         resolve=lambda data, pe, funcs, ver, strict: _resolve_prompt_pins_sites(data, pe, funcs),
+        tier="cosmetic",
+    ),
+    GroupSpec(
+        name="oauth-custom-models",
+        required=(
+            "CustomModelsEnabled",
+            "appendCustomModels",
+            "ResolveModel",
+            "AllowCustomModels",
+            "hubCustomModelsWatch",
+        ),
+        any_of=(),
+        resolve=lambda data, pe, funcs, ver, strict: _resolve_oauth_custom_models_sites(data, pe, funcs),
         tier="cosmetic",
     ),
     GroupSpec(

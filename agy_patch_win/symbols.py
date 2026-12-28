@@ -15,9 +15,14 @@ from .paths import load_meta_cache, save_meta_cache
 from .pe import PEInfo
 
 WIN_EXTRA_SYMBOLS: dict[str, str] = {
+    "AllowCustomModels": "google3/third_party/jetski/cli/store/store.(*Manager).AllowCustomModels",
     "BannerWithInfo": "google3/third_party/jetski/cli/render/render.BannerWithInfo",
+    "CustomModelsEnabled": "google3/third_party/jetski/cli/backend/backend.(*ServerBackend).CustomModelsEnabled",
+    "ResolveModel": "google3/third_party/jetski/cli/backend/backend.ResolveModel",
+    "appendCustomModels": "google3/third_party/jetski/cli/backend/backend.(*ServerBackend).appendCustomModels",
     "collapseWhitespace": "google3/third_party/jetski/cli/render/render.collapseWhitespace",
     "glamourStyle": "google3/third_party/jetski/cli/render/render.glamourStyle",
+    "hubCustomModelsWatch": "google3/third_party/jetski/language_server/language_server.(*hubCustomModels).watch",
     "promptPinsLookupOrPin": "google3/third_party/jetski/cortex/customizations/customizations.(*PromptPins).lookupOrPin",
     "stringsReplace": "strings.Replace",
 }
@@ -25,6 +30,8 @@ WIN_EXTRA_SYMBOLS: dict[str, str] = {
 TARGET_SYMBOLS: dict[str, str] = {**UPSTREAM_TARGET_SYMBOLS, **WIN_EXTRA_SYMBOLS}
 OPTIONAL_SYMBOLS: dict[str, str] = {
     **UPSTREAM_OPTIONAL_SYMBOLS,
+    "acpServerTurnsPtrCustomModelsEnabled": "google3/third_party/jetski/cli/acp/server/server.(*serverTurns).CustomModelsEnabled",
+    "acpServerTurnsValCustomModelsEnabled": "google3/third_party/jetski/cli/acp/server/server.serverTurns.CustomModelsEnabled",
     "selectgo": "runtime.selectgo",
     "timeNewTicker": "time.NewTicker",
 }

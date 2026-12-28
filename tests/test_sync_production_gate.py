@@ -20,6 +20,12 @@ from agy_patch_win import registry as win_registry
 ROOT = Path(__file__).resolve().parent.parent
 OLD = "1" * 40
 NEW = "2" * 40
+WINDOWS_EXTRA_GROUPS = frozenset({
+    "keepalive-interval",
+    "prompt-pins",
+    "oauth-custom-models",
+    "tui-brand",
+})
 
 
 class ProductionGateTest(unittest.TestCase):
@@ -65,6 +71,8 @@ class ProductionGateTest(unittest.TestCase):
         tracked_groups = set(state.get("tracked_groups", []))
         self.assertEqual(tracked_groups, upstream_groups)
         self.assertTrue(upstream_groups.issubset(win_groups), upstream_groups - win_groups)
+        self.assertTrue(WINDOWS_EXTRA_GROUPS.issubset(win_groups), WINDOWS_EXTRA_GROUPS - win_groups)
+        self.assertEqual(win_groups, upstream_groups | WINDOWS_EXTRA_GROUPS)
 
         ver = state["latest_verified_agy_version"]
         self.assertTrue((ROOT / "templates" / f"v{ver}" / "prompt_overrides.json").is_file())

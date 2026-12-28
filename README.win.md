@@ -1,8 +1,8 @@
 # agy-neo (Windows x86-64)
 
-Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/agy-neo) (forked from [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo)) for Google Antigravity CLI (`antigravity-cli.exe`), covering all 22 upstream functional and TUI patch groups plus 3 Windows groups (`keepalive-interval`, `prompt-pins`, `tui-brand`), paired with `agy-powerline` (`$cache`) and Scoop `local/agy-neo`.
+Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/agy-neo) (forked from [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo)) for Google Antigravity CLI (`antigravity-cli.exe`), covering all 22 upstream functional and TUI patch groups plus 4 Windows groups (`keepalive-interval`, `prompt-pins`, `oauth-custom-models`, `tui-brand`), paired with `agy-powerline` (`$cache`) and Scoop `local/agy-neo`.
 
-## Scope (186 sites across 25 groups on v1.6.4)
+## Scope (193 sites across 26 groups on v1.6.4)
 
 | Group | What it does |
 | --- | --- |
@@ -29,10 +29,11 @@ Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/a
 | `cache-keepalive` | Preserves gateway `SessionId`, routes gateway requests through `KeepAliveSession`, guards nil `FeatureProvider` (`claude-keepalive-stop-on-close` + `split-claude-system-prompt`), skips subagents/placeholder models, installs `trimLastBlock` cave, honors `AGY_CACHE_MAX_TOUCHES`, and exports 52-bit pointer-keyed telemetry to `StatusLineData.CacheKeepalive` |
 | `keepalive-interval` | *(Windows extra)* Tightens `KeepAliveSession.scheduleNextPingLocked` idle touch interval from 270s (4m30s) to 210s (3m30s) |
 | `prompt-pins` | *(Windows extra)* Enables `freeze-customization-prompt` in `customizations.(*PromptPins).lookupOrPin` (1h idle / 4h max) |
+| `oauth-custom-models` | *(Windows extra)* Unlocks `customModels` & `hubCustomModels` (`jetski_state.pbtxt`) in Google OAuth CLI & ACP sessions so OAuth models (e.g. Neon) and `gemini-api://` custom models (e.g. Magpie DeepSeek) coexist in `/model` and native `/swarm` |
 | `tui-brand` | *(Windows extra)* Changes the TUI top banner & UI title from `"Antigravity CLI"` to `"Antigravity Neo"` as an immediate visual indicator that patches are loaded |
 | `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.6.4`) |
 
-> **Note**: All 22 upstream binary patch groups plus 3 Windows extras (`keepalive-interval`, `prompt-pins`, `tui-brand`) are active by default (`excluded_groups = []`). Pass `--exclude <group>` (repeatable/comma-separated) or set `AGY_NEO_EXCLUDE_GROUPS` to opt out of specific groups and their dependents. On Windows, live telemetry (`↻N XmYYs` / `↻N cool` / `✗cache`) is rendered directly by `agy-powerline` via `$cache`, while upstream `statusline.sh` / `hub-wrapper.sh` continue to be regression-tested on Ubuntu CI.
+> **Note**: All 22 upstream binary patch groups plus 4 Windows extras (`keepalive-interval`, `prompt-pins`, `oauth-custom-models`, `tui-brand`) are active by default (`excluded_groups = []`). Pass `--exclude <group>` (repeatable/comma-separated) or set `AGY_NEO_EXCLUDE_GROUPS` to opt out of specific groups and their dependents. On Windows, live telemetry (`↻N XmYYs` / `↻N cool` / `✗cache`) is rendered directly by `agy-powerline` via `$cache`, while upstream `statusline.sh` / `hub-wrapper.sh` continue to be regression-tested on Ubuntu CI.
 
 ## Usage
 
@@ -66,7 +67,7 @@ python -X utf8 upstream_review.py --skip-binary
   - Validates `upstream_state.json` schema/SHAs upfront, rejects path traversal / control characters / unknown git statuses, unconditionally escalates deleted `direct_sync` files and sensitive renames to `manual_review`, fails closed on empty or API-capped (300+) GitHub compare responses, and refuses partial writes when any blocking change is present.
   - **Shared cross-platform configs, upstream-synced prompt overrides, shared constants & symbol aliases**: `agy_patch_win/` imports symbols, `any_of` symbol aliases (`inherit_upstream_symbol_aliases`), context-window presets/bars, spinner frames, verbs, palette colors, marks, and format strings directly from `agy_patch/`, and `sync_upstream.py` uses AST diffing (`auto_inherited`) so upstream tweaks to shared constants, comments, or docstrings merge cleanly without manual porting.
   - **ARM64-only resolver edits verified by `--wire` trial (`--accept-win64-trial`)**: when upstream edits only existing resolver files (`agy_patch/*.py` excluding `ops.py`) without changing `GroupSpec` sets or normalized `site_shapes.json` keys, `sync-upstream.yml` opens a PR from `auto/sync-upstream` iff `probe_agy_win.py --wire` and all unit gates pass on Windows x64.
-  - **Tiered degradation & shared caves**: separates patch groups into **`core` (9)** and **`cosmetic` (16)** tiers (`patch_agy.py --apply --allow-degraded` skips broken cosmetic TUI groups & dependents without blocking functional fixes), resolves Go struct field offsets directly from RTTI (`pe.go_struct_field_offsets`), allocates `context-window` + `context-window-ui` leaves in dead `halloween.renderLogoWith`, and uses [`agy_patch_win/disasm.py`](./agy_patch_win/disasm.py) (`iced-x86` semantic decoding with automatic pure-stdlib fallback).
+  - **Tiered degradation & shared caves**: separates patch groups into **`core` (9)** and **`cosmetic` (17)** tiers (`patch_agy.py --apply --allow-degraded` skips broken cosmetic TUI groups & dependents without blocking functional fixes), resolves Go struct field offsets directly from RTTI (`pe.go_struct_field_offsets`), allocates `context-window` + `context-window-ui` leaves in dead `halloween.renderLogoWith`, and uses [`agy_patch_win/disasm.py`](./agy_patch_win/disasm.py) (`iced-x86` semantic decoding with automatic pure-stdlib fallback).
 - **Flagged for manual / AI x64 porting (exit code `2`)**:
   - Structural/logic AST changes inside `agy_patch/{cortex,ctx_ui,keepalive,pending,caves,thoughts,tui_styles,registry,symbols,ops}.py`, newly added or removed patch groups, `skills/` / `hooks/` / `consult_gemini` updates, or official binaries whose stock prompt SHA-256 or x64 instruction shapes broke resolver checks (with bounded `iced-x86` semantic disassembly attached to the report & `upstream-sync` Issue).
 - **Scoop release gate (`latest_verified_win64` in [`upstream_state.json`](./upstream_state.json)) & retired `auto_heal_claude.py`**:

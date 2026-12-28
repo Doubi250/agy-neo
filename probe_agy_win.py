@@ -118,12 +118,12 @@ def verify_degradation_plan() -> None:
     assert set(skipped_sp) == {"spinner", "pending-verbs", "pending-line", "tool-marks", "cot-rendering", "thought-block"}, skipped_sp
     assert "cache-keepalive" in applied_sp and "context-window" in applied_sp
 
-    # 5. User exclusions toggle prompt-pins / keepalive-interval / context-window-ui cleanly and cascade dependencies
+    # 5. User exclusions toggle Windows extras / context-window-ui cleanly and cascade dependencies
     _, applied_ex, skipped_ex = plan_patch_groups(
-        dummy_ok, excluded_groups=("prompt-pins", "keepalive-interval", "context-window-ui")
+        dummy_ok, excluded_groups=("prompt-pins", "keepalive-interval", "oauth-custom-models", "context-window-ui")
     )
-    assert set(skipped_ex) == {"prompt-pins", "keepalive-interval", "context-window-ui"}, skipped_ex
-    assert len(applied_ex) == len(GROUP_SPECS) - 3
+    assert set(skipped_ex) == {"prompt-pins", "keepalive-interval", "oauth-custom-models", "context-window-ui"}, skipped_ex
+    assert len(applied_ex) == len(GROUP_SPECS) - 4
     _, applied_ex_ka, skipped_ex_ka = plan_patch_groups(dummy_ok, excluded_groups=("cache-keepalive",))
     assert set(skipped_ex_ka) == {"cache-keepalive", "keepalive-interval"}, skipped_ex_ka
     _, applied_ex_cw, skipped_ex_cw = plan_patch_groups(dummy_ok, excluded_groups=("context-window",))

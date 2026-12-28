@@ -1029,6 +1029,220 @@ def _resolve_prompt_pins_sites(
     )
 
 
+def _resolve_custom_models_enabled_site(
+    data: bytes | bytearray,
+    pe: PEInfo,
+    fn_bounds: tuple[int, int],
+    label: str,
+) -> PatchSite:
+    """Patch a `CustomModelsEnabled` method (preserving `b.cloud != nil -> false`) to return true locally."""
+    cme_start, cme_end = fn_bounds
+    jets_hits = find_all(data, b"jets", (cme_start, cme_end))
+    if len(jets_hits) != 1:
+        raise RuntimeError(f"{label}: expected 1 `jets` immediate, found {len(jets_hits)}")
+    xor_win = (jets_hits[0], min(cme_end, jets_hits[0] + 0x28))
+    cme_patched = b"\xb8\x01\x00\x00\x00\x90"  # mov eax, 1; nop
+    candidates: list[tuple[int, bytes | None]] = []
+    for pos in sorted(set(find_all(data, b"\x31\xc9", xor_win) + find_all(data, b"\x31\xc0", xor_win))):
+        cme_off = pos + 2
+        if cme_off + 7 > cme_end or data[cme_off + 6] != 0xC3:
+            continue
+        cme_cur = bytes(data[cme_off : cme_off + 6])
+        if cme_cur == cme_patched:
+            candidates.append((cme_off, None))
+        elif cme_cur[:2] == b"\x0f\xb6" and cme_cur[4:6] == b"\x09\xc8":
+            candidates.append((cme_off, cme_cur))
+    if len(candidates) != 1:
+        raise RuntimeError(f"{label}: expected 1 `xor; movzx; or eax,ecx; ret` tail after `jets`, found {len(candidates)}")
+    cme_off, cme_orig = candidates[0]
+    return PatchSite(
+        "oauth-custom-models",
+        f"{label} -> return true for local OAuth sessions",
+        pe.off_to_va(cme_off),
+        cme_off,
+        cme_orig,
+        cme_patched,
+    )
+
+
+def _resolve_oauth_custom_models_sites(
+    data: bytes | bytearray, pe: PEInfo, funcs: dict[str, tuple[int, int]]
+) -> tuple[PatchSite, ...]:
+    """Unlock customModels & hubCustomModels (jetski_state.pbtxt) in Google OAuth CLI & ACP sessions.
+
+    Enables mixing Google OAuth models (e.g. Gemini 4 Neon via CCPA) with `gemini-api://`
+    custom models routed through `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` (e.g. local
+    Magpie DeepSeek routing groups) in the same session, ACP server, and native `/swarm`.
+    """
+    sites: list[PatchSite] = []
+
+    # 1. backend.(*ServerBackend).CustomModelsEnabled (+ inlined ACP serverTurns wrappers if present)
+    sites.append(
+        _resolve_custom_models_enabled_site(
+            data, pe, funcs["CustomModelsEnabled"], "backend.(*ServerBackend).CustomModelsEnabled"
+        )
+    )
+    for opt_key, opt_label in (
+        ("acpServerTurnsPtrCustomModelsEnabled", "acp/server.(*serverTurns).CustomModelsEnabled"),
+        ("acpServerTurnsValCustomModelsEnabled", "acp/server.serverTurns.CustomModelsEnabled"),
+    ):
+        if opt_key in funcs:
+            sites.append(_resolve_custom_models_enabled_site(data, pe, funcs[opt_key], opt_label))
+
+    # 2. backend.(*ServerBackend).appendCustomModels:
+    # Anchor on the inlined `"jets"` check followed by `cmp byte ptr [rax+disp8], 0; je rel32`
+    # (`80 78 <disp8> 00 0f 84 <rel32>`) and NOP the 6-byte `je`.
+    acm_start, acm_end = funcs["appendCustomModels"]
+    acm_scan_end = min(acm_end, acm_start + 0xA0)
+    acm_jets = find_all(data, b"jets", (acm_start, acm_scan_end))
+    if len(acm_jets) != 1:
+        raise RuntimeError(f"appendCustomModels: expected 1 `jets` immediate, found {len(acm_jets)}")
+    acm_je_hits: list[int] = []
+    for pos in range(acm_jets[0], min(acm_scan_end, acm_jets[0] + 0x38) - 9):
+        if data[pos] == 0x80 and data[pos + 1] == 0x78 and data[pos + 3] == 0x00:
+            je_pos = pos + 4
+            tail = bytes(data[je_pos : je_pos + 6])
+            if tail[:2] == b"\x0f\x84" or tail == nops(6):
+                acm_je_hits.append(je_pos)
+    if len(acm_je_hits) != 1:
+        raise RuntimeError(
+            f"appendCustomModels: expected 1 `cmp byte [rax+off], 0; je` gate, found {len(acm_je_hits)}"
+        )
+    acm_off = acm_je_hits[0]
+    acm_patched = nops(6)
+    acm_cur = bytes(data[acm_off : acm_off + 6])
+    acm_orig = None if acm_cur == acm_patched else acm_cur
+    sites.append(
+        PatchSite(
+            "oauth-custom-models",
+            "backend.(*ServerBackend).appendCustomModels -> include customModels in OAuth sessions",
+            pe.off_to_va(acm_off),
+            acm_off,
+            acm_orig,
+            acm_patched,
+        )
+    )
+
+    # 3. backend.ResolveModel:
+    # Anchor on `"Resolving model %s"` string ref in `.rdata`, then find the first
+    # `test r8, r8` (`84 <modrm>`) + 6-byte `je rel32` (or 6x NOP) gating customModelsResolver.
+    rm_start, rm_end = funcs["ResolveModel"]
+    rdata = pe.section(".rdata")
+    r_lo = rdata.va
+    r_hi = rdata.va + rdata.raw_size
+    rm_str = b"Resolving model %s"
+    rm_lea_hits: list[int] = []
+    for off in range(rm_start, min(rm_end, rm_start + 0x160) - 7):
+        if data[off] in (0x48, 0x4C) and data[off + 1] == 0x8D and (data[off + 2] & 0xC7) == 0x05:
+            target_va = pe.off_to_va(off + 7) + struct.unpack_from("<i", data, off + 3)[0]
+            if r_lo <= target_va <= r_hi - len(rm_str):
+                str_off = pe.va_to_off(target_va)
+                if bytes(data[str_off : str_off + len(rm_str)]) == rm_str:
+                    rm_lea_hits.append(off)
+    if len(rm_lea_hits) != 1:
+        raise RuntimeError(
+            f"ResolveModel: expected 1 `Resolving model %s` string ref, found {len(rm_lea_hits)}"
+        )
+    rm_win_lo = rm_lea_hits[0] + 7
+    rm_win_hi = min(rm_end, rm_win_lo + 0x40)
+    rm_je_hits: list[int] = []
+    for pos in range(rm_win_lo, rm_win_hi - 7):
+        if data[pos] == 0x84 and (data[pos + 1] & 0xC0) == 0xC0:  # test r8, r8
+            reg = data[pos + 1] & 0x07
+            if ((data[pos + 1] >> 3) & 0x07) == reg:
+                je_pos = pos + 2
+                tail = bytes(data[je_pos : je_pos + 6])
+                if tail[:2] == b"\x0f\x84" or tail == nops(6):
+                    rm_je_hits.append(je_pos)
+    if len(rm_je_hits) != 1:
+        raise RuntimeError(
+            f"ResolveModel: expected 1 `test r8, r8; je` allowCustomModels gate, found {len(rm_je_hits)}"
+        )
+    rm_off = rm_je_hits[0]
+    rm_patched = nops(6)
+    rm_cur = bytes(data[rm_off : rm_off + 6])
+    rm_orig = None if rm_cur == rm_patched else rm_cur
+    sites.append(
+        PatchSite(
+            "oauth-custom-models",
+            "backend.ResolveModel -> always include customModelsResolver in model resolution",
+            pe.off_to_va(rm_off),
+            rm_off,
+            rm_orig,
+            rm_patched,
+        )
+    )
+
+    # 4. store.(*Manager).AllowCustomModels:
+    # Leaf getter: `movzx eax, byte ptr [rax+disp]; ret` -> `mov eax, 1; nop...; ret`.
+    acm_mgr_start, acm_mgr_end = funcs["AllowCustomModels"]
+    ret_off = data.find(b"\xc3", acm_mgr_start, min(acm_mgr_end, acm_mgr_start + 0x10))
+    if ret_off < acm_mgr_start + 5:
+        raise RuntimeError(f"AllowCustomModels: unexpected getter layout (ret at +{ret_off - acm_mgr_start})")
+    getter_len = ret_off - acm_mgr_start
+    mgr_patched = b"\xb8\x01\x00\x00\x00" + nops(getter_len - 5)
+    mgr_cur = bytes(data[acm_mgr_start:ret_off])
+    if mgr_cur == mgr_patched:
+        mgr_orig: bytes | None = None
+    elif mgr_cur[:2] == b"\x0f\xb6":
+        mgr_orig = mgr_cur
+    else:
+        raise RuntimeError(f"AllowCustomModels: unexpected getter bytes: {mgr_cur.hex()}")
+    sites.append(
+        PatchSite(
+            "oauth-custom-models",
+            "store.(*Manager).AllowCustomModels -> return true",
+            pe.off_to_va(acm_mgr_start),
+            acm_mgr_start,
+            mgr_orig,
+            mgr_patched,
+        )
+    )
+
+    # 5. language_server.(*hubCustomModels).watch:
+    # Bypass the `clientName == "hub" && !useAntigravityName` guard between
+    # `test rdi, rdi; je` (`48 85 ff 0f 84`) and `test rsi, rsi; je` (`48 85 f6 0f 84`)
+    # so CLI/ACP sessions also watch `jetski_state.pbtxt` and expose custom models to `/swarm`.
+    hw_start, hw_end = funcs["hubCustomModelsWatch"]
+    hw_scan_end = min(hw_end, hw_start + 0x90)
+    rdi_hits = find_all(data, b"\x48\x85\xff\x0f\x84", (hw_start, hw_scan_end))
+    rsi_hits = find_all(data, b"\x48\x85\xf6\x0f\x84", (hw_start, hw_scan_end))
+    if len(rdi_hits) != 1 or len(rsi_hits) != 1 or rsi_hits[0] <= rdi_hits[0] + 9:
+        raise RuntimeError(
+            f"hubCustomModels.watch: expected 1 rdi/rsi nil-guard pair, found rdi={len(rdi_hits)}, rsi={len(rsi_hits)}"
+        )
+    hw_gate_off = rdi_hits[0] + 9
+    hw_resume_off = rsi_hits[0]
+    skipped_span = bytes(data[hw_gate_off:hw_resume_off])
+    if b"\x68\x75" not in skipped_span or b"\x80\x7a\x02\x62" not in skipped_span:
+        raise RuntimeError("hubCustomModels.watch: skipped span missing expected `\"hub\"` literal check")
+    hw_gate_va = pe.off_to_va(hw_gate_off)
+    hw_resume_va = pe.off_to_va(hw_resume_off)
+    if -128 <= (hw_resume_va - (hw_gate_va + 2)) <= 127:
+        hw_patched = encode_jmp_rel8(hw_gate_va, hw_resume_va) + nops(3)
+    else:
+        hw_patched = encode_jmp_rel32(hw_gate_va, hw_resume_va)
+    hw_cur = bytes(data[hw_gate_off : hw_gate_off + 5])
+    if hw_cur == hw_patched:
+        hw_orig: bytes | None = None
+    elif hw_cur[:3] == b"\x48\x83\x7f" and hw_cur[4] == 0x03:
+        hw_orig = hw_cur
+    else:
+        raise RuntimeError(f"hubCustomModels.watch: unexpected 5B gate bytes at {hex(hw_gate_off)}: {hw_cur.hex()}")
+    sites.append(
+        PatchSite(
+            "oauth-custom-models",
+            'language_server.(*hubCustomModels).watch -> enable jetski_state.pbtxt custom models in CLI/ACP /swarm',
+            hw_gate_va,
+            hw_gate_off,
+            hw_orig,
+            hw_patched,
+        )
+    )
+
+    return tuple(sites)
+
+
 def _resolve_prompt_template_sites(
     data: bytes | bytearray, pe: PEInfo, version: str, strict: bool
 ) -> tuple[PatchSite, ...]:
