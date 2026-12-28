@@ -1,688 +1,488 @@
 {
- "DefaultSerializer.stepToMessage -> disable 64K STEP_TYPE_USER_INPUT clamp": [
-  "e9207131d4420ac2"
- ],
- "TrajectoryChatConverter.getMaxTokensForStep -> disable 64K USER_INPUT clamp": [
-  "6e33c558093fb377"
- ],
- "agent_monitoring.isMonitorEnabled -> false (disable embedded and Mendel pre-tool monitors)": [
-  "158c93c1f94e4f79"
- ],
- "ansi.(*CodeBlockElement).Render -> adaptive `github` Chroma theme on light terminals": [
-  "c9ecc984c52e940d"
- ],
- "codeassistclient.(*CodeAssistClient).GenerateContentFromGateway -> preserve GenerateContentRequest.SessionId on gateway requests": [
-  "e9e3926da1f8c28b"
- ],
- "codeassistclient.(*CodeAssistClient).StreamGenerateContentFromGateway -> preserve GenerateContentRequest.SessionId on gateway requests": [
-  "e9e3926da1f8c28b"
- ],
- "codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest -> preserve GenerateContentRequest.SessionId on gateway requests": [
-  "e9e3926da1f8c28b"
- ],
- "config.applyCheckpointExperimentOverride -> check token limit only on success": [
-  "ae4fb47c7ec66802"
- ],
- "config.applyCheckpointExperimentOverride -> clear non-nil experiment MaxTokenLimit before merge": [
-  "5872340a19592890"
- ],
- "config.applyCheckpointExperimentOverride -> share default return when disabled": [
-  "826fa0513e14f171"
- ],
- "config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit": [
-  "8db83f9833aba2f0"
- ],
- "cortex.(*CascadeManager).populatePlatformModels -> bypass \"enable-subagent-dropdown-models\" gate (unlock explicit subagent models)": [
-  "a1aa95f664a050e6"
- ],
- "halloween.init -> reserve __noptrbss uint64 (packed telemetry)": [
-  "c9ecc984c52e940d"
- ],
- "halloween.init -> reserve __noptrbss uint64 (session hash)": [
-  "c9ecc984c52e940d"
- ],
- "halloween.init.0 -> Halloween is not registered (its logo rows hold the spinner frames)": [
-  "c9ecc984c52e940d"
- ],
- "halloween.init.1 -> return early so 'halloween' is never registered in logo.registry": [
-  "1ba3faa43171395a"
- ],
- "halloween.paint -> elapsedSuffix's effort tables and state formats": [
-  "6a494d4b967bcd33",
-  "7f0e122f831f0af2",
-  "8bfd2f0abe7a1280"
- ],
- "halloween.paint -> the breathing star's frames, the Gemini band, the long-turn colors, the pending line's verbs, and the tool marks": [
-  "28119556bb8e78ec",
-  "4e9616ff532eb62c"
- ],
- "halloween.renderLogoWith -> AutoCompactOverrideSpec leaf: return \"512K\" when env override is unset": [
-  "3c1bc4246a32eb77"
- ],
- "halloween.renderLogoWith -> adaptive light/dark code-theme & markdown-cache leaves": [
-  "1905d21c6db92f8e"
- ],
- "halloween.renderLogoWith -> elapsedSuffix's two detours and effort matcher": [
-  "ab3e6d77dd011bd8"
- ],
- "halloween.renderLogoWith -> pendingLineLayout's leaf: a blank row above the line, under any decoration": [
-  "714daae5516458ea"
- ],
- "halloween.renderLogoWith -> runningLightAt's leaf: seconds into the turn -> a color from blue through purple to rose": [
-  "dcadb72dca041846"
- ],
- "jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice (disable cross-process restart auto-resume)": [
-  "b4201b5ad27f77f8"
- ],
- "mixins.(*WorkEfficientlySection).ShouldInclude -> false (omit <work_efficiently> in all auth modes)": [
-  "dbf1e48e8906b2c7"
- ],
- "model.(*ConversationModel).activityCandidate -> Compacting shows its plain label": [
-  "4cd5395fbe37963a",
-  "e9207131d4420ac2"
- ],
- "model.(*ConversationModel).activityCandidate -> Thinking shows its label, not the thought": [
-  "e9207131d4420ac2",
-  "4cd5395fbe37963a"
- ],
- "model.(*ConversationModel).activityCandidate -> generating, thinking, running: one of 24 verbs per turn": [
-  "224bff34dd3c4529"
- ],
- "model.(*ConversationModel).activityCandidate -> past Thinking, go pick the verb": [
-  "61835a965c00a370"
- ],
- "model.(*ConversationModel).pendingLineLayout -> `…` after the text, not `...`": [
-  "00301e07eb8dfd89"
- ],
- "model.(*ConversationModel).pendingLineLayout -> a non-empty line takes the decoration's join too": [
-  "153a8c0764d89bf8"
- ],
- "model.(*ConversationModel).pendingLineLayout -> lay out text, suffix, status even with no status": [
-  "ae4fb47c7ec66802"
- ],
- "model.(*ConversationModel).pendingLineLayout -> padding comes from elapsedSuffix(m, pad)": [
-  "e58bf8c8c4f64329"
- ],
- "model.(*ConversationModel).pendingLineLayout -> statusSlot.fitWithScroll gives 36 columns to the suffix": [
-  "292db247e03a3690"
- ],
- "model.(*ConversationModel).pendingLineLayout -> suppress upstream phase timer (keep turn-wide aside)": [
-  "e6d70394d0931476"
- ],
- "model.(*ConversationModel).pendingLineLayout -> the frame keeps its one space; no second": [
-  "db453276c8697538"
- ],
- "model.(*ConversationModel).pendingLineLayout -> the join sets up in the gap's leaf": [
-  "10d4f3399eae7f0c"
- ],
- "model.(*ConversationModel).pendingLineLayout -> the text gives 10 columns to the bare timer": [
-  "bdc5c2efa50a15de"
- ],
- "model.(*ConversationModel).pendingLineView -> `…` after the text, not `...`": [
-  "00301e07eb8dfd89"
- ],
- "model.(*ConversationModel).pendingLineView -> a non-empty line takes the decoration's join too": [
-  "35af6daa88f94491"
- ],
- "model.(*ConversationModel).pendingLineView -> lay out text, suffix, status even with no status": [
-  "ae4fb47c7ec66802"
- ],
- "model.(*ConversationModel).pendingLineView -> padding comes from elapsedSuffix(m, pad)": [
-  "31f67de5b61bc245",
-  "a0dc4cf363fa4169"
- ],
- "model.(*ConversationModel).pendingLineView -> statusSlot.fit gives 36 columns to the suffix": [
-  "700bab2bd91b5f7d",
-  "292db247e03a3690"
- ],
- "model.(*ConversationModel).pendingLineView -> suppress upstream phase timer (keep turn-wide aside)": [
-  "e6d70394d0931476"
- ],
- "model.(*ConversationModel).pendingLineView -> the frame keeps its one space; no second": [
-  "db453276c8697538"
- ],
- "model.(*ConversationModel).pendingLineView -> the join sets up in the gap's leaf": [
-  "3ada1dca97c0867c"
- ],
- "model.(*ConversationModel).pendingLineView -> the text gives 10 columns to the bare timer": [
-  "bdc5c2efa50a15de"
- ],
- "model.(*ConversationModel).pinHeader -> 1-line sticky header height": [
-  "bdc5c2efa50a15de"
- ],
- "model.(*ConversationModel).populateLayout -> the pending row is reserved twice: the gap, then the line": [
-  "4d2d01ff8b3778d9",
-  "2825fb056c5421a1",
-  "a42d3cf85100121d"
- ],
- "model.(*ConversationModel).refreshActivityLabel -> stamp the start for every busy state": [
-  "491baecbde00f3eb"
- ],
- "model.(*ConversationModel).renderPendingLight -> always light with the theme path, as Halloween": [
-  "61396d554734907c",
-  "c7b3111cc20aab66"
- ],
- "model.(*ConversationModel).renderPendingLight -> at `medium` speed the band moves a column per 100 ms": [
-  "9cf579ff0dd4639d",
-  "18f6a3ab7614245a"
- ],
- "model.(*ConversationModel).renderPendingLight -> at the default speed the band moves a column per 100 ms": [
-  "9cf579ff0dd4639d",
-  "18f6a3ab7614245a"
- ],
- "model.(*ConversationModel).stickyPromptAt -> 1-line sticky header click hit-test": [
-  "2e935944ef304b15"
- ],
- "model.(*ConversationModel).stickyPromptItem -> 1-line sticky header threshold": [
-  "c2b3a795669471d6"
- ],
- "model.compactingLabel -> elapsedSuffix(m, pad): ` (8s ⋅ thinking)`, faint, of the time since the start": [
-  "2a39830d19abab52"
- ],
- "model.fitPendingLabel -> `…` after the text, not `...`": [
-  "00301e07eb8dfd89"
- ],
- "model.renderStepRow @+0x194 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "model.renderStepRow @+0x2c0 -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "modelapiccpa.(*Client).Generate -> route nil FeatureProvider through keepAlivePings": [
-  "5098056eaa9c4f98"
- ],
- "modelapiccpa.(*Client).Generate -> route nil featureProviderResolver through keepAlivePings": [
-  "8a3d27cb723de7a9"
- ],
- "modelapiccpa.(*Client).Generate -> skip split-claude-system-prompt when FeatureProvider is nil": [
-  "40a7e8c4016b1405"
- ],
- "modelapiccpa.(*keepAlives).beforeRequest -> jump to custom-gateway model keepalive guard": [
-  "28e1ce8150337118",
-  "4d74bcfe13ad14ef"
- ],
- "modelapiccpa.(*keepAlives).beforeRequest -> skip keepalive on all subagents (parent_cascade_id set)": [
-  "698b5cb1b7d44800"
- ],
- "modelapiccpa.(*keepAlives).beforeRequest -> skip keepalive on custom gateway placeholder models": [
-  "2bddd006d758d595"
- ],
- "modelapiccpa.(*keepAlives).beforeRequest -> skip trimLastBlock to preserve full prompt prefix": [
-  "c9ecc984c52e940d"
- ],
- "modelapiccpa.(*keepAlives).ping -> publish exhausted keepalive telemetry": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).ping -> publish failed #1 keepalive telemetry": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).ping -> publish failed #2 keepalive telemetry": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).ping -> publish failed #3 keepalive telemetry": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).ping -> publish failed #4 keepalive telemetry": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).scheduleNextPingLocked -> publish live keepalive telemetry": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).stopLocked -> clear keepalive telemetry on stop": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.(*keepAlives).stopLocked -> clear stale keepalive telemetry on miss exit": [
-  "7db5b4a2d055855e"
- ],
- "modelapiccpa.buildPingRequest -> skip trimLastBlock to preserve full prompt prefix": [
-  "c9ecc984c52e940d"
- ],
- "modelapiccpa.keepAlivePings -> read AGY_CACHE_MAX_TOUCHES (default 4, 0 disables)": [
-  "87b3e811b03d5ed7"
- ],
- "modelapiccpa.keepAliveTrajectoryID -> skip keepalive on all subagents (parent_cascade_id set)": [
-  "698b5cb1b7d44800"
- ],
- "modelapiccpa.trimLastBlock -> keepalive telemetry helpers and CacheKeepalive abi.Name": [
-  "55d019ab133d8f8b",
-  "af58226f8191d040",
-  "9ac6dd48a28a130a",
-  "59bdbd3fec47111f"
- ],
- "prehooks.newWorkEfficientlyReminderHook.func1 -> return (nil, nil) at entry (suppress single-tool reminders)": [
-  "de8151f0e331e787"
- ],
- "render.(*markdownCache).render -> verify light/dark polarity before caching markdown": [
-  "6e97149b0446a430",
-  "cfa0af6c45ced986"
- ],
- "render.HighlightCode -> adaptive `light` (`github`) code preview on light terminals": [
-  "c9ecc984c52e940d"
- ],
- "render.RenderBackgroundCommandOutput @+0x20 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.RenderBackgroundCommandOutput @+0x80 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.RenderSubagentItem @+0x60 -> `⋆`": [
-  "8cb21e01aac21050"
- ],
- "render.RenderSubagentItem @+0x64 -> `⋆`": [
-  "8cb21e01aac21050"
- ],
- "render.RenderSubagentItem @+0x68 -> `⋆`": [
-  "8cb21e01aac21050"
- ],
- "render.RenderSubagentItem @+0x70 -> `⋆`": [
-  "8cb21e01aac21050"
- ],
- "render.RunningDot @+0x24 -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "render.RunningDot @+0x84 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.RunningLightWindow -> short text swings back and forth too, at its own step": [
-  "5b6aeff329308702"
- ],
- "render.StatusMarker @+0x114 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.StatusMarker @+0x174 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.StatusMarker @+0x48 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.StatusMarker @+0xb4 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.StickyPrompt -> dimmed Faint `> ` chevron (\\x1b[2m> \\x1b[22m)": [
-  "bde75f5b151dfd25"
- ],
- "render.StickyPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth)": [
-  "10662bcda4dbeffc"
- ],
- "render.StickyPrompt -> return 1-line sticky header slice (len=1)": [
-  "c259553a87c14c08"
- ],
- "render.StickyPrompt -> skip `───` horizontal rule construction": [
-  "aaec0330ed154838"
- ],
- "render.StickyPrompt -> skip `───` rule styling": [
-  "7a8b2d3cf8cc5e2c"
- ],
- "render.StickyPrompt dead span (Site #29) -> color-scheme event matcher": [
-  "395ef1a8232f24bc"
- ],
- "render.collapsedThinkingSnippet -> ` (<first line>)` instead of the last paragraph": [
-  "76471b69dc7ccd85"
- ],
- "render.collapsedThinkingSnippet -> fit to the width minus the collapsed CoT header": [
-  "bdc5c2efa50a15de"
- ],
- "render.glamourStyle -> inline `code` check uses palette[+0x0d0] (ANSI 3)": [
-  "a4da03e3835e8da3"
- ],
- "render.glamourStyle -> inline `code` color uses palette[+0x0d0] (ANSI 3)": [
-  "5255a4048401e14d",
-  "1822be489bb36d69"
- ],
- "render.glamourStyleForScheme -> inline `code` check uses palette[+0x0d0] (ANSI 3)": [
-  "a4da03e3835e8da3"
- ],
- "render.glamourStyleForScheme -> inline `code` color uses palette[+0x0d0] (ANSI 3)": [
-  "5255a4048401e14d"
- ],
- "render.isInFlightThinkingOnly -> false (keep live thoughts visible while running)": [
-  "158c93c1f94e4f79"
- ],
- "render.newMarkdownInputs -> include light/dark polarity in markdownCache key": [
-  "4dce6c49e80c62cc",
-  "0247325e45820b1d"
- ],
- "render.renderCommandOutput -> `⎿` elbow in the reply's faint style, not the user bar's": [
-  "1dc6ae0587d35053"
- ],
- "render.renderOutputLines -> `⎿` elbow in the reply's faint style, not the user bar's": [
-  "38a88f35079a37b9"
- ],
- "render.renderOutputLines -> `⎿` elbow in the reply's faint style, not the user bar's [2]": [
-  "38a88f35079a37b9"
- ],
- "render.renderStyledLines -> `⎿` elbow in the reply's faint style, not the user bar's": [
-  "38a88f35079a37b9"
- ],
- "render.renderUserPrompt -> dimmed Faint `> ` chevron (\\x1b[2m> \\x1b[22m)": [
-  "b66df6e29b5c71e7"
- ],
- "render.renderUserPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth)": [
-  "a458fb277cca6c40",
-  "41800ec80e30f017"
- ],
- "render.renderUserPrompt -> omit `───` horizontal rule above user prompt": [
-  "d1472ffc11ccfbcb",
-  "1822be489bb36d69"
- ],
- "render.resolveStyles -> PromptChevron (`>` in input box) native Faint (\\x1b[2m)": [
-  "883e32a493012602"
- ],
- "render.resolveStyles -> Styles[+0x0000] (UserPrompt) Regular + adaptive 256-color bg": [
-  "60a49109820be1bd"
- ],
- "render.resolveStyles -> Styles[+0x0288] (ToolName `Bash`/`Edit`/`Read`) colorless Bold": [
-  "1822be489bb36d69"
- ],
- "render.resolveStyles -> Styles[+0x0510] (ToolArgs `(xxx)` & CoT header) native Faint (\\x1b[2m)": [
-  "883e32a493012602"
- ],
- "render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)": [
-  "883e32a493012602",
-  "30389e036ba238d5"
- ],
- "render.semanticMilestoneLines @+0x3d8 -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "render.semanticMilestoneLines @+0x408 -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "render.semanticMilestoneLines @+0x40c -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "render.semanticMilestoneLines @+0x964 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.semanticMilestoneLines @+0x994 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.semanticMilestoneLines @+0x9fc -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0x104 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0x10c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0x168 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0x16c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0x174 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0x17c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.statusMarker @+0xfc -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.stepContent -> a collapsed thought keeps its snippet beside an answer": [
-  "109e31809051f362"
- ],
- "render.stepContent -> a collapsed thought's header is `∴ <header>`": [
-  "73e261ce1ae0a367",
-  "b6705b4978b8348a"
- ],
- "render.stepContent -> a running thought in the full branch: empty header, straight to the body": [
-  "e03822a46af53499",
-  "c75e29740e32440e"
- ],
- "render.stepContent -> an expanded running thought uses the headerless full block": [
-  "1822be489bb36d69"
- ],
- "render.stepContent -> collapsed thoughts leave out the token count; expanded ones keep it": [
-  "56987dfab69979af",
-  "df24c02cb290d6d6"
- ],
- "render.stepContent -> mutate CoT header `▾ Thought...` to `∴ Thought...`": [
-  "d04e3cf1d7f67001"
- ],
- "render.stepContent -> the CoT block is body, then its `∴ Thought for` line": [
-  "502fe14213700ba3"
- ],
- "render.stepContent -> the CoT header asks whether the thought is expanded before its token count": [
-  "b15032230242ce1b",
-  "079d4b1e169c1922"
- ],
- "render.stepContent -> the collapsed header's `Sprintf` becomes `concatstring2`": [
-  "c9ecc984c52e940d"
- ],
- "render.stepContent -> the collapsed snippet joins its header on one line": [
-  "db453276c8697538"
- ],
- "render.stepContent -> the collapsed snippet loses its two-space indent": [
-  "aa6c0275e6ac3f70"
- ],
- "render.stepContent -> the mark before the snippet, not the suffix after it": [
-  "f65ee2b16557f177"
- ],
- "render.stepContent -> the running thought leads with `∴ `, without its own `(8s)`": [
-  "cb9485055272b2a2"
- ],
- "render.stripMarkdownFormatting -> collapse CoT `\\n\\n\\n` to `\\n\\n` (1 empty line between paragraphs)": [
-  "b72f6489c8c8eb95"
- ],
- "render.thoughtBodyRows -> omit 2-space leading indent on CoT body paragraphs": [
-  "aa6c0275e6ac3f70"
- ],
- "render.thoughtBodyRows -> style CoT body paragraphs with Faint + Italic (\\x1b[2;3m)": [
-  "10662bcda4dbeffc"
- ],
- "render.toolMarker @+0x11c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x124 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x128 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x12c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x1b0 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x1b4 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x1bc -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x1c0 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x1c4 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x21c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x224 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x22c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x234 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x238 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x23c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x288 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x294 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x29c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x2a4 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x2a8 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x2ac -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x30c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x314 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x318 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.toolMarker @+0x31c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x150 -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x154 -> `⊹`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x1bc -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x1c0 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x228 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x22c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x7c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0x80 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0xe8 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowAgentRow @+0xec -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowCallRow @+0x104 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowCallRow @+0x15c -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowCallRow @+0x54 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowCallRow @+0xac -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x174 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x178 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x180 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x188 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x1e0 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x1e8 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x1f0 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x1f8 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x60 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "render.workflowMarker @+0x64 -> `⋆`": [
-  "00301e07eb8dfd89"
- ],
- "store.(*Manager).SetTerminalBackground -> live Dark(237)/Light(254) user bar + RerenderAll": [
-  "9ce6fb815f26b1cf"
- ],
- "store.(*Manager).userInputLoop -> 15s idle statusline refresh": [
-  "e0487ca4a5699246",
-  "2755312e1bba487d",
-  "dce059918af04b72"
- ],
- "store.(*textDrip).flush -> nil next step: the same question": [
-  "2ac4072cf4eaf252"
- ],
- "store.(*textDrip).flush -> no next step: go ask whether the answer is still empty": [
-  "e9057c0d8f7f0d76"
- ],
- "store.(*textDrip).flush -> skip the verbose log; empty answer: hand over the thinking step": [
-  "b67db4379fb82814"
- ],
- "store.AutoCompactOverrideSpec -> default to \"512K\" when AGY_CLI_AUTO_COMPACT_OVERRIDE is unset": [
-  "7db5b4a2d055855e"
- ],
- "store.BuildStatusLineData -> populate StatusLineData.CacheKeepalive from in-process telemetry": [
-  "7db5b4a2d055855e"
- ],
- "store.canMergeConsecutiveThoughts -> a thought never joins the tool group before it": [
-  "a4da03e3835e8da3"
- ],
- "store.canUpgradeTrailingThoughtToToolGroup -> never (a tool call does not absorb the thought before it)": [
-  "dd609dea166e6213"
- ],
- "store.findLastToolGroupAbsIdx -> a step with thought stops the scan at every verbosity": [
-  "7679491eeac7dd9e"
- ],
- "swarm.StatusRow @+0x2dc -> `✦`": [
-  "00301e07eb8dfd89"
- ],
- "tea.(*Program).translateInputEvent -> light/dark notification becomes an OSC 11 background query": [
-  "8ee02d125c2d3010"
- ],
- "tea.(*cursedRenderer).close -> always disable the reporting mode": [
-  "fa8742f3d9a3138a"
- ],
- "tea.(*cursedRenderer).flush -> enable the reporting mode on the first frame": [
-  "d77eaa9302acdf19"
- ],
- "tea.(*cursedRenderer).start -> always enable the reporting mode": [
-  "0bcf2cbfbfdd7ca2"
- ],
- "themerender.runningLightAt -> the band's base is the turn's stage color, not palette[+0x130]": [
-  "084fd15277ddc00b",
-  "9b9589c68a088d38",
-  "59870463e3950cb6"
- ],
- "types.init -> terminal palette[+0x020] (Spinner & TUI Selector) nil (Primary Fg)": [
-  "8b4cd2851f0fad67",
-  "4c022695579c3cff"
- ],
- "types.init -> terminal palette[+0x040] (User prompt) nil (Primary Fg)": [
-  "8b4cd2851f0fad67",
-  "c31e790a92587a58"
- ],
- "updater.triggerUpdateShared -> disable silent background auto-updates (keep manual `agy update`)": [
-  "1bb879aced3a321b"
- ],
- "utils.GetCheckpointConfig -> remove 256K (0x3e800) ceiling": [
-  "0f92087bef940644"
- ]
+  "DefaultSerializer.stepToMessage -> disable 64K STEP_TYPE_USER_INPUT clamp": [
+    "e9207131d4420ac2"
+  ],
+  "TrajectoryChatConverter.getMaxTokensForStep -> disable 64K USER_INPUT clamp": [
+    "6e33c558093fb377"
+  ],
+  "agent_monitoring.isMonitorEnabled -> false (disable embedded and Mendel pre-tool monitors)": [
+    "158c93c1f94e4f79"
+  ],
+  "ansi.(*CodeBlockElement).Render -> adaptive `github` Chroma theme on light terminals": [
+    "c9ecc984c52e940d"
+  ],
+  "backend.(*ServerBackend).ContextWindow -> honor live TUI context-window selection": [
+    "5255a4048401e14d"
+  ],
+  "codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest -> preserve GenerateContentRequest.SessionId on gateway requests": [
+    "e9e3926da1f8c28b"
+  ],
+  "config.applyCheckpointExperimentOverride -> check token limit only on success": [
+    "ae4fb47c7ec66802"
+  ],
+  "config.applyCheckpointExperimentOverride -> clear non-nil experiment MaxTokenLimit before merge": [
+    "5872340a19592890"
+  ],
+  "config.applyCheckpointExperimentOverride -> share default return when disabled": [
+    "826fa0513e14f171"
+  ],
+  "cortex.(*CascadeManager).populatePlatformModels -> bypass \"enable-subagent-dropdown-models\" gate (unlock explicit subagent models)": [
+    "a1aa95f664a050e6"
+  ],
+  "halloween.init -> reserve __noptrbss uint64 (packed telemetry)": [
+    "c9ecc984c52e940d"
+  ],
+  "halloween.init -> reserve __noptrbss uint64 (session hash)": [
+    "c9ecc984c52e940d"
+  ],
+  "halloween.init.0 -> Halloween is not registered (its logo rows hold the spinner frames)": [
+    "c9ecc984c52e940d"
+  ],
+  "halloween.init.1 -> return early so 'halloween' is never registered in logo.registry": [
+    "1ba3faa43171395a"
+  ],
+  "halloween.paint -> TUI context-window selector labels and footer": [
+    "345f29e1a0aa7c23"
+  ],
+  "halloween.paint -> elapsedSuffix's effort tables and state formats": [
+    "8bfd2f0abe7a1280"
+  ],
+  "halloween.paint -> the breathing star's frames, the Gemini band, the long-turn colors, the pending line's verbs, and the tool marks": [
+    "4e9616ff532eb62c"
+  ],
+  "halloween.renderLogoWith -> AutoCompactOverrideSpec leaf: return \"512K\" when env override is unset": [
+    "2c4334b870fb531d"
+  ],
+  "halloween.renderLogoWith -> TUI context-window selector zero-call leaves": [
+    "2895eb07691677f0"
+  ],
+  "halloween.renderLogoWith -> adaptive light/dark code-theme & markdown-cache leaves": [
+    "1905d21c6db92f8e"
+  ],
+  "halloween.renderLogoWith -> elapsedSuffix's two detours and effort matcher": [
+    "ab3e6d77dd011bd8"
+  ],
+  "halloween.renderLogoWith -> pendingLineLayout's leaf: a blank row above the line, under any decoration": [
+    "714daae5516458ea"
+  ],
+  "halloween.renderLogoWith -> runningLightAt's leaf: seconds into the turn -> a color from blue through purple to rose": [
+    "dcadb72dca041846"
+  ],
+  "jetbox_summaries_store.(*Store).InterruptedConversationIDs -> return nil slice (disable cross-process restart auto-resume)": [
+    "b4201b5ad27f77f8"
+  ],
+  "mixins.(*WorkEfficientlySection).ShouldInclude -> false (omit <work_efficiently> in all auth modes)": [
+    "dbf1e48e8906b2c7"
+  ],
+  "model.(*ConversationModel).activityCandidate -> Compacting shows its plain label": [
+    "e9207131d4420ac2"
+  ],
+  "model.(*ConversationModel).activityCandidate -> Thinking shows its label, not the thought": [
+    "4cd5395fbe37963a"
+  ],
+  "model.(*ConversationModel).activityCandidate -> generating, thinking, running: one of 24 verbs per turn": [
+    "224bff34dd3c4529"
+  ],
+  "model.(*ConversationModel).activityCandidate -> past Thinking, go pick the verb": [
+    "61835a965c00a370"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> `\u2026` after the text, not `...`": [
+    "00301e07eb8dfd89"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> a non-empty line takes the decoration's join too": [
+    "153a8c0764d89bf8"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> lay out text, suffix, status even with no status": [
+    "ae4fb47c7ec66802"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> padding comes from elapsedSuffix(m, pad)": [
+    "e58bf8c8c4f64329"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> statusSlot.fitWithScroll gives 36 columns to the suffix": [
+    "292db247e03a3690"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> suppress upstream phase timer (keep turn-wide aside)": [
+    "e6d70394d0931476"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> the frame keeps its one space; no second": [
+    "db453276c8697538"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> the join sets up in the gap's leaf": [
+    "10d4f3399eae7f0c"
+  ],
+  "model.(*ConversationModel).pendingLineLayout -> the text gives 10 columns to the bare timer": [
+    "bdc5c2efa50a15de"
+  ],
+  "model.(*ConversationModel).pinHeader -> 1-line sticky header height": [
+    "bdc5c2efa50a15de"
+  ],
+  "model.(*ConversationModel).populateLayout -> the pending row is reserved twice: the gap, then the line": [
+    "a42d3cf85100121d"
+  ],
+  "model.(*ConversationModel).refreshActivityLabel -> stamp the start for every busy state": [
+    "491baecbde00f3eb"
+  ],
+  "model.(*ConversationModel).renderPendingLight -> always light with the theme path, as Halloween": [
+    "c7b3111cc20aab66"
+  ],
+  "model.(*ConversationModel).renderPendingLight -> at `medium` speed the band moves a column per 100 ms": [
+    "18f6a3ab7614245a"
+  ],
+  "model.(*ConversationModel).renderPendingLight -> at the default speed the band moves a column per 100 ms": [
+    "18f6a3ab7614245a"
+  ],
+  "model.(*ConversationModel).stickyPromptAt -> 1-line sticky header click hit-test": [
+    "2e935944ef304b15"
+  ],
+  "model.(*ConversationModel).stickyPromptItem -> 1-line sticky header threshold": [
+    "c2b3a795669471d6"
+  ],
+  "model.ContextModel.Update -> Tab/Left/Right cycles context window live": [
+    "a2286b289d067e07"
+  ],
+  "model.ContextModel.footer -> advertise Tab/Left/Right window shortcut": [
+    "d570b8ba0f46e2b8"
+  ],
+  "model.SelectorModel.Update -> Shift+Tab cycles context window backward": [
+    "3ee418d245915b9f"
+  ],
+  "model.SelectorModel.Update -> Tab cycles context window (256K/375K/512K/700K)": [
+    "9862cd163c7acd38"
+  ],
+  "model.compactingLabel -> elapsedSuffix(m, pad): ` (8s \u22c5 thinking)`, faint, of the time since the start": [
+    "2a39830d19abab52"
+  ],
+  "model.fitPendingLabel -> `\u2026` after the text, not `...`": [
+    "00301e07eb8dfd89"
+  ],
+  "model.overrideNote -> render segmented 256K/375K/512K/700K selector row": [
+    "e0aa4e47fe8415cd"
+  ],
+  "model.renderStepRow @+0x194 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "model.renderStepRow @+0x2c0 -> `\u22b9`": [
+    "00301e07eb8dfd89"
+  ],
+  "modelapiccpa.(*Client).Generate -> route nil FeatureProvider through keepAlivePings": [
+    "e76dddb3ecf510d2"
+  ],
+  "modelapiccpa.(*Client).Generate -> skip claude-keepalive-stop-on-close when FeatureProvider is nil": [
+    "4d74bcfe13ad14ef"
+  ],
+  "modelapiccpa.(*Client).Generate -> skip split-claude-system-prompt when FeatureProvider is nil": [
+    "4d74bcfe13ad14ef"
+  ],
+  "modelapiccpa.(*KeepAliveSession).ping -> publish exhausted keepalive telemetry": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.(*KeepAliveSession).ping -> publish failed #1 keepalive telemetry": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.(*KeepAliveSession).ping -> publish failed #2 keepalive telemetry": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.(*KeepAliveSession).ping -> publish failed #3 keepalive telemetry": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.(*KeepAliveSession).scheduleNextPingLocked -> publish live keepalive telemetry": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.(*KeepAliveSession).startRequest -> jump to custom-gateway model keepalive guard": [
+    "4d74bcfe13ad14ef"
+  ],
+  "modelapiccpa.(*KeepAliveSession).startRequest -> skip trimLastBlock to preserve full prompt prefix": [
+    "c9ecc984c52e940d"
+  ],
+  "modelapiccpa.(*KeepAliveSession).stopLocked -> clear keepalive telemetry on stop": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.(*KeepAliveSession).stopLocked -> clear stale keepalive telemetry on miss exit": [
+    "7db5b4a2d055855e"
+  ],
+  "modelapiccpa.keepAlivePings -> read AGY_CACHE_MAX_TOUCHES (default 4, 0 disables)": [
+    "87b3e811b03d5ed7"
+  ],
+  "modelapiccpa.keepAliveTrajectoryID -> skip keepalive on all subagents (parent_cascade_id set)": [
+    "8c231a57ad352848"
+  ],
+  "modelapiccpa.trimLastBlock -> keepalive telemetry helpers and CacheKeepalive abi.Name": [
+    "b461c5f89bdb6cbd"
+  ],
+  "render.(*markdownCache).render -> verify light/dark polarity before caching markdown": [
+    "3141ac0b795aa33a"
+  ],
+  "render.HighlightCode -> adaptive `light` (`github`) code preview on light terminals": [
+    "c9ecc984c52e940d"
+  ],
+  "render.RenderBackgroundCommandOutput @+0x20 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.RenderBackgroundCommandOutput @+0x80 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.RenderSubagentItem @+0x70 -> `\u22c6`": [
+    "8cb21e01aac21050"
+  ],
+  "render.RunningDot @+0x24 -> `\u22b9`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.RunningDot @+0x84 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.RunningLightWindow -> short text swings back and forth too, at its own step": [
+    "5b6aeff329308702"
+  ],
+  "render.StatusMarker @+0x114 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.StatusMarker @+0x174 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.StatusMarker @+0x48 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.StatusMarker @+0xb4 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.StickyPrompt -> dimmed Faint `> ` chevron (\\x1b[2m> \\x1b[22m)": [
+    "bde75f5b151dfd25"
+  ],
+  "render.StickyPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth)": [
+    "10662bcda4dbeffc"
+  ],
+  "render.StickyPrompt -> return 1-line sticky header slice (len=1)": [
+    "c259553a87c14c08"
+  ],
+  "render.StickyPrompt -> skip `\u2500\u2500\u2500` horizontal rule construction": [
+    "aaec0330ed154838"
+  ],
+  "render.StickyPrompt -> skip `\u2500\u2500\u2500` rule styling": [
+    "7a8b2d3cf8cc5e2c"
+  ],
+  "render.StickyPrompt dead span (Site #29) -> color-scheme event matcher": [
+    "395ef1a8232f24bc"
+  ],
+  "render.collapsedThinkingSnippet -> ` (<first line>)` instead of the last paragraph": [
+    "76471b69dc7ccd85"
+  ],
+  "render.collapsedThinkingSnippet -> fit to the width minus the collapsed CoT header": [
+    "bdc5c2efa50a15de"
+  ],
+  "render.glamourStyle -> inline `code` check uses palette[+0x0d0] (ANSI 3)": [
+    "a4da03e3835e8da3"
+  ],
+  "render.glamourStyle -> inline `code` color uses palette[+0x0d0] (ANSI 3)": [
+    "1822be489bb36d69"
+  ],
+  "render.isInFlightThinkingOnly -> false (keep live thoughts visible while running)": [
+    "158c93c1f94e4f79"
+  ],
+  "render.newMarkdownInputs -> include light/dark polarity in markdownCache key": [
+    "324a1030c2631697"
+  ],
+  "render.renderCommandOutput -> `\u23bf` elbow in the reply's faint style, not the user bar's": [
+    "1dc6ae0587d35053"
+  ],
+  "render.renderOutputLines -> `\u23bf` elbow in the reply's faint style, not the user bar's": [
+    "38a88f35079a37b9"
+  ],
+  "render.renderOutputLines -> `\u23bf` elbow in the reply's faint style, not the user bar's [2]": [
+    "38a88f35079a37b9"
+  ],
+  "render.renderStyledLines -> `\u23bf` elbow in the reply's faint style, not the user bar's": [
+    "38a88f35079a37b9"
+  ],
+  "render.renderUserPrompt -> dimmed Faint `> ` chevron (\\x1b[2m> \\x1b[22m)": [
+    "b66df6e29b5c71e7"
+  ],
+  "render.renderUserPrompt -> full-width background bar (s.props=0x2800, s.width=termWidth)": [
+    "9ff5c18c78102701"
+  ],
+  "render.renderUserPrompt -> omit `\u2500\u2500\u2500` horizontal rule above user prompt": [
+    "1822be489bb36d69"
+  ],
+  "render.resolveStyles -> PromptChevron (`>` in input box) native Faint (\\x1b[2m)": [
+    "883e32a493012602"
+  ],
+  "render.resolveStyles -> Styles[+0x0000] (UserPrompt) Regular + adaptive 256-color bg": [
+    "60a49109820be1bd"
+  ],
+  "render.resolveStyles -> Styles[+0x0288] (ToolName `Bash`/`Edit`/`Read`) colorless Bold": [
+    "1822be489bb36d69"
+  ],
+  "render.resolveStyles -> Styles[+0x0510] (ToolArgs `(xxx)` & CoT header) native Faint (\\x1b[2m)": [
+    "883e32a493012602"
+  ],
+  "render.resolveStyles -> terminal mouse selection highlight native Reverse (\\x1b[7m)": [
+    "30389e036ba238d5"
+  ],
+  "render.semanticMilestoneLines @+0x3d8 -> `\u22b9`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.statusMarker @+0x10c -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.statusMarker @+0x17c -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.stepContent -> a collapsed thought keeps its snippet beside an answer": [
+    "109e31809051f362"
+  ],
+  "render.stepContent -> a collapsed thought's header is `\u2234 <header>`": [
+    "b6705b4978b8348a"
+  ],
+  "render.stepContent -> a running thought in the full branch: empty header, straight to the body": [
+    "c75e29740e32440e"
+  ],
+  "render.stepContent -> an expanded running thought uses the headerless full block": [
+    "1822be489bb36d69"
+  ],
+  "render.stepContent -> collapsed thoughts leave out the token count; expanded ones keep it": [
+    "df24c02cb290d6d6"
+  ],
+  "render.stepContent -> mutate CoT header `\u25be Thought...` to `\u2234 Thought...`": [
+    "d04e3cf1d7f67001"
+  ],
+  "render.stepContent -> the CoT block is body, then its `\u2234 Thought for` line": [
+    "502fe14213700ba3"
+  ],
+  "render.stepContent -> the CoT header asks whether the thought is expanded before its token count": [
+    "079d4b1e169c1922"
+  ],
+  "render.stepContent -> the collapsed header's `Sprintf` becomes `concatstring2`": [
+    "c9ecc984c52e940d"
+  ],
+  "render.stepContent -> the collapsed snippet joins its header on one line": [
+    "db453276c8697538"
+  ],
+  "render.stepContent -> the collapsed snippet loses its two-space indent": [
+    "aa6c0275e6ac3f70"
+  ],
+  "render.stepContent -> the mark before the snippet, not the suffix after it": [
+    "f65ee2b16557f177"
+  ],
+  "render.stepContent -> the running thought leads with `\u2234 `, without its own `(8s)`": [
+    "cb9485055272b2a2"
+  ],
+  "render.stripMarkdownFormatting -> collapse CoT `\\n\\n\\n` to `\\n\\n` (1 empty line between paragraphs)": [
+    "b72f6489c8c8eb95"
+  ],
+  "render.thoughtBodyRows -> omit 2-space leading indent on CoT body paragraphs": [
+    "aa6c0275e6ac3f70"
+  ],
+  "render.thoughtBodyRows -> style CoT body paragraphs with Faint + Italic (\\x1b[2;3m)": [
+    "10662bcda4dbeffc"
+  ],
+  "render.toolMarker @+0x130 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.toolMarker @+0x1c8 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.toolMarker @+0x240 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.toolMarker @+0x2b0 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.toolMarker @+0x320 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowAgentRow @+0x154 -> `\u22b9`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowAgentRow @+0x1c0 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowAgentRow @+0x22c -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowAgentRow @+0x80 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowAgentRow @+0xec -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowCallRow @+0x104 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowCallRow @+0x15c -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowCallRow @+0x54 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowCallRow @+0xac -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowMarker @+0x188 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowMarker @+0x1f8 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "render.workflowMarker @+0x64 -> `\u22c6`": [
+    "00301e07eb8dfd89"
+  ],
+  "store.(*Manager).SetTerminalBackground -> live Dark(237)/Light(254) user bar + RerenderAll": [
+    "9ce6fb815f26b1cf"
+  ],
+  "store.(*Manager).userInputLoop -> 15s idle statusline refresh": [
+    "dce059918af04b72"
+  ],
+  "store.(*textDrip).flush -> nil next step: the same question": [
+    "2ac4072cf4eaf252"
+  ],
+  "store.(*textDrip).flush -> no next step: go ask whether the answer is still empty": [
+    "e9057c0d8f7f0d76"
+  ],
+  "store.(*textDrip).flush -> skip the verbose log; empty answer: hand over the thinking step": [
+    "b67db4379fb82814"
+  ],
+  "store.AutoCompactOverrideSpec -> default to \"512K\" when AGY_CLI_AUTO_COMPACT_OVERRIDE is unset": [
+    "7db5b4a2d055855e"
+  ],
+  "store.BuildStatusLineData -> populate StatusLineData.CacheKeepalive from in-process telemetry": [
+    "7db5b4a2d055855e"
+  ],
+  "store.canMergeConsecutiveThoughts -> a thought never joins the tool group before it": [
+    "a4da03e3835e8da3"
+  ],
+  "store.canUpgradeTrailingThoughtToToolGroup -> never (a tool call does not absorb the thought before it)": [
+    "dd609dea166e6213"
+  ],
+  "store.findLastToolGroupAbsIdx -> a step with thought stops the scan at every verbosity": [
+    "7679491eeac7dd9e"
+  ],
+  "swarm.StatusRow @+0x2dc -> `\u2726`": [
+    "00301e07eb8dfd89"
+  ],
+  "tea.(*Program).translateInputEvent -> light/dark notification becomes an OSC 11 background query": [
+    "8ee02d125c2d3010"
+  ],
+  "tea.(*cursedRenderer).close -> always disable the reporting mode": [
+    "fa8742f3d9a3138a"
+  ],
+  "tea.(*cursedRenderer).flush -> enable the reporting mode on the first frame": [
+    "d77eaa9302acdf19"
+  ],
+  "tea.(*cursedRenderer).start -> always enable the reporting mode": [
+    "0bcf2cbfbfdd7ca2"
+  ],
+  "themerender.runningLightAt -> the band's base is the turn's stage color, not palette[+0x130]": [
+    "59870463e3950cb6"
+  ],
+  "types.init -> terminal palette[+0x020] (Spinner & TUI Selector) nil (Primary Fg)": [
+    "4c022695579c3cff"
+  ],
+  "types.init -> terminal palette[+0x040] (User prompt) nil (Primary Fg)": [
+    "c31e790a92587a58"
+  ],
+  "updater.triggerUpdateShared -> disable silent background auto-updates (keep manual `agy update`)": [
+    "1bb879aced3a321b"
+  ],
+  "utils.GetCheckpointConfig -> remove 256K (0x3e800) ceiling": [
+    "0f92087bef940644"
+  ]
 }

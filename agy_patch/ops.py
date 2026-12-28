@@ -18,7 +18,6 @@ from .paths import (
     AGY_NEO_CONF_SOURCE,
     AGY_NEO_CONF_TARGET,
     DEFAULT_BINARIES,
-    GEMINI_WRAPPER_TARGET,
     HOOK_SCRIPTS_SOURCE_DIR,
     HOOK_SCRIPTS_TARGET_DIR,
     HOOKS_SOURCE_PATH,
@@ -31,8 +30,6 @@ from .paths import (
     SKILLS_TARGET_DIR,
     STATUSLINE_SOURCE,
     STATUSLINE_TARGET,
-    TITLE_SOURCE,
-    TITLE_TARGET,
     WRAPPER_TARGET,
     _load_meta_cache,
     _save_meta_cache,
@@ -547,8 +544,7 @@ def main(description: str | None = None) -> int:
         for path in binaries:
             apply_patch(path)
         if args.binary is None:
-            for src, dst in ((STATUSLINE_SOURCE, STATUSLINE_TARGET), (TITLE_SOURCE, TITLE_TARGET)):
-                _sync_file_atomic(src, dst)
+            _sync_file_atomic(STATUSLINE_SOURCE, STATUSLINE_TARGET)
             _ensure_neo_conf()
             _sync_skills_and_hooks()
     elif args.revert:

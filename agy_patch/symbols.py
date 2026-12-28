@@ -100,14 +100,9 @@ TARGET_SYMBOLS: dict[str, str] = {
     "setToolResultRoleToUser": "google3/third_party/jetski/language_server/code_assist_client/codeassistclient.setToolResultRoleToUser",
     "ccpaGenerate": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*Client).Generate",
     "keepAlivePings": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.keepAlivePings",
-    "keepAlivesBeforeRequest": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*keepAlives).beforeRequest",
     "trimLastBlock": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.trimLastBlock",
-    "scheduleNextPingLocked": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*keepAlives).scheduleNextPingLocked",
-    "keepAlivesPing": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*keepAlives).ping",
-    "keepAlivesStopLocked": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*keepAlives).stopLocked",
     "buildResponseFromAdminModelList": "google3/third_party/jetski/gateway/gateway.buildResponseFromAdminModelList",
     "osGetenv": "os.Getenv",
-    "mapdeleteFaststr": "runtime.mapdelete_faststr",
     "mapaccess2Faststr": "runtime.mapaccess2_faststr",
     "thoughtBodyRows": "google3/third_party/jetski/cli/render/render.thoughtBodyRows",
     "isInFlightThinkingOnly": "google3/third_party/jetski/cli/render/render.isInFlightThinkingOnly",
@@ -118,43 +113,38 @@ TARGET_SYMBOLS: dict[str, str] = {
     "newMarkdownInputs": "google3/third_party/jetski/cli/render/render.newMarkdownInputs",
     "markdownCacheRender": "google3/third_party/jetski/cli/render/render.(*markdownCache).render",
     "workEfficientlyShouldInclude": "google3/third_party/jetski/cortex/mixins/mixins.(*WorkEfficientlySection).ShouldInclude",
-    "workEfficientlyReminderHook": "google3/third_party/jetski/cortex/core/prehooks/prehooks.newWorkEfficientlyReminderHook.func1",
     "populatePlatformModels": "google3/third_party/jetski/cortex/cortex.(*CascadeManager).populatePlatformModels",
-}
-
-# Version-variant symbols:
-# - v1.5.14 unified Gateway request building and renamed glamourStyleForScheme -> glamourStyle
-# - v1.5.16 extracted fitPendingLabel, added activityPhaseTimer.elapsed, and added renderStepRow
-# - v1.5.19 refactored pendingLineView -> pendingLineLayout (returning scroll-indicator span)
-# - v1.5.24 moved agent_monitoring/monitors/go/agent_monitoring -> monitors/go/core
-# - v1.5.28 unexported subagentModelsFromAvailableModels and split keepAlive helpers
-# - v1.5.30 moved the checkpoint experiment merge into a shared helper
-# - v1.5.32 extracted userPromptSeparator out of renderUserPrompt
-OPTIONAL_SYMBOLS: dict[str, str] = {
+    "selectorUpdate": "google3/third_party/jetski/cli/model/model.SelectorModel.Update",
+    "overrideNote": "google3/third_party/jetski/cli/model/model.overrideNote",
+    "contextUpdate": "google3/third_party/jetski/cli/model/model.ContextModel.Update",
+    "contextFooter": "google3/third_party/jetski/cli/model/model.ContextModel.footer",
+    "serverBackendContextWindow": "google3/third_party/jetski/cli/backend/backend.(*ServerBackend).ContextWindow",
+    "scrollPanelHandleScroll": "google3/third_party/jetski/cli/model/model.(*scrollPanel).handleScroll",
+    "keepAliveSessionStartRequest": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*KeepAliveSession).startRequest",
+    "keepAliveSessionScheduleNextPingLocked": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*KeepAliveSession).scheduleNextPingLocked",
+    "keepAliveSessionPing": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*KeepAliveSession).ping",
+    "keepAliveSessionStopLocked": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*KeepAliveSession).stopLocked",
+    "keepAliveTrajectoryID": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.keepAliveTrajectoryID",
+    "buildGatewayHTTPRequest": "google3/third_party/jetski/language_server/code_assist_client/codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest",
+    "envIsOnOrDefault": "google3/third_party/jetski/cli/env/env.IsOnOrDefault",
+    "prehooksInit": "google3/third_party/jetski/cortex/core/prehooks/prehooks.init",
+    "prehooksDeprecatedEmptyHook": "google3/third_party/jetski/cortex/core/prehooks/prehooks.deprecatedEmptyHook.func1",
     "userPromptSeparator": "google3/third_party/jetski/cli/render/render.userPromptSeparator",
     "applyCheckpointExperimentOverride": "google3/third_party/jetski/cortex/config/config.applyCheckpointExperimentOverride",
     "getConfigFromFeatureProvider": "google3/third_party/jetski/cortex/config/config.getConfigFromFeatureProvider[go.shape.*uint8]",
     "mergeConfigsDedup": "google3/third_party/jetski/cortex/config/config.MergeConfigsDedup[go.shape.*uint8]",
     "checkpointMaxTokenLimit": "google3/third_party/jetski/cortex_pb/cortex_go_proto.(*CheckpointConfig).GetMaxTokenLimit",
-    "subagentModelsFromAvailable": "google3/third_party/jetski/cortex/modelutils/modelutils.SubagentModelsFromAvailableModels",
     "subagentModelsFromAvailableLower": "google3/third_party/jetski/cortex/modelutils/modelutils.subagentModelsFromAvailableModels",
-    "keepAliveTrajectoryID": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.keepAliveTrajectoryID",
-    "buildPingRequest": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.buildPingRequest",
-    "scheduleAfterStartLocked": "google3/third_party/jetski/language_server/modelapiccpa/modelapiccpa.(*keepAlives).scheduleAfterStartLocked",
     "isMonitorEnabledCore": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/core/core.isMonitorEnabled",
-    "isMonitorEnabled": "google3/gdm/security/agi_control/agent_monitoring/monitors/go/agent_monitoring.isMonitorEnabled",
     "pendingLineLayout": "google3/third_party/jetski/cli/model/model.(*ConversationModel).pendingLineLayout",
-    "pendingLineView": "google3/third_party/jetski/cli/model/model.(*ConversationModel).pendingLineView",
     "glamourStyle": "google3/third_party/jetski/cli/render/render.glamourStyle",
-    "glamourStyleForScheme": "google3/third_party/jetski/cli/render/render.glamourStyleForScheme",
-    "buildGatewayHTTPRequest": "google3/third_party/jetski/language_server/code_assist_client/codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest",
-    "StreamGenerateContentFromGateway": "google3/third_party/jetski/language_server/code_assist_client/codeassistclient.(*CodeAssistClient).StreamGenerateContentFromGateway",
-    "GenerateContentFromGateway": "google3/third_party/jetski/language_server/code_assist_client/codeassistclient.(*CodeAssistClient).GenerateContentFromGateway",
     "fitPendingLabel": "google3/third_party/jetski/cli/model/model.fitPendingLabel",
     "activityPhaseTimerElapsed": "google3/third_party/jetski/cli/model/model.(*activityPhaseTimer).elapsed",
     "markStepRow": "google3/third_party/jetski/cli/model/model.renderStepRow",
     "markSwarmRow": "google3/third_party/jetski/cli/swarm/swarm.StatusRow",
 }
+
+OPTIONAL_SYMBOLS: dict[str, str] = {}
 
 
 def all_known_symbols() -> dict[str, str]:

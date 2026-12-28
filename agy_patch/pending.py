@@ -34,6 +34,7 @@ from .caves import (
     FUNC_FLAG_CAVE,
     GAP_LEAF_ROOM,
     LIGHT_LEAF_ROOM,
+    _ctx_ui_data_base,
     _elapsed_base,
     _gap_leaf_base,
     _halloween_logo_slices,
@@ -90,13 +91,6 @@ def _receiver_spill(data: bytes | bytearray, fn: tuple[int, int]) -> int | None:
         if (sl := _sp_slot(w, 0xF90003E0)) is not None and sl == (0, want):
             return want
     return None
-
-
-def _pending_line_fn(funcs: dict[str, tuple[int, int]]) -> tuple[str, tuple[int, int]]:
-    """Return `(method_name, bounds)` for `pendingLineLayout` (v1.5.19+) or `pendingLineView` (<=v1.5.18)."""
-    if "pendingLineLayout" in funcs:
-        return "pendingLineLayout", funcs["pendingLineLayout"]
-    return "pendingLineView", funcs["pendingLineView"]
 
 
 def _breath_frame(glyph: str, light: float, hue: float) -> bytes:
@@ -216,7 +210,7 @@ def _elapsed_detours(
     del fmt_off
     word = lambda o: struct.unpack_from("<I", data, o)[0]
     pack = lambda *ws: b"".join(struct.pack("<I", w) for w in ws)
-    pv_name, pv = _pending_line_fn(funcs)
+    pv = funcs["pendingLineLayout"]
     rf, cl = funcs["refreshActivityLabel"], funcs["compactingLabel"]
     frame = _go_frame(data, cl)
     m_slot = _receiver_spill(data, pv)
@@ -230,7 +224,7 @@ def _elapsed_detours(
         and (((w >> 10) & 0xFFF) << 12) + ((word(o + 4) >> 10) & 0xFFF) * 8 == kind
     ]
     if m_slot is None or not stores:
-        raise RuntimeError(f"elapsedSuffix: {pv_name}'s m spill or the model's state kind moved")
+        raise RuntimeError("elapsedSuffix: pendingLineLayout's m spill or the model's state kind moved")
     if frame + m_slot > 0x7FF8 or (frame + m_slot) % 8 or kind >> 24 or (kind & 0xFFF) % 8:
         raise RuntimeError("elapsedSuffix: the caller's m or the state kind is out of reach of one load")
     tiers = _aside_tiers()
@@ -368,8 +362,9 @@ def _elapsed_detours(
         raise RuntimeError(f"elapsedSuffix's detours take {len(code)}B, more than the {ELAPSED_CODE}B laid out")
     data_raw = matches + records + b"".join(unique_fmts)
     data_blob = data_raw.ljust((len(data_raw) + 3) & ~3, b"\0")
-    if data_off + len(data_blob) > paint_end:
-        raise RuntimeError(f"halloween.paint has {paint_end - data_off}B left; elapsedSuffix data needs {len(data_blob)}B")
+    paint_limit = _ctx_ui_data_base(funcs)
+    if data_off + len(data_blob) > paint_limit:
+        raise RuntimeError(f"halloween.paint has {paint_limit - data_off}B left; elapsedSuffix data needs {len(data_blob)}B")
     return {"width": width_va, "format": fmt_va, "code": code, "code_va": va, "data": data_blob, "data_off": data_off}
 
 
@@ -389,7 +384,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         current = bytes(data[off : off + len(patched)])
         return None if current == patched else current
 
-    pv_name, pv = _pending_line_fn(funcs)
+    pv = funcs["pendingLineLayout"]
 
     # Halloween registration
     h0 = funcs["halloweenInit0"]
@@ -582,7 +577,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
             pack(movz_simple(rd, PENDING_LIGHT_STEP[1])),
         )
 
-    # 49h. runningLightAt: base under the band walks 3 frames up to pendingLineView / pendingLineLayout
+    # 49h. runningLightAt: base under the band walks 3 frames up to pendingLineLayout
     hexes = {
         _adrp_add_at(data, o + 4, 0)
         for o in range(funcs["lipglossColor"][0], funcs["lipglossColor"][1] - 8, 4)
@@ -599,7 +594,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     m_slot = _receiver_spill(data, pv)
     ms_slot = next((sl[1] for _, w in _words(data, (la[0], la[0] + 0x40)) if (sl := _sp_slot(w, 0xF90003E0)) and sl[0] == 2), None)
     if m_slot is None or ms_slot is None:
-        raise RuntimeError(f"{pv_name}'s m spill or runningLightAt's time spill moved")
+        raise RuntimeError("pendingLineLayout's m spill or runningLightAt's time spill moved")
     walk = _go_frame(data, la) + _go_frame(data, tr) + _go_frame(data, rp) + m_slot
     _, _, start = _turn_start(data, funcs["refreshActivityLabel"])
     if walk > 0x7FF8 or walk % 8 or start >> 24 or (start & 0xFFF) % 8:
@@ -607,7 +602,6 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     epoch = (1969 * 365 + 1969 // 4 - 1969 // 100 + 1969 // 400 - (1884 * 365 + 1884 // 4 - 1884 // 100 + 1884 // 400)) * 86400
     movz = lambda rd, imm, sh=0: 0xD2800000 | (sh // 16) << 21 | (imm << 5) | rd
     movk = lambda rd, imm, sh: 0xF2800000 | (sh // 16) << 21 | (imm << 5) | rd
-    la_ldp = 0xA9400C02 | ((PALETTE_DIM // 8) << 15)
     light_va = VM_BASE + _light_detour_base(funcs)
 
     def light(back: int) -> bytes:
@@ -632,11 +626,8 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         code += encode_adrp_add(here + 12, rgba_itab, 2)
         return code + encode_b(here + 20, back)
 
-    def base_load(o: int, n_nops: int) -> bytes:
-        return encode_b(VM_BASE + o, light_va) + NOP * n_nops
-
     la_ldp_sp_direct = 0xA9400FE2 | (((0x8 + PALETTE_DIM) // 8) << 15)  # ldp x2, x3, [sp, #0x138]
-    dims_v28 = [
+    dims = [
         o
         for o in range(la[0] + 4, la[1] - 0x30, 4)
         if (word(o - 4) >> 26) == 0x25  # bl types.PaletteForScheme / SchemeColors
@@ -646,36 +637,13 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
             for j in range(o + 4, min(la[1] - 4, o + 0x38), 4)
         )
     ]
-    dims_v14 = [
-        o
-        for o in range(la[0], la[1] - 0x10, 4)
-        if word(o + 8) == 0xB4000042
-        and word(o + 12) == 0xF9400442
-        and (
-            (word(o) & 0xFFC003FF == 0x910003FB and word(o + 4) == 0xA9400F62)
-            or (word(o) >> 26 == 0x05 and bytes(data[o + 4 : o + 8]) == NOP)
-        )
-    ]
-    dims_v13 = [
-        o - 0x1C
-        for o in range(la[0] + 0x1C, la[1] - 4, 4)
-        if (word(o) == la_ldp and word(o - 4) >> 26 == 0x25 and word(o - 0x1C) & 0x9F00001F == 0x9000001B)
-        or (word(o - 0x1C) >> 26 == 0x05 and bytes(data[o - 0x18 : o + 4]) == NOP * 7)
-    ]
-    if len(dims_v28) == 1 and not dims_v14 and not dims_v13:
-        dim_off, dim_len, dim_nops = dims_v28[0], 4, 0
-    elif len(dims_v14) == 1 and not dims_v28 and not dims_v13:
-        dim_off, dim_len, dim_nops = dims_v14[0], 8, 1
-    elif len(dims_v13) == 1 and not dims_v28 and not dims_v14:
-        dim_off, dim_len, dim_nops = dims_v13[0], 0x20, 7
-    else:
-        raise RuntimeError(
-            f"themerender.runningLightAt: expected one DimFg base load, found v28={len(dims_v28)} v14={len(dims_v14)} v13={len(dims_v13)}"
-        )
-    detour = light(VM_BASE + dim_off + dim_len)
+    if len(dims) != 1:
+        raise RuntimeError(f"themerender.runningLightAt: expected one DimFg base load, found {len(dims)}")
+    dim_off = dims[0]
+    detour = light(VM_BASE + dim_off + 4)
     if len(detour) > LIGHT_LEAF_ROOM:
         raise RuntimeError(f"the stage-color leaf takes {len(detour)}B; it has {LIGHT_LEAF_ROOM}B before Site #50i")
-    dim_patched = base_load(dim_off, dim_nops)
+    dim_patched = encode_b(VM_BASE + dim_off, light_va)
     site(
         "themerender.runningLightAt -> the band's base is the turn's stage color, not palette[+0x130]",
         dim_off,
@@ -690,28 +658,19 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     )
 
     # 49i. One space between the star and the word.
-    cats: list[int] = []
-    for c in _calls_to(data, pv, funcs["concatstring2"][0]):
-        if (
-            word(c - 24) == 0xAA0103E2
-            and (va := _adrp_add_at(data, c - 20, 3)) is not None
-            and data[va - VM_BASE] == 0x20
-            and word(c - 12) in (0xB24003E4, 0xAA1F03E4)
-            and bytes(data[c - 8 : c]) == bytes.fromhex("e10300aae0031faa")
-        ):
-            cats.append(c - 12)
-        elif (
-            (va := _adrp_add_at(data, c - 12, 3)) is not None
-            and data[va - VM_BASE] == 0x20
-            and word(c - 4) in (0xB24003E4, 0xAA1F03E4)
-            and word(c - 24) == 0xAA1F03E0
-        ):
-            cats.append(c - 4)
+    cats = [
+        c - 4
+        for c in _calls_to(data, pv, funcs["concatstring2"][0])
+        if (va := _adrp_add_at(data, c - 12, 3)) is not None
+        and data[va - VM_BASE] == 0x20
+        and word(c - 4) in (0xB24003E4, 0xAA1F03E4)
+        and word(c - 24) == 0xAA1F03E0
+    ]
     if len(cats) != 1:
-        raise RuntimeError(f"{pv_name}: expected one `frame + \" \"`, found {len(cats)}")
+        raise RuntimeError(f"pendingLineLayout: expected one `frame + \" \"`, found {len(cats)}")
     o = cats[0]
     site(
-        f"model.(*ConversationModel).{pv_name} -> the frame keeps its one space; no second",
+        "model.(*ConversationModel).pendingLineLayout -> the frame keeps its one space; no second",
         o,
         stock_or_none(o, pack(0xAA1F03E4)),
         pack(0xAA1F03E4),
@@ -751,20 +710,20 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         pack(add_patched),
     )
 
-    # 49k. Tail decoration join + gap leaf.
-    # - v1.5.18 (`pendingLineView`): `bl pendingDecoration; cbnz x1, join(c+0x14); ldr x1,[sp,#len]; ldr x0,[sp,#ptr]; b out`.
-    # - v1.5.19 (`pendingLineLayout`): returns `(line, ok, rowOffset, startCol, endCol)`.
-    #   `bl pendingDecoration; cbnz x1, join(c+0x1c); ldrb w2,[sp,#ok]; ldr x1,[sp,#len]; ldr x0,[sp,#ptr]; mov x3,xzr; b after_deco`.
-    #   `join` starts with `str x2, [sp, #rows_slot]` (saving `deco_rows`), calls `concatstring3` at `join+0x24`,
-    #   and computes `rowOffset = ok ? [sp, #rows_slot] : 0`. Our gap leaf stores `(deco_len != 0 ? deco_rows : 0) + 1`
-    #   into `[sp, #rows_slot]` so `frameScrollIndicatorSpan` and `scrollIndicatorAt` hit-test the exact row shifted by our blank row.
+    # 49k. Tail decoration join + gap leaf in `pendingLineLayout` (scroll-indicator span).
+    # `bl pendingDecoration; cbnz x1, join(c+0x1c); ldrb w2,[sp,#ok]; ldr x1,[sp,#len]; ldr x0,[sp,#ptr]; mov x3,xzr; b after_deco`.
+    # `join` starts with `str x2, [sp, #rows_slot]` (saving `deco_rows`), calls `concatstring3` at `join+0x24`,
+    # and computes `rowOffset = ok ? [sp, #rows_slot] : 0`. Our gap leaf stores `(deco_len != 0 ? deco_rows : 0) + 1`
+    # into `[sp, #rows_slot]` so `frameScrollIndicatorSpan` and `scrollIndicatorAt` hit-test the exact row shifted by our blank row.
     tails = [c for c in _calls_to(data, pv, deco)]
     if len(tails) != 1:
-        raise RuntimeError(f"{pv_name}: expected one pendingDecoration call, found {len(tails)}")
+        raise RuntimeError(f"pendingLineLayout: expected one pendingDecoration call, found {len(tails)}")
     c = tails[0]
     if word(c + 4) & 0xFF00001F != 0xB5000001:  # cbnz x1, join
-        raise RuntimeError(f"{pv_name}: expected `cbnz x1, join` right after pendingDecoration")
+        raise RuntimeError("pendingLineLayout: expected `cbnz x1, join` right after pendingDecoration")
     join = branch_target(word(c + 4), c + 4)
+    if join != c + 0x1C:
+        raise RuntimeError(f"pendingLineLayout: unexpected decoration join distance {join - c:#x}")
     nn_pos = data.find(b"\n\n", ro_bounds[0], ro_bounds[1])
     if nn_pos == -1 or nn_pos >= _text_tail_cave(data)[0]:
         raise RuntimeError("no blank line in __TEXT's data to open the pending block with")
@@ -772,98 +731,66 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     leaf = _gap_leaf_base(funcs)
     cbnz = lambda pc, target, rt: struct.pack("<I", 0xB5000000 | (((target - pc) // 4) & 0x7FFFF) << 5 | rt)
 
-    if join == c + 0x1C:
-        # v1.5.19+ pendingLineLayout (scroll-indicator span)
-        call3 = join + 0x24
-        p_sl, l_sl = _sp_slot(word(join + 0x14), 0xF94003E0), _sp_slot(word(join + 0x18), 0xF94003E0)
-        if p_sl is None or p_sl[0] != 5 or l_sl is None or l_sl[0] != 6:
-            raise RuntimeError(f"{pv_name} no longer loads its spilled line in the decoration join")
-        ptr_slot, len_slot = p_sl[1], l_sl[1]
-        ok_ldrb = word(call3 + 4)
-        rows_sl = _sp_slot(word(call3 + 12), 0xF94003E0)
-        if (
-            branch_target(word(call3), call3) != funcs["concatstring3"][0]
-            or word(c + 0x18) >> 26 != 0x05
-            or word(join + 4) != 0xAA0103E2
-            or (ok_ldrb & 0xFFC003FF) != 0x394003E2  # ldrb w2, [sp, #ok_slot]
-            or rows_sl is None
-            or rows_sl[0] != 7  # ldr x7, [sp, #rows_slot]
-        ):
-            raise RuntimeError(f"{pv_name}'s tail no longer matches the decoration + scroll-span layout")
-        rows_slot = rows_sl[1]
-        if word(join) != _str_sp(2, rows_slot) and word(join) >> 26 != 0x05:
-            raise RuntimeError(f"{pv_name}'s join no longer opens with `str x2, [sp, #rows_slot]`")
-        code = (
-            pack(
-                0xF100003F,              # cmp x1, #0                (deco.len != 0?)
-                0x9A9F1047,              # csel x7, x2, xzr, ne      (x7 = deco.len != 0 ? deco.rows : 0)
-                0x910004E7,              # add x7, x7, #1            (rowOffset = deco.rows + 1)
-                _str_sp(7, rows_slot),   # str x7, [sp, #rows_slot]
-                0xAA0103E2,              # mov x2, x1                (deco.len)
-                0xAA0003E1,              # mov x1, x0                (deco.ptr)
-            )
-            + encode_adrp_add(VM_BASE + leaf + 24, VM_BASE + nn, 3)  # x3 = "\n\n"
-            + pack(
-                0xB24003E4,              # orr x4, xzr, #1           (sep.len = 1)
-                _ldr_sp(5, ptr_slot),    # ldr x5, [sp, #ptr_slot]
-                _ldr_sp(6, len_slot),    # ldr x6, [sp, #len_slot]
-                0xF100005F,              # cmp x2, #0
-                0xFA4018C4,              # ccmp x6, #0, #4, ne
-                0x9A840484,              # cinc x4, x4, ne           (sep.len = 2 when both non-empty)
-                0xAA1F03E0,              # mov x0, xzr
-            )
-            + encode_b(VM_BASE + leaf + 60, VM_BASE + call3)
+    call3 = join + 0x24
+    p_sl, l_sl = _sp_slot(word(join + 0x14), 0xF94003E0), _sp_slot(word(join + 0x18), 0xF94003E0)
+    if p_sl is None or p_sl[0] != 5 or l_sl is None or l_sl[0] != 6:
+        raise RuntimeError("pendingLineLayout no longer loads its spilled line in the decoration join")
+    ptr_slot, len_slot = p_sl[1], l_sl[1]
+    ok_ldrb = word(call3 + 4)
+    rows_sl = _sp_slot(word(call3 + 12), 0xF94003E0)
+    if (
+        branch_target(word(call3), call3) != funcs["concatstring3"][0]
+        or word(c + 0x18) >> 26 != 0x05
+        or word(join + 4) != 0xAA0103E2
+        or (ok_ldrb & 0xFFC003FF) != 0x394003E2  # ldrb w2, [sp, #ok_slot]
+        or rows_sl is None
+        or rows_sl[0] != 7  # ldr x7, [sp, #rows_slot]
+    ):
+        raise RuntimeError("pendingLineLayout's tail no longer matches the decoration + scroll-span layout")
+    rows_slot = rows_sl[1]
+    if word(join) != _str_sp(2, rows_slot) and word(join) >> 26 != 0x05:
+        raise RuntimeError("pendingLineLayout's join no longer opens with `str x2, [sp, #rows_slot]`")
+    code = (
+        pack(
+            0xF100003F,              # cmp x1, #0                (deco.len != 0?)
+            0x9A9F1047,              # csel x7, x2, xzr, ne      (x7 = deco.len != 0 ? deco.rows : 0)
+            0x910004E7,              # add x7, x7, #1            (rowOffset = deco.rows + 1)
+            _str_sp(7, rows_slot),   # str x7, [sp, #rows_slot]
+            0xAA0103E2,              # mov x2, x1                (deco.len)
+            0xAA0003E1,              # mov x1, x0                (deco.ptr)
         )
-        # Preserve x0, x1, x2 (= 0) while checking line.len in x7; empty-both keeps (x0, x1="") and loads ok/rowOffset=0.
-        tail = pack(_ldr_sp(7, len_slot)) + cbnz(c + 12, join, 7) + pack(ok_ldrb, 0xAA1F03E3)
-    elif join == c + 0x14:
-        # <=v1.5.18 pendingLineView
-        call3 = join + 0x20
-        p_sl, l_sl = _sp_slot(word(join + 0x10), 0xF94003E0), _sp_slot(word(join + 0x14), 0xF94003E0)
-        if p_sl is None or p_sl[0] != 5 or l_sl is None or l_sl[0] != 6:
-            raise RuntimeError(f"{pv_name} no longer loads its spilled line in the decoration join")
-        ptr_slot, len_slot = p_sl[1], l_sl[1]
-        if (
-            branch_target(word(call3), call3) != funcs["concatstring3"][0]
-            or word(c + 16) >> 26 != 0x05
-            or (word(join) != 0xAA0103E2 and word(join) >> 26 != 0x05)
-        ):
-            raise RuntimeError(f"{pv_name}'s tail no longer joins decoration, newline and line")
-        code = (
-            pack(0xAA0103E2, 0xAA0003E1)
-            + encode_adrp_add(VM_BASE + leaf + 8, VM_BASE + nn, 3)
-            + pack(
-                0xB24003E4,
-                _ldr_sp(5, ptr_slot),
-                _ldr_sp(6, len_slot),
-                0xF100005F,
-                0xFA4018C4,
-                0x9A840484,
-                0xAA1F03E0,
-            )
-            + encode_b(VM_BASE + leaf + 44, VM_BASE + call3)
+        + encode_adrp_add(VM_BASE + leaf + 24, VM_BASE + nn, 3)  # x3 = "\n\n"
+        + pack(
+            0xB24003E4,              # orr x4, xzr, #1           (sep.len = 1)
+            _ldr_sp(5, ptr_slot),    # ldr x5, [sp, #ptr_slot]
+            _ldr_sp(6, len_slot),    # ldr x6, [sp, #len_slot]
+            0xF100005F,              # cmp x2, #0
+            0xFA4018C4,              # ccmp x6, #0, #4, ne
+            0x9A840484,              # cinc x4, x4, ne           (sep.len = 2 when both non-empty)
+            0xAA1F03E0,              # mov x0, xzr
         )
-        tail = pack(_ldr_sp(2, len_slot)) + cbnz(c + 12, join, 2)
-    else:
-        raise RuntimeError(f"{pv_name}: unexpected decoration join distance {join - c:#x}")
+        + encode_b(VM_BASE + leaf + 60, VM_BASE + call3)
+    )
+    # Preserve x0, x1, x2 (= 0) while checking line.len in x7; empty-both keeps (x0, x1="") and loads ok/rowOffset=0.
+    tail = pack(_ldr_sp(7, len_slot)) + cbnz(c + 12, join, 7) + pack(ok_ldrb, 0xAA1F03E3)
 
     if len(code) > GAP_LEAF_ROOM:
         raise RuntimeError(f"the pending gap's leaf takes {len(code)}B; it has {GAP_LEAF_ROOM}B")
     site(
-        f"halloween.renderLogoWith -> {pv_name}'s leaf: a blank row above the line, under any decoration",
+        "halloween.renderLogoWith -> pendingLineLayout's leaf: a blank row above the line, under any decoration",
         leaf,
         stock_or_none(leaf, code),
         code,
     )
     site(
-        f"model.(*ConversationModel).{pv_name} -> a non-empty line takes the decoration's join too",
+        "model.(*ConversationModel).pendingLineLayout -> a non-empty line takes the decoration's join too",
         c + 8,
         stock_or_none(c + 8, tail),
         tail,
     )
     jump = encode_b(VM_BASE + join, VM_BASE + leaf)
     site(
-        f"model.(*ConversationModel).{pv_name} -> the join sets up in the gap's leaf",
+        "model.(*ConversationModel).pendingLineLayout -> the join sets up in the gap's leaf",
         join,
         stock_or_none(join, jump),
         jump,
@@ -908,7 +835,7 @@ def _resolve_spinner_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
 
 def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, int]]) -> tuple[PatchSite, ...]:
     """Sites #50a-#50j: single ellipsis, turn-wide timer, progressive elapsed aside, and phase-timer suppression."""
-    pv_name, pv = _pending_line_fn(funcs)
+    pv = funcs["pendingLineLayout"]
     rf, ac, cl = (funcs[k] for k in ("refreshActivityLabel", "activityCandidate", "compactingLabel"))
     word = lambda o: struct.unpack_from("<I", data, o)[0]
     pack = lambda *ws: b"".join(struct.pack("<I", w) for w in ws)
@@ -917,7 +844,7 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     def site(name: str, off: int, patched: bytes) -> None:
         sites.append(PatchSite("pending-line", name, VM_BASE + off, off, _recoverable(data, off, patched), patched))
 
-    # 50a. `...` -> `…` in pendingLineView / pendingLineLayout (+ fitPendingLabel on v1.5.16+)
+    # 50a. `...` -> `…` in pendingLineLayout and fitPendingLabel
     ell = ELLIPSIS.encode()
     ro_lo, ro_hi = _section_file_bounds(data, "__TEXT", "__rodata")
     ell_pos = data.find(ell, ro_lo, ro_hi)
@@ -934,32 +861,30 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     ]
     dots = find_dots(pv)
     if len(dots) not in (1, 2):
-        raise RuntimeError(f"{pv_name}: expected 1 or 2 `text + \"...\"`, found {len(dots)}")
-    site(f"model.(*ConversationModel).{pv_name} -> `…` after the text, not `...`", dots[0], encode_adrp_add(VM_BASE + dots[0], ell_va, 3))
-    if "fitPendingLabel" in funcs:
-        fpl = funcs["fitPendingLabel"]
-        fpl_dots = find_dots(fpl)
-        if not fpl_dots or word(fpl_dots[0] - 8) & 0xFF00001F != 0xB5000004:
-            raise RuntimeError(f"fitPendingLabel: expected `text + \"...\"` after `cbnz x4`, found {len(fpl_dots)}")
-        site("model.fitPendingLabel -> `…` after the text, not `...`", fpl_dots[0], encode_adrp_add(VM_BASE + fpl_dots[0], ell_va, 3))
+        raise RuntimeError(f"pendingLineLayout: expected 1 or 2 `text + \"...\"`, found {len(dots)}")
+    site("model.(*ConversationModel).pendingLineLayout -> `…` after the text, not `...`", dots[0], encode_adrp_add(VM_BASE + dots[0], ell_va, 3))
+    fpl = funcs["fitPendingLabel"]
+    fpl_dots = find_dots(fpl)
+    if not fpl_dots or word(fpl_dots[0] - 8) & 0xFF00001F != 0xB5000004:
+        raise RuntimeError(f"fitPendingLabel: expected `text + \"...\"` after `cbnz x4`, found {len(fpl_dots)}")
+    site("model.fitPendingLabel -> `…` after the text, not `...`", fpl_dots[0], encode_adrp_add(VM_BASE + fpl_dots[0], ell_va, 3))
 
-    # 50j (v1.5.16+). Suppress upstream per-phase `activityPhaseTimer` shimmer suffix.
-    if "activityPhaseTimerElapsed" in funcs:
-        el_calls = _calls_to(data, pv, funcs["activityPhaseTimerElapsed"][0])
-        if len(el_calls) != 1:
-            raise RuntimeError(f"{pv_name}: expected one activityPhaseTimer.elapsed call, found {len(el_calls)}")
-        el_c = el_calls[0]
-        skips = [
-            o
-            for o in range(max(pv[0], el_c - 0x60), el_c - 12, 4)
-            if (word(o) & 0xFFF80000 == 0x36000000 or bytes(data[o : o + 4]) == NOP)
-            and word(o + 4) == 0xAA1F03E1
-            and word(o + 8) == 0xAA1F03E0
-            and word(o + 12) >> 26 == 0x05
-        ]
-        if len(skips) != 1:
-            raise RuntimeError(f"{pv_name}: expected one activityPhaseTimer gate before elapsed, found {len(skips)}")
-        site(f"model.(*ConversationModel).{pv_name} -> suppress upstream phase timer (keep turn-wide aside)", skips[0], NOP)
+    # 50j. Suppress upstream per-phase `activityPhaseTimer` shimmer suffix.
+    el_calls = _calls_to(data, pv, funcs["activityPhaseTimerElapsed"][0])
+    if len(el_calls) != 1:
+        raise RuntimeError(f"pendingLineLayout: expected one activityPhaseTimer.elapsed call, found {len(el_calls)}")
+    el_c = el_calls[0]
+    skips = [
+        o
+        for o in range(max(pv[0], el_c - 0x60), el_c - 12, 4)
+        if (word(o) & 0xFFF80000 == 0x36000000 or bytes(data[o : o + 4]) == NOP)
+        and word(o + 4) == 0xAA1F03E1
+        and word(o + 8) == 0xAA1F03E0
+        and word(o + 12) >> 26 == 0x05
+    ]
+    if len(skips) != 1:
+        raise RuntimeError(f"pendingLineLayout: expected one activityPhaseTimer gate before elapsed, found {len(skips)}")
+    site("model.(*ConversationModel).pendingLineLayout -> suppress upstream phase timer (keep turn-wide aside)", skips[0], NOP)
 
     # 50b. refreshActivityLabel: stamp start for every busy state
     stamp, stamp_va, start_field = _turn_start(data, rf)
@@ -977,22 +902,9 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         and (word(o + 4) & 0xFF00001F == 0x54000000 or bytes(data[o + 4 : o + 8]) == NOP)
         and word(o + 12) >> 26 == 0x05
     ]
-    seven_ne = [
-        o + 4
-        for o, w in _words(data, (ac[0], ac[1] - 4))
-        if w == 0xF1001C1F and (word(o + 4) & 0xFF00001F == 0x54000001 or word(o + 4) >> 26 == 0x05)
-    ]
-    if len(seven_eq) == 1 and not seven_ne:
-        site("model.(*ConversationModel).activityCandidate -> Compacting shows its plain label", seven_eq[0], NOP)
-    elif len(seven_ne) == 1 and not seven_eq:
-        br = seven_ne[0]
-        site(
-            "model.(*ConversationModel).activityCandidate -> Compacting shows its plain label",
-            br,
-            encode_b(VM_BASE + br, VM_BASE + branch_target(word(br), br)),
-        )
-    else:
-        raise RuntimeError(f"activityCandidate: expected one Compacting test, found eq={len(seven_eq)} ne={len(seven_ne)}")
+    if len(seven_eq) != 1:
+        raise RuntimeError(f"activityCandidate: expected one Compacting test, found {len(seven_eq)}")
+    site("model.(*ConversationModel).activityCandidate -> Compacting shows its plain label", seven_eq[0], NOP)
 
     # 50d + 50i. Rebuild compactingLabel -> elapsedSuffix(m, pad)
     fmt_calls = _calls_to(data, cl, funcs["fmtDuration"][0])
@@ -1101,13 +1013,13 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         )
     )
 
-    # 50e-50g. pendingLineView / pendingLineLayout: always run right-hand layout, reserve budgets, call elapsedSuffix.
+    # 50e-50g. pendingLineLayout: always run right-hand layout, reserve budgets, call elapsedSuffix.
     m_slot = _receiver_spill(data, pv)
     if m_slot is None:
-        raise RuntimeError(f"{pv_name}: the receiver spill is gone")
+        raise RuntimeError("pendingLineLayout: the receiver spill is gone")
     ac_calls = _calls_to(data, pv, ac[0])
     if len(ac_calls) != 1:
-        raise RuntimeError(f"{pv_name}: expected one activityCandidate call, found {len(ac_calls)}")
+        raise RuntimeError(f"pendingLineLayout: expected one activityCandidate call, found {len(ac_calls)}")
     reserve = [
         o
         for o, w in _words(data, (ac_calls[0], pv[1]))
@@ -1116,7 +1028,7 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         and ((w >> 10) & 0xFFF) in (3, STATUS_RESERVE, LABEL_RESERVE, 50)
     ]
     if len(reserve) != 2:
-        raise RuntimeError(f"{pv_name}: expected 2 `width - 3` truncation budgets, found {len(reserve)}")
+        raise RuntimeError(f"pendingLineLayout: expected 2 `width - 3` truncation budgets, found {len(reserve)}")
     trunc_reserve = reserve[-1]
     gate = [
         o
@@ -1124,59 +1036,47 @@ def _resolve_elapsed_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
         if word(o) & 0xFF00001F == 0xB4000001 or bytes(data[o : o + 4]) == NOP
     ]
     if len(gate) != 1:
-        raise RuntimeError(f"{pv_name}: the right-hand status test is gone")
+        raise RuntimeError("pendingLineLayout: the right-hand status test is gone")
     repeats = [o for o in _calls_to(data, pv, funcs["stringsRepeat"][0]) if o > trunc_reserve]
     repeats += [o for o in _calls_to(data, pv, cl[0]) if o > trunc_reserve]
     if len(repeats) != 1:
-        raise RuntimeError(f"{pv_name}: expected one padding `strings.Repeat` after the truncation")
+        raise RuntimeError("pendingLineLayout: expected one padding `strings.Repeat` after the truncation")
     rp = repeats[0]
-    fit_name = "statusSlot.fitWithScroll" if pv_name == "pendingLineLayout" else "statusSlot.fit"
 
-    site(f"model.(*ConversationModel).{pv_name} -> lay out text, suffix, status even with no status", gate[0], NOP)
+    site("model.(*ConversationModel).pendingLineLayout -> lay out text, suffix, status even with no status", gate[0], NOP)
     site(
-        f"model.(*ConversationModel).{pv_name} -> {fit_name} gives {STATUS_RESERVE} columns to the suffix",
+        f"model.(*ConversationModel).pendingLineLayout -> statusSlot.fitWithScroll gives {STATUS_RESERVE} columns to the suffix",
         reserve[0],
         pack((word(reserve[0]) & 0xFFC003FF) | (STATUS_RESERVE << 10)),
     )
     site(
-        f"model.(*ConversationModel).{pv_name} -> the text gives {LABEL_RESERVE} columns to the bare timer",
+        f"model.(*ConversationModel).pendingLineLayout -> the text gives {LABEL_RESERVE} columns to the bare timer",
         trunc_reserve,
         pack((word(trunc_reserve) & 0xFFC003FF) | (LABEL_RESERVE << 10)),
     )
 
-    # 50g:
-    # - v1.5.18 (`pendingLineView`): `cmp xR, #0` at `rp - 20`, followed by `csel; adrp; add; orr; bl Repeat` (20B @ rp - 16).
-    # - v1.5.19 (`pendingLineLayout`): `cmp xR, #0` at `rp - 24`, `csel` at `rp - 20`, `str xR, [sp, #pad_slot]` at `rp - 16`
-    #   (spills clamped `pad` for `startCol = leftWidth + pad` after concatstring5), then `adrp; add; orr; bl Repeat`.
-    #   Patch 24B @ rp - 20: clamp into x1, spill x1 to [sp, #pad_slot], load m, zero pointer args x2/x5 (§5.5), call elapsedSuffix.
-    if word(rp - 24) & 0xFFFFFC1F == 0xF100001F:
-        pad_rn = (word(rp - 24) >> 5) & 0x1F
-        pad_spill = _sp_slot(word(rp - 16), 0xF90003E0)
-        if pad_spill is None or pad_spill[0] not in (pad_rn, 1):
-            raise RuntimeError(f"{pv_name}: expected pad spill at rp-16 before strings.Repeat")
-        pad_slot = pad_spill[1]
-        site(
-            f"model.(*ConversationModel).{pv_name} -> padding comes from elapsedSuffix(m, pad)",
-            rp - 20,
-            pack(
-                0x9A9FA001 | (pad_rn << 5),   # csel x1, xPad, xzr, ge
-                _str_sp(1, pad_slot),         # str  x1, [sp, #pad_slot] (preserves scroll startCol)
-                _ldr_sp(0, m_slot),           # ldr  x0, [sp, #m_slot]
-                0xAA1F03E2,                   # mov  x2, xzr (*time.Location = nil)
-                0xAA1F03E5,                   # mov  x5, xzr (*time.Location = nil)
-            )
-            + encode_bl(VM_BASE + rp, VM_BASE + cl[0]),
+    # 50g: `cmp xR, #0` at `rp - 24`, `csel` at `rp - 20`, `str xR, [sp, #pad_slot]` at `rp - 16`
+    # (spills clamped `pad` for `startCol = leftWidth + pad` after concatstring5), then `adrp; add; orr; bl Repeat`.
+    # Patch 24B @ rp - 20: clamp into x1, spill x1 to [sp, #pad_slot], load m, zero pointer args x2/x5, call elapsedSuffix.
+    if word(rp - 24) & 0xFFFFFC1F != 0xF100001F:
+        raise RuntimeError("pendingLineLayout: expected `cmp xPad, #0` at rp-24 before strings.Repeat")
+    pad_rn = (word(rp - 24) >> 5) & 0x1F
+    pad_spill = _sp_slot(word(rp - 16), 0xF90003E0)
+    if pad_spill is None or pad_spill[0] not in (pad_rn, 1):
+        raise RuntimeError("pendingLineLayout: expected pad spill at rp-16 before strings.Repeat")
+    pad_slot = pad_spill[1]
+    site(
+        "model.(*ConversationModel).pendingLineLayout -> padding comes from elapsedSuffix(m, pad)",
+        rp - 20,
+        pack(
+            0x9A9FA001 | (pad_rn << 5),   # csel x1, xPad, xzr, ge
+            _str_sp(1, pad_slot),         # str  x1, [sp, #pad_slot] (preserves scroll startCol)
+            _ldr_sp(0, m_slot),           # ldr  x0, [sp, #m_slot]
+            0xAA1F03E2,                   # mov  x2, xzr (*time.Location = nil)
+            0xAA1F03E5,                   # mov  x5, xzr (*time.Location = nil)
         )
-    elif word(rp - 20) & 0xFFFFFC1F == 0xF100001F:
-        pad_rn = (word(rp - 20) >> 5) & 0x1F
-        site(
-            f"model.(*ConversationModel).{pv_name} -> padding comes from elapsedSuffix(m, pad)",
-            rp - 16,
-            pack(0x9A9FA001 | (pad_rn << 5), _ldr_sp(0, m_slot), 0xAA1F03E2, 0xAA1F03E5)
-            + encode_bl(VM_BASE + rp, VM_BASE + cl[0]),
-        )
-    else:
-        raise RuntimeError(f"{pv_name}: expected `cmp xPad, #0` at rp-20 or rp-24 before strings.Repeat")
+        + encode_bl(VM_BASE + rp, VM_BASE + cl[0]),
+    )
     return tuple(sites)
 
 
@@ -1191,22 +1091,18 @@ def _resolve_verb_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, int
     four = [
         o
         for o, w in _words(data, (ac[0], ac[1] - 12))
-        if (w == 0xF100101F or (w >> 26 == 0x05 and branch_target(w, o) in (o + 16, o + 24)))
+        if (w == 0xF100101F or (w >> 26 == 0x05 and branch_target(w, o) == o + 24))
         and word(o + 8) == 0xF1001C1F
     ]
     if len(four) != 1:
         raise RuntimeError(f"activityCandidate: expected one Running test before the Compacting one, found {len(four)}")
     o4 = four[0]
     m_spill = next((((w >> 15) & 0x7F) * 8 for _, w in _words(data, (ac[0], ac[0] + 0x30)) if w & 0xFFC07FFF == 0xA90007E0), None)
-    v14_layout = (word(o4 + 12) & 0xFF00001F == 0x54000000 or bytes(data[o4 + 12 : o4 + 16]) == NOP) and word(o4 + 20) >> 26 == 0x05
-    if v14_layout:
-        cave = o4 + 24
-        label_entry = o4 + 16
-        label = branch_target(word(o4 + 20), o4 + 20)
-    else:
-        cave = o4 + 16
-        label_entry = branch_target(word(o4 + 12), o4 + 12)
-        label = label_entry
+    if not ((word(o4 + 12) & 0xFF00001F == 0x54000000 or bytes(data[o4 + 12 : o4 + 16]) == NOP) and word(o4 + 20) >> 26 == 0x05):
+        raise RuntimeError("activityCandidate: unexpected Compacting branch layout")
+    cave = o4 + 24
+    label_entry = o4 + 16
+    label = branch_target(word(o4 + 20), o4 + 20)
     if m_spill is None or label is None:
         raise RuntimeError("activityCandidate: the receiver spill or the label branch moved")
     derive = branch_target(word(o4 + 4), o4 + 4)
@@ -1244,10 +1140,7 @@ def _resolve_verb_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, int
     if not patched:
         if end > derive:
             raise RuntimeError(f"activityCandidate: the dead Compacting branch holds {derive - cave}B, the verb needs {len(body)}B")
-        assert_unreachable(
-            data, ac, (cave, derive), "activityCandidate's Compacting branch",
-            ignore=(o4 + 12,) if v14_layout else (),
-        )
+        assert_unreachable(data, ac, (cave, derive), "activityCandidate's Compacting branch", ignore=(o4 + 12,))
     return (
         PatchSite(
             "pending-line",
@@ -1295,8 +1188,6 @@ def _resolve_tool_mark_sites(data: bytes | bytearray, funcs: dict[str, tuple[int
     star.update({v: v for v in list(star.values())})
     sites = []
     for name in TOOL_MARK_FUNCS:
-        if name not in funcs:
-            continue
         lo, hi = funcs[name]
         found = 0
         for o in range(lo, hi - 8, 4):
@@ -1322,27 +1213,26 @@ def _resolve_tool_mark_sites(data: bytes | bytearray, funcs: dict[str, tuple[int
             found += 1
         if not found:
             raise RuntimeError(f"{all_symbols[name]} no longer loads a status circle")
-    if "markSwarmRow" in funcs:
-        lo, hi = funcs["markSwarmRow"]
-        swarm_va = at[SWARM_MARK.encode()]
-        found = 0
-        for o in range(lo, hi - 8, 4):
-            rd = struct.unpack_from("<I", data, o)[0] & 0x1F
-            va = _adrp_add_at(data, o, rd)
-            if va not in (solid_va, swarm_va):
-                continue
-            patched = encode_adrp_add(VM_BASE + o, swarm_va, rd)
-            sites.append(
-                PatchSite(
-                    "tool-marks",
-                    f"{all_symbols['markSwarmRow'].rsplit('/', 1)[1]} @+{o - lo:#x} -> `{SWARM_MARK}`",
-                    VM_BASE + o,
-                    o,
-                    _recoverable(data, o, patched),
-                    patched,
-                )
+    lo, hi = funcs["markSwarmRow"]
+    swarm_va = at[SWARM_MARK.encode()]
+    found = 0
+    for o in range(lo, hi - 8, 4):
+        rd = struct.unpack_from("<I", data, o)[0] & 0x1F
+        va = _adrp_add_at(data, o, rd)
+        if va not in (solid_va, swarm_va):
+            continue
+        patched = encode_adrp_add(VM_BASE + o, swarm_va, rd)
+        sites.append(
+            PatchSite(
+                "tool-marks",
+                f"{all_symbols['markSwarmRow'].rsplit('/', 1)[1]} @+{o - lo:#x} -> `{SWARM_MARK}`",
+                VM_BASE + o,
+                o,
+                _recoverable(data, o, patched),
+                patched,
             )
-            found += 1
-        if not found:
-            raise RuntimeError(f"{all_symbols['markSwarmRow']} no longer loads a status circle")
+        )
+        found += 1
+    if not found:
+        raise RuntimeError(f"{all_symbols['markSwarmRow']} no longer loads a status circle")
     return tuple(sites)

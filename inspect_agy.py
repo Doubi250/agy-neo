@@ -244,7 +244,7 @@ def dump_tui_styles_and_palette(data: bytes) -> bool:
         return False
 
     print("=== Terminal palette, typography and Glamour inline code ===")
-    gs = funcs.get("glamourStyle") or funcs["glamourStyleForScheme"]
+    gs = funcs["glamourStyle"]
     print("Descriptions show patch intent. Runtime colors outside these sites are not inferred.")
     print(f"{'Site VA':<14} {'State':<12} Patch")
     for site in (*pre, *post):

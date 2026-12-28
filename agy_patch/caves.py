@@ -1,8 +1,8 @@
 """Shared dead-Halloween executable leaf slots, pclntab runtime guards, and logo data-slot helpers.
 
 Starting in v1.5.31, `__TEXT` grew past 190 MiB so the `__TEXT` tail fill exceeded ARM64's +-128 MiB
-direct `b`/`bl` branch range from `__text` callers (`quick.Highlight` reached 128.07 MiB). All five
-pure-leaf detours (960B total) now share dead `halloween.renderLogoWith` (2,128B inside `__text`,
+direct `b`/`bl` branch range from `__text` callers (`quick.Highlight` reached 128.07 MiB). All six
+pure-leaf detours (1,488B reserved) now share dead `halloween.renderLogoWith` (2,128B inside `__text`,
 2-6 MiB from every caller), with `abi.FuncFlagAsm | abi.FuncFlagTopFrame` (0x05) set on its pclntab
 `_func.flag` so `runtime.isAsyncSafePoint` never async-preempts inside the cave and
 `runtime.(*unwinder).resolveInternal` stops `SIGPROF` stack unwinding cleanly without walking its
@@ -19,7 +19,10 @@ ELAPSED_CODE = 0x1E0         # executable leaf detours + effort matcher in hallo
 LIGHT_LEAF_ROOM = 0x80       # bytes Site #49h's leaf may take before Site #50i's detours
 GAP_LEAF_ROOM = 0x40         # bytes Site #49k's leaf may take before Site #49h's
 CODE_THEME_LEAF_ROOM = 0xE0  # bytes Site #58b's adaptive light/dark code-theme leaves take before Site #49k's
-AUTO_COMPACT_LEAF_ROOM = 0x40  # bytes Site #7e's default 512K auto-compact leaf takes before Site #58b's
+AUTO_COMPACT_LEAF_ROOM = 0xB0  # bytes Site #7e's auto-compact + TUI preset override leaves take before Site #58b's
+CTX_UI_LEAF_ROOM = 0x1A0     # bytes interactive TUI context-window selector leaves take before Site #7e's
+
+CTX_UI_DATA_ROOM = 0xE0      # bytes TUI context-window selector read-only strings reserve at the end of halloween.paint
 
 FUNC_FLAG_OFFSET = 0x29      # offset of `flag` uint8 inside Go 1.20+ runtime._func
 FUNC_FLAG_TOP_FRAME = 0x01   # internal/abi.FuncFlagTopFrame (bit 0): terminates stack unwinding
@@ -71,11 +74,29 @@ def _code_theme_leaf_base(funcs: dict[str, tuple[int, int]]) -> int:
 
 
 def _auto_compact_leaf_base(funcs: dict[str, tuple[int, int]]) -> int:
-    """File offset of Site #7e's default 512K auto-compact leaf, before Site #58b's."""
+    """File offset of Site #7e's auto-compact override leaf, before Site #58b's."""
     start, _ = _leaf_cave_bounds(funcs)
     base = (_code_theme_leaf_base(funcs) - AUTO_COMPACT_LEAF_ROOM) & ~0xF
     if base < start:
-        raise RuntimeError("halloween.renderLogoWith has no room for the default auto-compact leaf")
+        raise RuntimeError("halloween.renderLogoWith has no room for the auto-compact leaf")
+    return base
+
+
+def _ctx_ui_leaf_base(funcs: dict[str, tuple[int, int]]) -> int:
+    """File offset of the TUI context-window selector leaves, before Site #7e's."""
+    start, _ = _leaf_cave_bounds(funcs)
+    base = (_auto_compact_leaf_base(funcs) - CTX_UI_LEAF_ROOM) & ~0xF
+    if base < start:
+        raise RuntimeError("halloween.renderLogoWith has no room for the context-window selector leaves")
+    return base
+
+
+def _ctx_ui_data_base(funcs: dict[str, tuple[int, int]]) -> int:
+    """File offset of TUI context-window selector strings at the tail of dead `halloween.paint`."""
+    start, end = funcs["halloweenPaint"]
+    base = (end - CTX_UI_DATA_ROOM) & ~0x7
+    if base < start:
+        raise RuntimeError("halloween.paint has no room for context-window selector strings")
     return base
 
 
@@ -191,3 +212,14 @@ def _halloween_logo_slices(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     if len(rows) != 2 or rows[0][0] + 16 * rows[0][1] != rows[1][0]:
         raise RuntimeError(f"halloween.init: expected two adjacent 14-row logo tables, found {rows}")
     return rows
+
+
+def _ctx_state_vas(data: bytes | bytearray, funcs: dict[str, tuple[int, int]]) -> tuple[int, int]:
+    """Return `(env_seed_va, ctx_choice_va)` inside the dead 14-row logo slice header's cap high bytes.
+
+    Bytes `+21` (`env_seed`, 0..4) and `+22` (`ctx_choice`, 0..4) sit beside `bar-color` (`+23`)
+    in `__DATA,__data`, are zero-initialized at startup (`cap == 14`), and are non-pointer bytes
+    ignored by Go's garbage collector.
+    """
+    hdr_va = _halloween_logo_slices(data, funcs)[0][2]
+    return hdr_va + 21, hdr_va + 22

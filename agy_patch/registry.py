@@ -14,6 +14,7 @@ from .cortex import (
     _resolve_subagent_model_sites,
     _resolve_work_efficiently_sites,
 )
+from .ctx_ui import _resolve_context_window_ui_sites
 from .keepalive import _resolve_keepalive_sites
 from .pending import (
     _resolve_elapsed_sites,
@@ -43,6 +44,7 @@ class GroupSpec(NamedTuple):
     any_of: tuple[tuple[str | tuple[str, ...], ...], ...]
     needs: str | None
     resolve: Callable[[bytes | bytearray, dict[str, tuple[int, int]], dict[str, object], str, bool], object]
+    retirable: bool = False
 
 
 GROUP_SPECS: tuple[GroupSpec, ...] = (
@@ -51,9 +53,14 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         required=(
             "GetCheckpointConfig",
             "applyFeatureProviderCheckpointOverrideConfig",
+            "applyCheckpointExperimentOverride",
+            "getConfigFromFeatureProvider",
+            "mergeConfigsDedup",
+            "checkpointMaxTokenLimit",
             "getMaxTokensForStep",
             "stepToMessage",
             "autoCompactOverrideSpec",
+            "halloweenInit",
             "halloweenRenderLogoWith",
             "osGetenv",
             "stringsTrimSpace",
@@ -63,8 +70,26 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         resolve=lambda data, funcs, out, ver, strict: _resolve_context_window_sites(data, funcs),
     ),
     GroupSpec(
+        name="context-window-ui",
+        required=(
+            "halloweenInit",
+            "halloweenPaint",
+            "halloweenRenderLogoWith",
+            "autoCompactOverrideSpec",
+            "selectorUpdate",
+            "overrideNote",
+            "contextUpdate",
+            "contextFooter",
+            "scrollPanelHandleScroll",
+            "serverBackendContextWindow",
+        ),
+        any_of=(),
+        needs=None,
+        resolve=lambda data, funcs, out, ver, strict: _resolve_context_window_ui_sites(data, funcs),
+    ),
+    GroupSpec(
         name="auto-update",
-        required=("triggerUpdateShared", "osGetenv"),
+        required=("triggerUpdateShared", "envIsOnOrDefault"),
         any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_auto_update_sites(data, funcs),
@@ -80,10 +105,11 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         name="palette-typography",
         required=(
             "typesInit", "resolveStyles", "lipglossColor", "halloweenInit",
-            "renderUserPrompt", "concatstring2", "concatstring3", "stringsJoin", "StickyPrompt",
-            "pinHeader", "stickyPromptItem", "stickyPromptAt", "SetTerminalBackground", "RerenderAll",
+            "glamourStyle", "renderUserPrompt", "userPromptSeparator", "concatstring2", "concatstring3",
+            "stringsJoin", "StickyPrompt", "pinHeader", "stickyPromptItem", "stickyPromptAt",
+            "SetTerminalBackground", "RerenderAll",
         ),
-        any_of=(("glamourStyle", "glamourStyleForScheme"),),
+        any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_palette_and_typography_sites(data, funcs),
     ),
@@ -103,22 +129,22 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     ),
     GroupSpec(
         name="tool-monitors",
-        required=(),
-        any_of=(("isMonitorEnabledCore", "isMonitorEnabled"),),
+        required=("isMonitorEnabledCore",),
+        any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_monitor_sites(data, funcs),
     ),
     GroupSpec(
         name="work-efficiently",
-        required=("workEfficientlyShouldInclude", "workEfficientlyReminderHook"),
+        required=("workEfficientlyShouldInclude", "prehooksInit", "prehooksDeprecatedEmptyHook"),
         any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_work_efficiently_sites(data, funcs),
     ),
     GroupSpec(
         name="subagent-models",
-        required=("populatePlatformModels", "mapaccess2Faststr"),
-        any_of=(("subagentModelsFromAvailable", "subagentModelsFromAvailableLower"),),
+        required=("populatePlatformModels", "mapaccess2Faststr", "subagentModelsFromAvailableLower"),
+        any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_subagent_model_sites(data, funcs),
     ),
@@ -145,9 +171,9 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
             "halloweenRenderLogoWith", "isAsyncSafePoint", "unwinderResolveInternal",
             "renderPendingLight", "themerenderRunningLight", "themeRunningLightAt", "lipglossColor",
             "refreshActivityLabel", "concatstring2", "populateLayout", "pendingDecoration",
-            "concatstring3", "runningLightWindow",
+            "concatstring3", "runningLightWindow", "pendingLineLayout",
         ),
-        any_of=(("pendingLineLayout", "pendingLineView"),),
+        any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_spinner_sites(data, funcs),
     ),
@@ -157,8 +183,9 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
             "refreshActivityLabel", "activityCandidate", "compactingLabel", "fmtDuration",
             "agentStateLabel", "timeSub", "timeSince", "convTstring", "convT64", "stringsRepeat",
             "halloweenPaint", "halloweenRenderLogoWith", "messageListViewportHeight", "managerStore", "currentModelLabel",
+            "pendingLineLayout", "fitPendingLabel", "activityPhaseTimerElapsed",
         ),
-        any_of=(("pendingLineLayout", "pendingLineView"),),
+        any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_elapsed_sites(data, funcs),
     ),
@@ -185,6 +212,7 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
         required=(
             "halloweenPaint", "markTool", "markStatus", "markRunningDot", "markTask", "markSubagent",
             "markBackground", "markMilestone", "markWorkflowAgent", "markWorkflowCall", "markWorkflow",
+            "markStepRow", "markSwarmRow",
         ),
         any_of=(),
         needs=None,
@@ -222,12 +250,13 @@ GROUP_SPECS: tuple[GroupSpec, ...] = (
     GroupSpec(
         name="cache-keepalive",
         required=(
-            "setToolResultRoleToUser", "ccpaGenerate", "keepAlivePings", "keepAlivesBeforeRequest",
+            "setToolResultRoleToUser", "buildGatewayHTTPRequest", "ccpaGenerate", "keepAlivePings",
             "trimLastBlock", "halloweenInit", "lipglossColor", "RequestBackgroundColor", "osGetenv",
-            "scheduleNextPingLocked", "mapdeleteFaststr", "keepAlivesPing", "keepAlivesStopLocked",
             "BuildStatusLineData", "buildResponseFromAdminModelList",
+            "keepAliveSessionStartRequest", "keepAliveSessionScheduleNextPingLocked",
+            "keepAliveSessionPing", "keepAliveSessionStopLocked", "keepAliveTrajectoryID",
         ),
-        any_of=((("buildGatewayHTTPRequest",), ("StreamGenerateContentFromGateway", "GenerateContentFromGateway")),),
+        any_of=(),
         needs=None,
         resolve=lambda data, funcs, out, ver, strict: _resolve_keepalive_sites(data, funcs),
     ),
@@ -296,6 +325,7 @@ def resolve_patch_sites(data: bytes | bytearray, version: str, strict: bool = Fa
     cot_step_sites, cot_strip_site = out["cot-rendering"]
     return (
         *out["context-window"],
+        *out["context-window-ui"],
         *out["auto-update"],
         *out["auto-resume"],
         *cot_step_sites,

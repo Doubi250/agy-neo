@@ -13,6 +13,8 @@ from agy_patch.asm import GOPCLN_MAGIC_120, LC_SEGMENT_64, MH_MAGIC_64, VM_BASE,
 from agy_patch.caves import (
     AUTO_COMPACT_LEAF_ROOM,
     CODE_THEME_LEAF_ROOM,
+    CTX_UI_DATA_ROOM,
+    CTX_UI_LEAF_ROOM,
     ELAPSED_CODE,
     FUNC_FLAG_CAVE,
     FUNC_FLAG_OFFSET,
@@ -20,6 +22,8 @@ from agy_patch.caves import (
     LIGHT_LEAF_ROOM,
     _auto_compact_leaf_base,
     _code_theme_leaf_base,
+    _ctx_ui_data_base,
+    _ctx_ui_leaf_base,
     _elapsed_base,
     _gap_leaf_base,
     _light_detour_base,
@@ -118,8 +122,12 @@ class CaveAndPclntabTests(unittest.TestCase):
         return buf, target_start, asp_bounds, unw_bounds
 
     def test_leaf_cave_slots_are_disjoint_and_aligned(self):
-        funcs = {"halloweenRenderLogoWith": (0x44CC0F0, 0x44CC940)}
+        funcs = {
+            "halloweenRenderLogoWith": (0x44CC0F0, 0x44CC940),
+            "halloweenPaint": (0x44CC940, 0x44CD350),
+        }
         slots = [
+            (_ctx_ui_leaf_base(funcs), CTX_UI_LEAF_ROOM),
             (_auto_compact_leaf_base(funcs), AUTO_COMPACT_LEAF_ROOM),
             (_code_theme_leaf_base(funcs), CODE_THEME_LEAF_ROOM),
             (_gap_leaf_base(funcs), GAP_LEAF_ROOM),
@@ -133,8 +141,18 @@ class CaveAndPclntabTests(unittest.TestCase):
             prev_end = base + size
         self.assertLessEqual(prev_end, funcs["halloweenRenderLogoWith"][1])
 
+        data_slots = [
+            (_ctx_ui_data_base(funcs), CTX_UI_DATA_ROOM),
+        ]
+        prev_data = funcs["halloweenPaint"][0]
+        for base, size in data_slots:
+            self.assertEqual(base % 8, 0)
+            self.assertGreaterEqual(base, prev_data)
+            prev_data = base + size
+        self.assertLessEqual(prev_data, funcs["halloweenPaint"][1])
+
         with self.assertRaises(RuntimeError):
-            _auto_compact_leaf_base({"halloweenRenderLogoWith": (0x1000, 0x1200)})
+            _ctx_ui_leaf_base({"halloweenRenderLogoWith": (0x1000, 0x1200)})
 
     def test_pclntab_func_flag_offset_validates_abi_and_flag(self):
         buf, start, asp, unw = self._build_minimal_macho(flag_byte=0x00)
@@ -228,7 +246,9 @@ class ShellTests(unittest.TestCase):
 
     def test_gateway_model_selection(self):
         settings = '{"modelProvider":"gemini","model":"gpt-6.3-astra(high)"}'
-        args = self.wrapper("--settings", settings)[3:]
+        _, models, _, *args = self.wrapper("--settings", settings)
+        self.assertIn("gemini-helium-xhigh", models.split(","))
+        self.assertNotIn("gemini-4-hydrogen-xhigh", models.split(","))
         self.assertEqual(args[0], "--model=gpt-6.3-astra(high)")
         for override in (["--model", "gemini-4-carbon-high"], ["--model=gemini-4-carbon-high"]):
             args = self.wrapper("--settings", settings, *override)[3:]
@@ -247,8 +267,10 @@ class ShellTests(unittest.TestCase):
         # The CLI's estimate (12,800) and real prompt usage (153,600) need not agree.
         for version, ceiling, expected in (("1.5.28", 1048576, "30%"), ("1.5.30", 512000, "30%"),
                                            ("1.5.31", 512000, "30%"), ("1.5.32", 512000, "30%"),
-                                           ("1.6.0", 512000, "30%"), ("1.6.0", 256000, "60%"),
-                                           ("1.6.0", 838860, "18%")):
+                                           ("1.6.0", 512000, "30%"), ("1.6.1", 256000, "60%"),
+                                           ("1.6.1", 375000, "41%"), ("1.6.1", 700000, "22%"),
+                                           ("1.6.1", 838860, "18%"), ("1.6.2", 512000, "30%"),
+                                           ("1.6.4", 512000, "30%")):
             payload = {"version": version, "context_window": {
                 "total_input_tokens": 12800, "context_window_size": 1048576,
                 "used_percentage": 12800 * 100 / ceiling,
@@ -257,6 +279,29 @@ class ShellTests(unittest.TestCase):
             out = subprocess.check_output([ROOT / "statusline.sh"], input=json.dumps(payload),
                                           text=True, env=self.env)
             self.assertIn(expected, re.sub(r"\x1b\[[0-9;]*m", "", out))
+
+        # v1.6.4 reports real model IDs in model.id and keeps labels in model.display_name.
+        for model_obj, expected_label in (
+            ({"id": "gemini-helium-xhigh", "display_name": "Gemini Helium (XHigh)", "effort": "xhigh"}, "He-xhigh"),
+            ({"id": "gemini-4-neon-xhigh", "display_name": "Gemini 4 Neon (XHigh)", "effort": "xhigh"}, "Ne-xhigh"),
+            ({"id": "gpt-6.3-astra(xhigh)", "display_name": "gpt-6.3-astra(xhigh)", "effort": "high"}, "6.3-astra-xhigh"),
+        ):
+            payload = {
+                "version": "1.6.4",
+                "model": model_obj,
+                "context_window": {
+                    "total_input_tokens": 12800,
+                    "context_window_size": 1048576,
+                    "used_percentage": 12800 * 100 / 512000,
+                    "current_usage": {"input_tokens": 12800, "cache_read_input_tokens": 0},
+                },
+            }
+            out = re.sub(
+                r"\x1b\[[0-9;]*m",
+                "",
+                subprocess.check_output([ROOT / "statusline.sh"], input=json.dumps(payload), text=True, env=self.env),
+            )
+            self.assertIn(expected_label, out)
 
     def test_acp_uses_a_base_model_and_separate_effort(self):
         self.assertEqual(normalize_model("gemini-4-neon-xhigh"), "gemini-4-neon")

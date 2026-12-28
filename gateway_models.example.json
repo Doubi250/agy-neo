@@ -23,16 +23,16 @@
         "modelId": "gemini-4-carbon-high"
       },
       {
-        "modelId": "gemini-4-hydrogen-low"
+        "modelId": "gemini-helium-low"
       },
       {
-        "modelId": "gemini-4-hydrogen-medium"
+        "modelId": "gemini-helium-medium"
       },
       {
-        "modelId": "gemini-4-hydrogen-high"
+        "modelId": "gemini-helium-high"
       },
       {
-        "modelId": "gemini-4-hydrogen-xhigh"
+        "modelId": "gemini-helium-xhigh"
       },
       {
         "modelId": "gpt-6.3-astra(high)",

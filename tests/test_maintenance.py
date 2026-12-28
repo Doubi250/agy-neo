@@ -13,6 +13,7 @@ import probe_agy
 import prompt_templates
 from agy_patch import doctor, ops
 from agy_patch.asm import PatchSite
+from agy_patch.registry import GroupSpec
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -97,6 +98,39 @@ class MaintenanceTests(unittest.TestCase):
               redirect_stdout(io.StringIO()) as output):
             self.assertEqual(doctor.diagnose(), 1)
         self.assertIn("Missing binary", output.getvalue())
+
+    def test_doctor_allows_retirable_empty_group(self):
+        stock = self.root / "stock"
+        stock.write_bytes(b"stock-bytes")
+        by_name = {spec.name: spec for spec in doctor.GROUP_SPECS}
+        spec_required = by_name["auto-update"]
+        spec_retirable = GroupSpec(
+            name="retired-example",
+            required=(),
+            any_of=(),
+            needs=None,
+            resolve=lambda *args: (),
+            retirable=True,
+        )
+        self.assertTrue(spec_retirable.retirable)
+        self.assertFalse(spec_required.retirable)
+        for spec, expected_rc in ((spec_retirable, 0), (spec_required, 2)):
+            with (
+                self.subTest(group=spec.name),
+                patch.object(doctor, "GROUP_SPECS", (spec,)),
+                patch.object(doctor, "_verify_signature"),
+                patch.object(doctor.paths, "AGY_BINARY_TARGET", self.root / "absent"),
+                patch.object(doctor.ops, "detect_binary_version", return_value="1.6.2"),
+                patch.object(doctor, "resolve_site_groups", return_value={spec.name: ()}),
+                patch.object(doctor.ops, "stock_shapes", return_value={}),
+                patch.object(doctor.ops, "unreviewed_shapes", return_value=[]),
+                redirect_stdout(io.StringIO()) as output,
+            ):
+                self.assertEqual(doctor.diagnose(stock, verbose=True), expected_rc)
+                if expected_rc == 0:
+                    self.assertIn("(retired)", output.getvalue())
+                else:
+                    self.assertIn("No sites resolved", output.getvalue())
 
 
 if __name__ == "__main__":

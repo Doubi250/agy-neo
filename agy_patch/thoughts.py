@@ -225,17 +225,11 @@ def _resolve_thinking_sites(data: bytes | bytearray, funcs: dict[str, tuple[int,
     ac = funcs["activityCandidate"]
     three_ne = [o + 4 for o, w in _words(data, (ac[0], ac[1] - 4))
                 if w == 0xF1000C1F and (word(o + 4) & 0xFF00001F == 0x54000001 or word(o + 4) >> 26 == 0x05)]
-    three_eq = [o + 4 for o, w in _words(data, (ac[0], ac[1] - 4))
-                if w == 0xF1000C1F and (word(o + 4) & 0xFF00001F == 0x54000000 or bytes(data[o + 4 : o + 8]) == NOP)]
-    if len(three_ne) == 1 and not three_eq:
-        br = three_ne[0]
-        site("pending-line", "model.(*ConversationModel).activityCandidate -> Thinking shows its label, not the thought",
-             br, encode_b(VM_BASE + br, VM_BASE + branch_target(word(br), br)))
-    elif len(three_eq) == 1 and not three_ne:
-        site("pending-line", "model.(*ConversationModel).activityCandidate -> Thinking shows its label, not the thought",
-             three_eq[0], NOP)
-    else:
-        raise RuntimeError(f"activityCandidate: expected one Thinking test, found ne={len(three_ne)} eq={len(three_eq)}")
+    if len(three_ne) != 1:
+        raise RuntimeError(f"activityCandidate: expected one Thinking test, found {len(three_ne)}")
+    br = three_ne[0]
+    site("pending-line", "model.(*ConversationModel).activityCandidate -> Thinking shows its label, not the thought",
+         br, encode_b(VM_BASE + br, VM_BASE + branch_target(word(br), br)))
 
     # 51g. render.isInFlightThinkingOnly
     inf = funcs["isInFlightThinkingOnly"][0]
@@ -258,8 +252,15 @@ def _resolve_thought_grouping_sites(data: bytes | bytearray, funcs: dict[str, tu
         raise RuntimeError("canUpgradeTrailingThoughtToToolGroup no longer opens with its stack check")
 
     fl = funcs["findLastToolGroup"]
-    high = [o for o, w in _words(data, (fl[0], fl[1] - 0x1C))
-            if word(o + 0x1C) & 0xFFFFFC00 == 0xF9400000
+    # Reloads `CortexStep.Step` interface via `ldp xR, xS, [xStep, #off]; cmp xR, xType`.
+    # The second `high` check in the same function copies an item struct starting at offset 0 (`ldp ..., [xM]`).
+    is_planner_thought_load = lambda w1c, w20: (
+        (w1c & 0xFFC00000) == 0xA9400000
+        and ((w1c >> 15) & 0x7F) != 0
+        and (w20 & 0xFFE0FC1F) == 0xEB00001F
+    )
+    high = [o for o, w in _words(data, (fl[0], fl[1] - 0x20))
+            if is_planner_thought_load(word(o + 0x1C), word(o + 0x20))
             and word(o + 0x08) & 0xFFFFFFE0 == 0xB94000C0
             and word(o + 0x0C) & 0xFFFFFFE0 == 0xD28D2D00
             and word(o + 0x10) & 0xFFFFFFE0 == 0xF2AD0CE0
@@ -401,10 +402,7 @@ def _resolve_thought_block_sites(data: bytes | bytearray, funcs: dict[str, tuple
     durs = _calls_to(data, (full, span), funcs["fmtDuration"][0])
     if len(durs) != 2:
         raise RuntimeError("stepContent: the CoT header no longer formats its duration in two places")
-    if word(durs[0] - 4) == 0xAA0103E0 and word(durs[1] - 4) == 0xAA0103E0:
-        tok, plain = durs[0] - 4, durs[1] - 4
-    else:
-        tok, plain = durs[0], durs[1]
+    tok, plain = durs[0], durs[1]
     tok_at = tok - 0x0C
     w_br = word(tok_at + 8)
     if w_br & 0xFF000000 == 0xB4000000 and branch_target(w_br, tok_at + 8) == plain:
@@ -415,9 +413,6 @@ def _resolve_thought_block_sites(data: bytes | bytearray, funcs: dict[str, tuple
     elif word(tok_at) == exp_hi and (word(tok_at + 4) & ~0x1F) == exp_ld and branch_target(w_br, tok_at + 8) == span + 0x20:
         tok_reg = word(tok_at + 4) & 0x1F
         tok_load = (word(span + 0x24), word(span + 0x28))
-    elif branch_target(w_br, tok_at + 8) == span + 0x44:
-        tok_reg = 2
-        tok_load = (word(span + 0x4C), word(span + 0x50))
     else:
         raise RuntimeError("stepContent: the CoT header no longer tests its token count")
     exp_load = (exp_hi, exp_ld | tok_reg)

@@ -12,7 +12,7 @@ description: >-
 Antigravity base64-encodes every audio file (`+33%`) and re-uploads it on every
 subsequent turn. Never feed raw multi-MB uncompressed audio (`.wav`, `.flac`,
 `.aiff`, `.caf`, `.pcm`) directly into `read_file`—the `PreToolUse`
-`audio-read-guard` hook blocks uncompressed audio over `500 KB` and compressed
+`audio-read-guard` hook blocks uncompressed audio over `2 MB` and compressed
 audio over `10 MB`.
 
 ## 1. Pre-Check & Explicit Transcode (into `/tmp/agy-audio/`)

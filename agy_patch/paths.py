@@ -9,7 +9,6 @@ HOME = pathlib.Path.home()
 REPO = pathlib.Path(__file__).resolve().parent.parent
 AGY_BINARY_TARGET = HOME / ".local/bin/agy-bin"
 WRAPPER_TARGET = HOME / ".local/bin/agy"
-GEMINI_WRAPPER_TARGET = WRAPPER_TARGET  # backward-compatible alias
 DEFAULT_BINARIES: tuple[pathlib.Path, ...] = (AGY_BINARY_TARGET, WRAPPER_TARGET)
 HUB_WRAPPER_SOURCE = REPO / "hub-wrapper.sh"
 
@@ -21,8 +20,6 @@ def rendered_wrapper() -> bytes:
 
 STATUSLINE_SOURCE = REPO / "statusline.sh"
 STATUSLINE_TARGET = HOME / ".gemini/antigravity-cli/statusline.sh"
-TITLE_SOURCE = REPO / "title.sh"
-TITLE_TARGET = HOME / ".gemini/antigravity-cli/title.sh"
 AGY_NEO_CONF_SOURCE = REPO / "agy-neo.conf"
 AGY_NEO_CONF_TARGET = HOME / ".gemini/antigravity-cli/agy-neo.conf"
 

@@ -12,13 +12,13 @@ STOCK = next(
     (
         p
         for p in (
-            Path.home() / ".local/bin/agy-bin.v1.6.0.orig",
-            ROOT / "releases/v1.6.0/unpacked/antigravity",
-            ROOT / "releases/1.6.0/unpacked/antigravity",
+            Path.home() / ".local/bin/agy-bin.v1.6.4.orig",
+            ROOT / "releases/v1.6.4/unpacked/antigravity",
+            ROOT / "releases/1.6.4/unpacked/antigravity",
         )
         if p.is_file()
     ),
-    Path.home() / ".local/bin/agy-bin.v1.6.0.orig",
+    Path.home() / ".local/bin/agy-bin.v1.6.4.orig",
 )
 
 
@@ -38,13 +38,13 @@ class StyleInspectorTests(unittest.TestCase):
         self.assertIn("unavailable", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
-    @unittest.skipUnless(STOCK.is_file(), "requires local agy v1.6.0 stock binary")
-    def test_v160_layout_and_glamour(self):
+    @unittest.skipUnless(STOCK.is_file(), "requires local agy v1.6.4 stock binary")
+    def test_v164_layout_and_glamour(self):
         result = self.inspect(STOCK)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("types.SchemeColors (23 fields", result.stdout)
         self.assertIn("render.Styles (108 fields", result.stdout)
         self.assertRegex(result.stdout, r"\+0x67f8\s+648\s+lipgloss.Style\s+Selection")
-        self.assertRegex(result.stdout, r"\+0xc090\s+648\s+lipgloss.Style\s+VimVisualSelection")
+        self.assertRegex(result.stdout, r"\+0xbe08\s+648\s+lipgloss.Style\s+VimVisualSelection")
         self.assertIn("unpatched", result.stdout)
         self.assertIn("render.glamourStyle -> inline `code` check reads +0x020 (Accent)", result.stdout)

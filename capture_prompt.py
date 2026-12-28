@@ -51,10 +51,11 @@ class _Recorder(http.server.BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
         self.server.captured.append((self.path, body))  # type: ignore[attr-defined]
-        self.send_response(500)
+        code, status = getattr(self.server, "reply_status", (500, "INTERNAL"))
+        self.send_response(code)
         self.send_header("content-type", "application/json")
         self.end_headers()
-        self.wfile.write(b'{"error":{"code":500,"message":"captured","status":"INTERNAL"}}')
+        self.wfile.write(json.dumps({"error": {"code": code, "message": "captured", "status": status}}).encode())
 
     do_GET = do_POST
 
@@ -69,22 +70,37 @@ def run_scenario_with_path(
     prompt: str,
     *,
     state_subdir: str,
+    gateway_model: str | None = None,
 ) -> tuple[str, dict]:
     """Run one `agy --print` turn against an isolated loopback recorder and return `(path, main_request)`."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
     server.captured = []  # type: ignore[attr-defined]
+    if gateway_model is not None:
+        # Gateway clients retry 500s; 400 ends the turn immediately after the request is recorded.
+        server.reply_status = (400, "INVALID_ARGUMENT")  # type: ignore[attr-defined]
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
-    env = {k: v for k, v in os.environ.items() if not k.startswith("AGY_LLM_GATEWAY_")}
-    env.update(
-        GEMINI_API_KEY="capture",
-        GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
-        AGY_CLI_DISABLE_AUTO_UPDATE="true",
-    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AGY_LLM_GATEWAY_", "GEMINI_", "GOOGLE_"))}
+    if gateway_model is not None:
+        env.update(
+            AGY_LLM_GATEWAY_URL=f"http://127.0.0.1:{server.server_port}",
+            AGY_LLM_GATEWAY_API_KEY="capture",
+            AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai",
+            AGY_LLM_GATEWAY_MODELS=gateway_model,
+            AGY_CLI_DISABLE_AUTO_UPDATE="true",
+        )
+        provider_settings = {"modelProvider": ""}
+    else:
+        env.update(
+            GEMINI_API_KEY="capture",
+            GOOGLE_GEMINI_BASE_URL=f"http://127.0.0.1:{server.server_port}",
+            AGY_CLI_DISABLE_AUTO_UPDATE="true",
+        )
+        provider_settings = {"modelProvider": "gemini"}
     cmd = [
         str(binary),
         f"--app_data_dir={state_subdir}",
-        "--settings", json.dumps({"modelProvider": "gemini"}),
+        "--settings", json.dumps(provider_settings),
         *extra_args,
         "--print", prompt,
     ]

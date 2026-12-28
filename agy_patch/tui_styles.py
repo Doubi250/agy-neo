@@ -23,7 +23,6 @@ from .asm import (
     _recoverable,
     _section_file_bounds,
     _sp_slot,
-    _str_sp,
     assert_unreachable,
     branch_target,
     decode_adrp_add,
@@ -178,56 +177,6 @@ def _resolve_statusline_refresh_sites(
     if (struct.unpack("<I", ldr_x0_runner)[0] & 0x3E0) != 0:  # the gate bases the load on x0
         raise RuntimeError(
             f"Site 15: runner load in triggerStatusLineUpdate does not base on x0: {ldr_runner_insn:#010x}"
-        )
-
-    # v1.5.25 and earlier: two identical 60-byte islands; overwrite the second, fall into the first.
-    s15_blk_matches: list[int] = []
-    for off in range(u_start, u_end - 120, 4):
-        if (
-            data[off + 8 : off + 12] == bytes.fromhex("00003fd6")
-            and struct.unpack_from("<I", data, off + 20)[0] & LDR_X_ANY_OFFSET == ldr_x(0, 0)
-            and data[off + 24 : off + 28] == bytes.fromhex("e00000b4")
-            and data[off + 32 : off + 36] == bytes.fromhex("610000b4")
-            and data[off + 40 : off + 44] == bytes.fromhex("03000014")
-        ):
-            s15_blk_matches.append(off)
-    if len(s15_blk_matches) in (1, 2) and (
-        len(s15_blk_matches) == 1 or s15_blk_matches[1] == s15_blk_matches[0] + 60
-    ):
-        blk1_off = s15_blk_matches[0]
-        s15_off = blk1_off + 60
-        blk1_va = VM_BASE + blk1_off
-        s15_va = VM_BASE + s15_off
-
-        b1 = bytearray(data[blk1_off : blk1_off + 60])
-        for idx in (16, 48, 56):
-            (w,) = struct.unpack_from("<I", b1, idx)
-            struct.pack_into("<I", b1, idx, w - 15)
-        (w36,) = struct.unpack_from("<I", b1, 36)
-        struct.pack_into("<I", b1, 36, w36 - (15 << 5))
-        s15_orig = bytes(b1)
-
-        ldr_x0_m = bytes(data[blk1_off + 12 : blk1_off + 16])
-        s15_patched = (
-            ldr_x0_m
-            + ldr_x0_runner
-            + bytes.fromhex("e0fdffb4")
-            + load_last_run
-            + encode_bl(s15_va + 0x14, time_since_va)
-            + bytes.fromhex("41c2afd26100c0f21f0001eb0bfdff54")
-            + ldr_x0_m
-            + encode_bl(s15_va + 0x2C, trigger_va)
-            + encode_b(s15_va + 0x30, blk1_va)
-            + bytes.fromhex("1f2003d51f2003d5")
-        )
-
-        return PatchSite(
-            domain="statusline-refresh",
-            name="store.(*Manager).userInputLoop -> 15s idle statusline refresh",
-            va=s15_va,
-            offset=s15_off,
-            original=s15_orig,
-            patched=s15_patched,
         )
 
     return _resolve_site_15_ticker_gate(
@@ -459,101 +408,74 @@ def _resolve_palette_and_typography_sites(
     # 12 & 13. types.init ("terminal" palette) ->
     #   Site 12: palette[+0x020] (Spinner shimmer & TUI Selector) from ANSI "12" to nil (Primary Foreground)
     #   Site 13: palette[+0x040] (User prompt) from ANSI "4" to nil (Primary Foreground)
+    # Go writes SchemeColors directly into runtime.mapassign("terminal"). Null out the `lipgloss.Color("12")`
+    # (Accent, +0x20) and `lipgloss.Color("4")` (UserFg, +0x40) calls before their stack spills (setting both
+    # itab and data to nil cleanly before both write-barrier and direct paths).
     ti_start, ti_end = funcs["typesInit"]
-    zero_loop_pat = bytes.fromhex("a30080d25f7c81a85f7c81a85f7c81a85f7c81a8630400d163ffffb5")
-    s12_zero = data.find(zero_loop_pat, ti_start, ti_end)
-    if s12_zero != -1:
-        if data.find(zero_loop_pat, s12_zero + 1, ti_end) != -1:
-            raise RuntimeError("Ambiguous anchor for Site 12 (types.init terminal palette[+0x020])")
-        s12_base = s12_zero + len(zero_loop_pat)
-        w_pal_base = word(s12_base - 0x20)
-        if w_pal_base & 0xFFC003FF != 0x910003E2:  # add x2, sp, #pal_base
-            raise RuntimeError("types.init: terminal palette zero-loop no longer opens with `add x2, sp, #imm`")
-        pal_base = (w_pal_base >> 10) & 0xFFF
+    lc_off = funcs["lipglossColor"][0]
+    term_assigns: list[int] = []
+    for o in range(ti_start + 8, ti_end - 4, 4):
+        if (word(o) >> 26) == 0x25 and (va := _adrp_add_at(data, o - 8, 2)) is not None:
+            hdr_off = va - VM_BASE
+            if 0 <= hdr_off <= len(data) - 16:
+                s_va, s_len = struct.unpack_from("<QQ", data, hdr_off)
+                s_off = s_va - VM_BASE
+                if s_len == 8 and 0 <= s_off <= len(data) - 8 and bytes(data[s_off : s_off + 8]) == b"terminal":
+                    term_assigns.append(o)
+    if len(term_assigns) != 1:
+        raise RuntimeError(f"types.init: expected 1 mapassign for 'terminal' scheme, found {len(term_assigns)}")
+    ma_off = term_assigns[0]
+    nil_color = bytes.fromhex("e0031faae1031faa1f2003d51f2003d5")  # mov x0, xzr; mov x1, xzr; nop; nop
 
-        def _find_pal_store(field_off: int, label: str) -> int:
-            want = 0x910003FB | ((pal_base + field_off) << 10)  # add x27, sp, #(pal_base + field_off)
-            hits = [
-                o + 4
-                for o in range(s12_base, min(s12_base + 0x80, ti_end - 4), 4)
-                if word(o) == want and word(o + 4) in (0xA9000F62, 0xA9007F7F)
-            ]
-            if len(hits) != 1:
-                raise RuntimeError(f"Expected 1 match for {label}, got {len(hits)}")
-            return hits[0]
+    def _is_color_call(call_site: int, expected: bytes) -> bool:
+        if bytes(data[call_site : call_site + 16]) == nil_color:
+            return True
+        if (word(call_site + 12) >> 26) != 0x25 or branch_target(word(call_site + 12), call_site + 12) != lc_off:
+            return False
+        s_va = _adrp_add_at(data, call_site, 0)
+        if s_va is None:
+            return False
+        s_off = s_va - VM_BASE
+        w_len = word(call_site + 8)
+        exp_len_insn = {1: 0xB24003E1, 2: 0xB27F03E1}.get(len(expected))
+        return (
+            w_len == exp_len_insn
+            and 0 <= s_off <= len(data) - len(expected)
+            and bytes(data[s_off : s_off + len(expected)]) == expected
+        )
 
-        s12_off = _find_pal_store(0x20, "Site 12 (types.init terminal palette[+0x020])")
-        s13_off = _find_pal_store(0x40, "Site 13 (types.init terminal palette[+0x040])")
-        s12_orig = s13_orig = bytes.fromhex("620f00a9")
-        s12_patched = s13_patched = bytes.fromhex("7f7f00a9")
-    else:
-        # v1.5.28+: Go writes SchemeColors directly into runtime.mapassign("terminal") without a stack zero-loop.
-        # Null out the `lipgloss.Color("12")` (Accent, +0x20) and `lipgloss.Color("4")` (UserFg, +0x40) calls before
-        # their stack spills (setting both itab and data to nil cleanly before both write-barrier and direct paths).
-        lc_off = funcs["lipglossColor"][0]
-        term_assigns: list[int] = []
-        for o in range(ti_start + 8, ti_end - 4, 4):
-            if (word(o) >> 26) == 0x25 and (va := _adrp_add_at(data, o - 8, 2)) is not None:
-                hdr_off = va - VM_BASE
-                if 0 <= hdr_off <= len(data) - 16:
-                    s_va, s_len = struct.unpack_from("<QQ", data, hdr_off)
-                    s_off = s_va - VM_BASE
-                    if s_len == 8 and 0 <= s_off <= len(data) - 8 and bytes(data[s_off : s_off + 8]) == b"terminal":
-                        term_assigns.append(o)
-        if len(term_assigns) != 1:
-            raise RuntimeError(f"types.init: expected 1 mapassign for 'terminal' scheme, found {len(term_assigns)}")
-        ma_off = term_assigns[0]
-        nil_color = bytes.fromhex("e0031faae1031faa1f2003d51f2003d5")  # mov x0, xzr; mov x1, xzr; nop; nop
-
-        def _is_color_call(call_site: int, expected: bytes) -> bool:
-            if bytes(data[call_site : call_site + 16]) == nil_color:
-                return True
-            if (word(call_site + 12) >> 26) != 0x25 or branch_target(word(call_site + 12), call_site + 12) != lc_off:
-                return False
-            s_va = _adrp_add_at(data, call_site, 0)
-            if s_va is None:
-                return False
-            s_off = s_va - VM_BASE
-            w_len = word(call_site + 8)
-            exp_len_insn = {1: 0xB24003E1, 2: 0xB27F03E1}.get(len(expected))
-            return (
-                w_len == exp_len_insn
-                and 0 <= s_off <= len(data) - len(expected)
-                and bytes(data[s_off : s_off + len(expected)]) == expected
-            )
-
-        # Anchor on Border = lipgloss.Color("8") which sits untouched directly between Accent ("12") and UserFg ("4").
-        border_calls = [
-            o - 12
-            for o in range(max(ti_start + 12, ma_off - 0x220), ma_off, 4)
-            if (word(o) >> 26) == 0x25
-            and branch_target(word(o), o) == lc_off
-            and _is_color_call(o - 12, b"8")
-            and o - 12 >= ti_start + 0x18
-            and _is_color_call(o - 12 - 0x18, b"12")
-            and _is_color_call(o - 12 + 0x18, b"4")
-        ]
-        if len(border_calls) != 1:
-            raise RuntimeError(f"types.init: expected 1 terminal Color('12')/Color('8')/Color('4') triad, found {len(border_calls)}")
-        b_site = border_calls[0]
-        s12_off, s13_off = b_site - 0x18, b_site + 0x18
-        # Verify the spilled itab slots actually feed SchemeColors+0x20 (stp _, reg, [x0, #0x18]) and +0x40 ([x0, #0x38]).
-        for site_off, stp_imm, label in ((s12_off, 0x18, "Site 12 (+0x20)"), (s13_off, 0x38, "Site 13 (+0x40)")):
-            sp_itab = _sp_slot(word(site_off + 16), 0xF90003E0)
-            sp_data = _sp_slot(word(site_off + 20), 0xF90003E0)
-            if sp_itab is None or sp_itab[0] != 0 or sp_data is None or sp_data[0] != 1:
-                raise RuntimeError(f"types.init: unexpected spill pair after {label}")
-            want_ldr = 0xF94003E0 | ((sp_itab[1] // 8) << 10)
-            matched_store = any(
-                (word(j) & 0xFFFFFFE0) == want_ldr
-                and (word(j + 4) & 0xFFFFFFE0) == (0xA9000000 | ((stp_imm // 8) << 15) | ((word(j) & 0x1F) << 10))
-                for j in range(ma_off + 4, min(ti_end - 4, ma_off + 0x260), 4)
-            )
-            if not matched_store:
-                raise RuntimeError(f"types.init: could not verify {label} spill [sp, #{hex(sp_itab[1])}] -> [x0, #{hex(stp_imm + 8)}]")
-        s12_orig = _recoverable(data, s12_off, nil_color)
-        s13_orig = _recoverable(data, s13_off, nil_color)
-        s12_patched = s13_patched = nil_color
+    # Anchor on Border = lipgloss.Color("8") which sits untouched directly between Accent ("12") and UserFg ("4").
+    border_calls = [
+        o - 12
+        for o in range(max(ti_start + 12, ma_off - 0x220), ma_off, 4)
+        if (word(o) >> 26) == 0x25
+        and branch_target(word(o), o) == lc_off
+        and _is_color_call(o - 12, b"8")
+        and o - 12 >= ti_start + 0x18
+        and _is_color_call(o - 12 - 0x18, b"12")
+        and _is_color_call(o - 12 + 0x18, b"4")
+    ]
+    if len(border_calls) != 1:
+        raise RuntimeError(f"types.init: expected 1 terminal Color('12')/Color('8')/Color('4') triad, found {len(border_calls)}")
+    b_site = border_calls[0]
+    s12_off, s13_off = b_site - 0x18, b_site + 0x18
+    # Verify the spilled itab slots actually feed SchemeColors+0x20 (stp _, reg, [x0, #0x18]) and +0x40 ([x0, #0x38]).
+    for site_off, stp_imm, label in ((s12_off, 0x18, "Site 12 (+0x20)"), (s13_off, 0x38, "Site 13 (+0x40)")):
+        sp_itab = _sp_slot(word(site_off + 16), 0xF90003E0)
+        sp_data = _sp_slot(word(site_off + 20), 0xF90003E0)
+        if sp_itab is None or sp_itab[0] != 0 or sp_data is None or sp_data[0] != 1:
+            raise RuntimeError(f"types.init: unexpected spill pair after {label}")
+        want_ldr = 0xF94003E0 | ((sp_itab[1] // 8) << 10)
+        matched_store = any(
+            (word(j) & 0xFFFFFFE0) == want_ldr
+            and (word(j + 4) & 0xFFFFFFE0) == (0xA9000000 | ((stp_imm // 8) << 15) | ((word(j) & 0x1F) << 10))
+            for j in range(ma_off + 4, min(ti_end - 4, ma_off + 0x260), 4)
+        )
+        if not matched_store:
+            raise RuntimeError(f"types.init: could not verify {label} spill [sp, #{hex(sp_itab[1])}] -> [x0, #{hex(stp_imm + 8)}]")
+    s12_orig = _recoverable(data, s12_off, nil_color)
+    s13_orig = _recoverable(data, s13_off, nil_color)
+    s12_patched = s13_patched = nil_color
     s12_va = VM_BASE + s12_off
     s13_va = VM_BASE + s13_off
 
@@ -637,59 +559,41 @@ def _resolve_palette_and_typography_sites(
     s16_off = z_off - 0x2C
     s16_va = VM_BASE + s16_off
 
-    # 17 & 18. render.glamourStyle (v1.5.14+) / render.glamourStyleForScheme (v1.5.13) ->
+    # 17 & 18. render.glamourStyle ->
     # decouple inline `code` (Code.Color) from palette[+0x020] (Accent) to palette[+0x0d0] (ToolFg, ANSI 3)
-    if "glamourStyle" in funcs:
-        gs_name = "render.glamourStyle"
-        gs_start, gs_end = funcs["glamourStyle"]
-        gs_pal_off = _go_frame(data, (gs_start, gs_end)) + 8
-        gs_acc_off = gs_pal_off + 0x20
-        gs_tool_off = gs_pal_off + 0xD0
-        w_acc_ldr = 0xF94003E1 | ((gs_acc_off // 8) << 10)
-        w_tool_ldr = 0xF94003E1 | ((gs_tool_off // 8) << 10)
-        if gs_tool_off <= 0x1F8:
-            w_acc_s18 = 0xA94007E0 | ((gs_acc_off // 8) << 15)
-            w_tool_s18 = 0xA94007E0 | ((gs_tool_off // 8) << 15)
-            s18_extra = lambda o: True
-        else:
-            if gs_tool_off > 0xFFF:
-                raise RuntimeError(f"{gs_name}: palette slot {hex(gs_tool_off)} exceeds 12-bit add immediate")
-            # Frame > 0x1f8: ARM64 ldp imm7 cannot reach; Go emits `add x27, sp, #off; ldp x0, x1, [x27]`
-            w_acc_s18 = 0x910003FB | (gs_acc_off << 10)
-            w_tool_s18 = 0x910003FB | (gs_tool_off << 10)
-            s18_extra = lambda o: word(o + 0x34) == 0xA9400760
-        s17_matches = [
-            o
-            for o in range(gs_start, gs_end - 0x38, 4)
-            if word(o) in (w_acc_ldr, w_tool_ldr)
-            and word(o + 4) & 0xFF00001F == 0xB4000001
-            and word(o + 0x18) == 0xB27C03E0
-            and word(o + 0x30) in (w_acc_s18, w_tool_s18)
-            and s18_extra(o)
-        ]
-        if len(s17_matches) != 1:
-            raise RuntimeError(f"Expected 1 match for Site 17 ({gs_name} Code.Color check), got {len(s17_matches)}")
-        s17_off = s17_matches[0]
-        s18_off = s17_off + 0x30
-        s17_orig, s17_patched = struct.pack("<I", w_acc_ldr), struct.pack("<I", w_tool_ldr)
-        s18_orig, s18_patched = struct.pack("<I", w_acc_s18), struct.pack("<I", w_tool_s18)
+    gs_name = "render.glamourStyle"
+    gs_start, gs_end = funcs["glamourStyle"]
+    gs_pal_off = _go_frame(data, (gs_start, gs_end)) + 8
+    gs_acc_off = gs_pal_off + 0x20
+    gs_tool_off = gs_pal_off + 0xD0
+    w_acc_ldr = 0xF94003E1 | ((gs_acc_off // 8) << 10)
+    w_tool_ldr = 0xF94003E1 | ((gs_tool_off // 8) << 10)
+    if gs_tool_off <= 0x1F8:
+        w_acc_s18 = 0xA94007E0 | ((gs_acc_off // 8) << 15)
+        w_tool_s18 = 0xA94007E0 | ((gs_tool_off // 8) << 15)
+        s18_extra = lambda o: True
     else:
-        gs_name = "render.glamourStyleForScheme"
-        gs_start, gs_end = funcs["glamourStyleForScheme"]
-        s17_matches = [
-            o
-            for o in range(gs_start, gs_end - 0x24, 4)
-            if word(o) in (0xF9402FE1, 0xF94087E1)
-            and word(o + 4) & 0xFF00001F == 0xB4000001
-            and word(o + 8) == 0xB27C03E0
-            and word(o + 0x20) in (0xA94587E0, 0xA95087E0)
-        ]
-        if len(s17_matches) != 1:
-            raise RuntimeError(f"Expected 1 match for Site 17 ({gs_name} Code.Color check), got {len(s17_matches)}")
-        s17_off = s17_matches[0]
-        s18_off = s17_off + 0x20
-        s17_orig, s17_patched = bytes.fromhex("e12f40f9"), bytes.fromhex("e18740f9")
-        s18_orig, s18_patched = bytes.fromhex("e08745a9"), bytes.fromhex("e08750a9")
+        if gs_tool_off > 0xFFF:
+            raise RuntimeError(f"{gs_name}: palette slot {hex(gs_tool_off)} exceeds 12-bit add immediate")
+        # Frame > 0x1f8: ARM64 ldp imm7 cannot reach; Go emits `add x27, sp, #off; ldp x0, x1, [x27]`
+        w_acc_s18 = 0x910003FB | (gs_acc_off << 10)
+        w_tool_s18 = 0x910003FB | (gs_tool_off << 10)
+        s18_extra = lambda o: word(o + 0x34) == 0xA9400760
+    s17_matches = [
+        o
+        for o in range(gs_start, gs_end - 0x38, 4)
+        if word(o) in (w_acc_ldr, w_tool_ldr)
+        and word(o + 4) & 0xFF00001F == 0xB4000001
+        and word(o + 0x18) == 0xB27C03E0
+        and word(o + 0x30) in (w_acc_s18, w_tool_s18)
+        and s18_extra(o)
+    ]
+    if len(s17_matches) != 1:
+        raise RuntimeError(f"Expected 1 match for Site 17 ({gs_name} Code.Color check), got {len(s17_matches)}")
+    s17_off = s17_matches[0]
+    s18_off = s17_off + 0x30
+    s17_orig, s17_patched = struct.pack("<I", w_acc_ldr), struct.pack("<I", w_tool_ldr)
+    s18_orig, s18_patched = struct.pack("<I", w_acc_s18), struct.pack("<I", w_tool_s18)
     s17_va = VM_BASE + s17_off
     s18_va = VM_BASE + s18_off
 
@@ -784,123 +688,92 @@ def _resolve_palette_and_typography_sites(
                 return 8, w1 & 0x1F, (((w0 >> 10) & 0xFFF) << 12) + ((w1 >> 10) & 0xFFF) * 8
         return None
 
-    legacy_anchor = bytes.fromhex("430800d1e38301f9")
-    if data.find(legacy_anchor, rup_start, rup_end) != -1:
-        s24_off = find_unique_anchor(
-            data,
-            rup_bounds,
-            legacy_anchor,
-            "Site 24 (renderUserPrompt rule block)",
-        )
-        s24_va = VM_BASE + s24_off
-        s24_orig = bytes(data[s24_off : s24_off + 72])
-        w_slice, w_rule_ptr, w_rule_len = (
-            struct.unpack_from("<I", data, s24_off + 0x5C)[0],
-            struct.unpack_from("<I", data, s24_off + 0x6C)[0],
-            struct.unpack_from("<I", data, s24_off + 0x70)[0],
-        )
-        if (
-            w_slice & 0xFFC003FF != 0x910003E0
-            or w_rule_ptr & 0xFFC003FF != 0xF90003E0
-            or w_rule_len & 0xFFC003FF != 0xF90003E1
-        ):
-            raise RuntimeError("renderUserPrompt: rule slice or string spill slots moved")
-        rup_slice_slot = (w_slice >> 10) & 0xFFF
-        rup_rule_ptr_slot = ((w_rule_ptr >> 10) & 0xFFF) * 8
-        rup_rule_len_slot = ((w_rule_len >> 10) & 0xFFF) * 8
-        add_x4_styles = struct.pack("<I", 0x910003E4 | (rup_styles_off << 10))
-        zero_rule_slots = struct.pack(
-            "<III",
-            _str_sp(31, rup_slice_slot),
-            _str_sp(31, rup_rule_ptr_slot),
-            _str_sp(31, rup_rule_len_slot),
-        )
-        s24_patched = (
-            encode_adrp(s24_va, bg_byte_va, 4)
-            + ldrb_w5_x4
-            + bytes.fromhex("bf000071a61d8052c500851a")
-            + strb_w5_x4
-            + add_x4_styles
-            + bytes.fromhex("050085d2850000f9823c00f9")
-            + zero_rule_slots
-            + bytes.fromhex("10000014")
-            + s24_literals
-        )
-    else:
-        # v1.5.32+: upstream extracted `render.userPromptSeparator(termWidth, styles)` so the
-        # 72B call block (whole-Styles copy + bl + rule.ptr/len stores) sits right before the
-        # `termWidth <= 2` test, and `styles` sits past 0x11000 (needs 2-insn sp add).
-        if "userPromptSeparator" not in funcs:
-            raise RuntimeError("Site 24 (renderUserPrompt): missing render.userPromptSeparator symbol")
-        cmp_hits = [
-            (o, branch_target(word(o + dec[0] + 4), o + dec[0] + 4))
-            for o in range(rup_start + 72, rup_end - 16, 4)
-            if (dec := _decode_sp_mem(o, store=False)) is not None
-            and word(o + dec[0]) == (0xF100081F | (dec[1] << 5))  # cmp xR, #2
-            and (word(o + dec[0] + 4) & 0xFF00001F) == 0x5400000D  # b.le fast_exit
-        ]
-        if len(cmp_hits) != 1 or cmp_hits[0][1] is None:
-            raise RuntimeError(f"Site 24 (renderUserPrompt): expected 1 `termWidth <= 2` check, found {len(cmp_hits)}")
-        s24_end, fast_exit = cmp_hits[0]
-        s24_off = s24_end - 72
-        s24_va = VM_BASE + s24_off
-        s24_orig = bytes(data[s24_off : s24_off + 72])
+    # Replace `render.userPromptSeparator(termWidth, styles)` call block right before `termWidth <= 2`.
+    cmp_hits = [
+        (o, branch_target(word(o + dec[0] + 4), o + dec[0] + 4))
+        for o in range(rup_start + 72, rup_end - 16, 4)
+        if (dec := _decode_sp_mem(o, store=False)) is not None
+        and word(o + dec[0]) == (0xF100081F | (dec[1] << 5))  # cmp xR, #2
+        and (word(o + dec[0] + 4) & 0xFF00001F) == 0x5400000D  # b.le fast_exit
+    ]
+    if len(cmp_hits) != 1 or cmp_hits[0][1] is None:
+        raise RuntimeError(f"Site 24 (renderUserPrompt): expected 1 `termWidth <= 2` check, found {len(cmp_hits)}")
+    s24_end, fast_exit = cmp_hits[0]
 
-        # Recover slice & rule spill slots from the untouched `termWidth <= 2` fast exit so
-        # both stock and already-patched binaries resolve identically.
-        slice_dec = _decode_x27_sp_add(data, fast_exit)
-        if slice_dec is None or word(fast_exit + slice_dec[0]) != 0xA9007F7F:
-            raise RuntimeError("renderUserPrompt: unexpected [1]string slice init in termWidth <= 2 path")
-        rup_slice_slot = slice_dec[1]
-        cat3_calls = [
-            c for c in _calls_to(data, (fast_exit, min(rup_end, fast_exit + 0x100)), funcs["concatstring3"][0])
-            if word(c + 4) == 0xA97FFBFD  # ldp x29, x30, [sp, #-0x8]
-        ]
-        if len(cat3_calls) != 1:
-            raise RuntimeError(f"renderUserPrompt: expected 1 concatstring3 in termWidth <= 2 path, found {len(cat3_calls)}")
-        fast_cat3 = cat3_calls[0]
-        ptr_dec = _decode_sp_mem(fast_cat3 - 8, store=False)
-        len_dec = _decode_sp_mem(fast_cat3 - 40, store=False)
-        if ptr_dec is None or ptr_dec[:2] != (8, 1) or len_dec is None or len_dec[:2] != (8, 2):
-            raise RuntimeError("renderUserPrompt: rule.ptr / rule.len loads moved in termWidth <= 2 path")
-        rup_rule_ptr_slot, rup_rule_len_slot = ptr_dec[2], len_dec[2]
-        ptr_delta = rup_styles_off - rup_rule_ptr_slot
-        len_delta = rup_styles_off - rup_rule_len_slot
-        if not (1 <= ptr_delta <= 256 and 1 <= len_delta <= 256):
-            raise RuntimeError(
-                f"renderUserPrompt: rule spill deltas ({hex(ptr_delta)}, {hex(len_delta)}) outside STUR range"
-            )
-        if rup_styles_off <= 0xFFF:
-            raise RuntimeError(f"renderUserPrompt: unexpected small frame styles offset {hex(rup_styles_off)}")
-        zero_rule_slots = struct.pack(
-            "<II",
-            0xF8000000 | (((-ptr_delta) & 0x1FF) << 12) | (4 << 5) | 31,  # stur xzr, [x4, #-ptr_delta]
-            0xF8000000 | (((-len_delta) & 0x1FF) << 12) | (4 << 5) | 31,  # stur xzr, [x4, #-len_delta]
+    # Recover slice & rule spill slots from the untouched `termWidth <= 2` fast exit so
+    # both stock and already-patched binaries resolve identically.
+    slice_dec = _decode_x27_sp_add(data, fast_exit)
+    if slice_dec is None or word(fast_exit + slice_dec[0]) != 0xA9007F7F:
+        raise RuntimeError("renderUserPrompt: unexpected [1]string slice init in termWidth <= 2 path")
+    rup_slice_slot = slice_dec[1]
+    cat3_calls = [
+        c for c in _calls_to(data, (fast_exit, min(rup_end, fast_exit + 0x100)), funcs["concatstring3"][0])
+        if word(c + 4) == 0xA97FFBFD  # ldp x29, x30, [sp, #-0x8]
+    ]
+    if len(cat3_calls) != 1:
+        raise RuntimeError(f"renderUserPrompt: expected 1 concatstring3 in termWidth <= 2 path, found {len(cat3_calls)}")
+    fast_cat3 = cat3_calls[0]
+    ptr_dec = _decode_sp_mem(fast_cat3 - 8, store=False)
+    len_dec = _decode_sp_mem(fast_cat3 - 40, store=False)
+    if ptr_dec is None or ptr_dec[:2] != (8, 1) or len_dec is None or len_dec[:2] != (8, 2):
+        raise RuntimeError("renderUserPrompt: rule.ptr / rule.len loads moved in termWidth <= 2 path")
+    rup_rule_ptr_slot, rup_rule_len_slot = ptr_dec[2], len_dec[2]
+    ptr_delta = rup_styles_off - rup_rule_ptr_slot
+    len_delta = rup_styles_off - rup_rule_len_slot
+    if not (1 <= ptr_delta <= 256 and 1 <= len_delta <= 256):
+        raise RuntimeError(
+            f"renderUserPrompt: rule spill deltas ({hex(ptr_delta)}, {hex(len_delta)}) outside STUR range"
         )
-        s24_patched = (
-            encode_adrp(s24_va, bg_byte_va, 4)
+    if rup_styles_off <= 0xFFF:
+        raise RuntimeError(f"renderUserPrompt: unexpected small frame styles offset {hex(rup_styles_off)}")
+    zero_rule_slots = struct.pack(
+        "<II",
+        0xF8000000 | (((-ptr_delta) & 0x1FF) << 12) | (4 << 5) | 31,  # stur xzr, [x4, #-ptr_delta]
+        0xF8000000 | (((-len_delta) & 0x1FF) << 12) | (4 << 5) | 31,  # stur xzr, [x4, #-len_delta]
+    )
+
+    def _build_s24_patched(start_va: int, block_len: int) -> bytes:
+        return (
+            encode_adrp(start_va, bg_byte_va, 4)
             + ldrb_w5_x4
             + bytes.fromhex("bf000071a61d8052c500851a")
             + strb_w5_x4
             + _encode_sp_add(8, 4, rup_styles_off)
             + bytes.fromhex("050085d2850000f9823c00f9")
             + zero_rule_slots
-            + encode_b(s24_va + 52, s24_va + 72)
+            + encode_b(start_va + 52, start_va + block_len)
             + s24_literals
+            + NOP * ((block_len - 72) // 4)
         )
-        if s24_orig != s24_patched:
-            copy_styles = _copy_styles_insn(data, funcs["resolveStyles"])
-            if not (
-                word(s24_off) == 0x910023E1  # add x1, sp, #8
-                and _decode_sp_add(data, s24_off + 4) == (8, 3, rup_styles_off)
-                and word(s24_off + 12) == copy_styles
-                and word(s24_off + 48) == 0xAA0203E0  # mov x0, x2 (proves x2 is live termWidth)
-                and branch_target(word(s24_off + 52), s24_off + 52) == funcs["userPromptSeparator"][0]
-                and _decode_sp_mem(s24_off + 56, store=True) == (8, 0, rup_rule_ptr_slot)
-                and _decode_sp_mem(s24_off + 64, store=True) == (8, 1, rup_rule_len_slot)
-            ):
-                raise RuntimeError("Site 24 (renderUserPrompt): unexpected userPromptSeparator call block")
-            assert_unreachable(data, rup_bounds, (s24_off + 4, s24_off + 72), "Site 24 (renderUserPrompt rule block)")
+
+    copy_styles = _copy_styles_insn(data, funcs["resolveStyles"])
+    s24_found: tuple[int, int, bytes, bool] | None = None
+    for block_len in range(72, 100, 4):
+        cand = s24_end - block_len
+        if cand < rup_start:
+            break
+        cand_patched = _build_s24_patched(VM_BASE + cand, block_len)
+        if bytes(data[cand:s24_end]) == cand_patched:
+            s24_found = (cand, block_len, cand_patched, True)
+            break
+        if (
+            word(cand) == 0x910023E1  # add x1, sp, #8
+            and _decode_sp_add(data, cand + 4) == (8, 3, rup_styles_off)
+            and word(cand + 12) == copy_styles
+            and word(s24_end - 24) == 0xAA0203E0  # mov x0, x2 (proves x2 is live termWidth)
+            and branch_target(word(s24_end - 20), s24_end - 20) == funcs["userPromptSeparator"][0]
+            and _decode_sp_mem(s24_end - 16, store=True) == (8, 0, rup_rule_ptr_slot)
+            and _decode_sp_mem(s24_end - 8, store=True) == (8, 1, rup_rule_len_slot)
+        ):
+            s24_found = (cand, block_len, cand_patched, False)
+            break
+    if s24_found is None:
+        raise RuntimeError("Site 24 (renderUserPrompt): unexpected userPromptSeparator call block")
+    s24_off, s24_len, s24_patched, s24_is_patched = s24_found
+    s24_va = VM_BASE + s24_off
+    s24_orig = bytes(data[s24_off:s24_end])
+    if not s24_is_patched:
+        assert_unreachable(data, rup_bounds, (s24_off + 4, s24_end), "Site 24 (renderUserPrompt rule block)")
 
     if s24_orig == s24_patched:
         s24_orig = None

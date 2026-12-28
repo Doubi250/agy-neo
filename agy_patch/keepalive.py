@@ -1,4 +1,4 @@
-"""Native `modelapiccpa.(*keepAlives)` prompt-cache keepalive & 52-bit telemetry resolver."""
+"""Native `modelapiccpa.(*KeepAliveSession)` prompt-cache keepalive & 52-bit telemetry resolver."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from .asm import (
 def _resolve_keepalive_sites(
     data: bytes | bytearray, funcs: dict[str, tuple[int, int]]
 ) -> tuple[PatchSite, ...]:
-    """Unify OAuth and local gateway onto native `modelapiccpa.(*keepAlives)` and export telemetry to StatusLineData."""
+    """Unify OAuth and local gateway onto native `modelapiccpa.(*KeepAliveSession)` and export telemetry to StatusLineData."""
     word = lambda o: struct.unpack_from("<I", data, o)[0]
     pack = lambda *ws: struct.pack(f"<{len(ws)}I", *ws)
     movz = lambda rd, imm, sh=0: 0xD2800000 | ((sh // 16) << 21) | ((imm & 0xFFFF) << 5) | rd
@@ -41,39 +41,31 @@ def _resolve_keepalive_sites(
 
     # 1. Gateway session affinity: preserve GenerateContentRequest.SessionId on gateway requests.
     set_role_off = funcs["setToolResultRoleToUser"][0]
-    gw_targets = (
-        (("buildGatewayHTTPRequest", "codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest"),)
-        if "buildGatewayHTTPRequest" in funcs
-        else (
-            ("StreamGenerateContentFromGateway", "codeassistclient.(*CodeAssistClient).StreamGenerateContentFromGateway"),
-            ("GenerateContentFromGateway", "codeassistclient.(*CodeAssistClient).GenerateContentFromGateway"),
+    gw_label = "codeassistclient.(*CodeAssistClient).buildGatewayHTTPRequest"
+    gw_calls = _calls_to(data, funcs["buildGatewayHTTPRequest"], set_role_off)
+    if len(gw_calls) != 1:
+        raise RuntimeError(f"{gw_label}: expected 1 call to setToolResultRoleToUser, found {len(gw_calls)}")
+    cbz_off = gw_calls[0] + 8
+    w_cbz = word(cbz_off)
+    target = branch_target(w_cbz, cbz_off)
+    if target is None or not (0x0C <= target - cbz_off <= 0x40):
+        raise RuntimeError(f"{gw_label}: expected short cbz/b guard after setToolResultRoleToUser at {hex(VM_BASE + cbz_off)}")
+    orig_cbz = pack(0xB4000000 | ((((target - cbz_off) // 4) & 0x7FFFF) << 5))
+    patched_b = encode_b(VM_BASE + cbz_off, VM_BASE + target)
+    if bytes(data[cbz_off : cbz_off + 4]) not in (orig_cbz, patched_b):
+        raise RuntimeError(f"{gw_label}: unexpected guard word {hex(w_cbz)} at {hex(VM_BASE + cbz_off)}")
+    sites.append(
+        PatchSite(
+            "cache-keepalive",
+            f"{gw_label} -> preserve GenerateContentRequest.SessionId on gateway requests",
+            VM_BASE + cbz_off,
+            cbz_off,
+            orig_cbz,
+            patched_b,
         )
     )
-    for sym_key, label in gw_targets:
-        calls = _calls_to(data, funcs[sym_key], set_role_off)
-        if len(calls) != 1:
-            raise RuntimeError(f"{label}: expected 1 call to setToolResultRoleToUser, found {len(calls)}")
-        cbz_off = calls[0] + 8
-        w_cbz = word(cbz_off)
-        target = branch_target(w_cbz, cbz_off)
-        if target is None or not (0x0C <= target - cbz_off <= 0x40):
-            raise RuntimeError(f"{label}: expected short cbz/b guard after setToolResultRoleToUser at {hex(VM_BASE + cbz_off)}")
-        orig_cbz = pack(0xB4000000 | ((((target - cbz_off) // 4) & 0x7FFFF) << 5))
-        patched_b = encode_b(VM_BASE + cbz_off, VM_BASE + target)
-        if bytes(data[cbz_off : cbz_off + 4]) not in (orig_cbz, patched_b):
-            raise RuntimeError(f"{label}: unexpected guard word {hex(w_cbz)} at {hex(VM_BASE + cbz_off)}")
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                f"{label} -> preserve GenerateContentRequest.SessionId on gateway requests",
-                VM_BASE + cbz_off,
-                cbz_off,
-                orig_cbz,
-                patched_b,
-            )
-        )
 
-    # 2. Route nil FeatureProvider (and nil featureProviderResolver on v1.5.13) through modelapiccpa.keepAlivePings.
+    # 2. Route nil FeatureProvider through KeepAliveSession and guard post-keepAlivePings `fp.GetBool` calls.
     gen_bounds = funcs["ccpaGenerate"]
     kp_bounds = funcs["keepAlivePings"]
     kp_calls = _calls_to(data, gen_bounds, kp_bounds[0])
@@ -83,162 +75,104 @@ def _resolve_keepalive_sites(
     ldr_fp_itab = _sp_slot(word(kp_call - 8), 0xF94003E0)
     ldr_fp_data = _sp_slot(word(kp_call - 4), 0xF94003E0)
     w_post1, w_post2 = word(kp_call + 4), word(kp_call + 8)
-    v28_split_claude = False
-    nil_fp_tramp_spec: dict[str, int] | None = None
-    split_guard_info: tuple[int, bytes] | None = None
-    if (w_post1 & 0xFFC003FF) == 0x394003E1:
-        w_credits = w_post1
-    elif w_post1 == 0xAA0003E1 and (w_post2 & 0xFFC003FF) == 0x394003E0:
-        w_credits = w_post2
-    elif (
-        ldr_fp_itab is not None
-        and ldr_fp_itab[0] == 0
-        and ldr_fp_data is not None
-        and ldr_fp_data[0] == 1
-        and (str_pings := _sp_slot(w_post1, 0xF90003E0)) is not None
-        and str_pings[0] == 0
+    if (
+        ldr_fp_itab is None
+        or ldr_fp_itab[0] != 0
+        or ldr_fp_data is None
+        or ldr_fp_data[0] != 1
     ):
-        # v1.5.28+: Generate checks fp.GetBool("split-claude-system-prompt") after keepAlivePings and spills
-        # pings to [sp, #pings_sp]. Guard the split-claude check with `cbz x3` (keeping `blr x3` at stock PC)
-        # and route nil FeatureProvider through a leaf trampoline in trimLastBlock that zeroes all live slots.
-        v28_split_claude = True
-        fp_itab_sp = ldr_fp_itab[1]
-        fp_data_sp = ldr_fp_data[1]
-        pings_sp = str_pings[1]
-        ldr_pings_x1 = 0xF94003E1 | ((pings_sp // 8) << 10)
-        done_hits = [
-            o
-            for o in range(kp_call + 0x28, min(gen_bounds[1] - 4, kp_call + 0x58), 4)
-            if (word(o) & 0xFFC003FF) == 0x394003E0 and word(o + 4) == ldr_pings_x1
-        ]
-        if len(done_hits) != 1 or word(kp_call + 0x24) != 0xD63F0060:
-            raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected split-claude block after keepAlivePings")
-        split_done_off = done_hits[0]
-        w_credits = word(split_done_off)
-        ldr_itab_x3 = 0xF94003E3 | ((fp_itab_sp // 8) << 10)
-        ldr_itab_x2 = 0xF94003E2 | ((fp_itab_sp // 8) << 10)
-        if w_post2 == ldr_itab_x3:
-            getbool_off = ((word(kp_call + 0x10) >> 10) & 0xFFF) * 8
-            split_str_va = _adrp_add_at(data, kp_call + 0x18, 1)
-        elif (
-            w_post2 == ldr_itab_x2
-            and (word(kp_call + 0x0C) & 0xFFC003FF) == 0xF9400042
-            and word(kp_call + 0x10) == (0xF94003E0 | ((fp_data_sp // 8) << 10))
-            and word(kp_call + 0x1C) == 0xAA0203E3
-        ):
-            getbool_off = ((word(kp_call + 0x0C) >> 10) & 0xFFF) * 8
-            split_str_va = _adrp_add_at(data, kp_call + 0x14, 1)
-        else:
-            raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected instructions before split-claude blr x3")
-        split_flag = b"split-claude-system-prompt"
-        if (
-            split_str_va is None
-            or not (0 <= split_str_va - VM_BASE <= len(data) - len(split_flag))
-            or bytes(data[split_str_va - VM_BASE : split_str_va - VM_BASE + len(split_flag)]) != split_flag
-            or word(kp_call + 0x20) != (0xD2800002 | (len(split_flag) << 5))
-        ):
-            raise RuntimeError("modelapiccpa.(*Client).Generate: split-claude-system-prompt string mismatch")
-        split_guard_off = kp_call + 8
-        split_guard_code = (
-            pack(
-                ldr_itab_x3,
-                0xB4000003 | ((((split_done_off - (kp_call + 12)) // 4) & 0x7FFFF) << 5),
-                0xF9400063 | ((getbool_off // 8) << 10),
-                0xF94003E0 | ((fp_data_sp // 8) << 10),
-            )
-            + encode_adrp_add(VM_BASE + kp_call + 0x18, split_str_va, 1)
-            + pack(word(kp_call + 0x20))
-        )
-        split_guard_info = (split_guard_off, split_guard_code)
-    else:
-        w_credits = 0
-    if ldr_fp_data is None or ldr_fp_data[0] != 1 or not w_credits:
-        raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected stack loads around keepAlivePings call")
+        raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected fp loads before keepAlivePings")
+    fp_itab_sp = ldr_fp_itab[1]
     fp_data_sp = ldr_fp_data[1]
-    credits_sp = (w_credits >> 10) & 0xFFF
-
-    cbnz_guards = [
+    session_check_off = kp_call - 0x1C
+    sess_ldr = _sp_slot(word(session_check_off), 0xF94003E0)
+    if (
+        sess_ldr is None
+        or sess_ldr[0] != 1
+        or (word(session_check_off + 4) & 0xFF00001F) != 0xB5000001
+        or branch_target(word(session_check_off + 4), session_check_off + 4) != kp_call - 8
+    ):
+        raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected KeepAliveSession check before keepAlivePings")
+    retry_store_off = session_check_off - 4
+    if (word(retry_store_off) & 0xFFC003FF) != 0x390003E0:
+        raise RuntimeError("modelapiccpa.(*Client).Generate: expected retry flag strb before session check")
+    retry_sp = (word(retry_store_off) >> 10) & 0xFFF
+    str_fp_data = 0xF90003E1 | ((fp_data_sp // 8) << 10)
+    str_fp_itab = 0xF90003E0 | ((fp_itab_sp // 8) << 10)
+    nil_guards = [
         o
-        for o in range(gen_bounds[0], kp_call - 12, 4)
-        if (word(o) & 0xFF000000) == 0xB5000000 and branch_target(word(o), o) == o + 0x10
+        for o in range(gen_bounds[0], session_check_off, 4)
+        if (word(o) & 0xFF00001F) == 0xB5000000
+        and branch_target(word(o), o) == o + 0x14
+        and word(o + 0x14) == str_fp_data
+        and word(o + 0x18) == str_fp_itab
     ]
-    if len(cbnz_guards) not in (1, 2):
-        raise RuntimeError(f"modelapiccpa.(*Client).Generate: expected 1 or 2 cbnz feature-provider guards, found {len(cbnz_guards)}")
-    g2_body = cbnz_guards[-1] + 4
-    if v28_split_claude:
-        nil_fp_tramp_spec = {
-            "g2_body": g2_body,
-            "g1_body": cbnz_guards[0] + 4 if len(cbnz_guards) == 2 else -1,
-            "fp_itab_sp": fp_itab_sp,
-            "fp_data_sp": fp_data_sp,
-            "credits_sp": credits_sp,
-            "kp_call": kp_call,
-        }
-        assert split_guard_info is not None
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                "modelapiccpa.(*Client).Generate -> skip split-claude-system-prompt when FeatureProvider is nil",
-                VM_BASE + split_guard_info[0],
-                split_guard_info[0],
-                stock_or_none(split_guard_info[0], split_guard_info[1]),
-                split_guard_info[1],
-            )
+    if len(nil_guards) != 1:
+        raise RuntimeError(
+            f"modelapiccpa.(*Client).Generate: expected 1 nil FeatureProvider guard, found {len(nil_guards)}"
         )
-    else:
-        g2_patched = (
-            pack(
-                0xF90003FF | ((fp_data_sp // 8) << 10),
-                0x390003FF | (credits_sp << 10),
-            )
-            + encode_b(VM_BASE + g2_body + 8, VM_BASE + kp_call)
-        )
-        if len(cbnz_guards) == 2:
-            g1_body = cbnz_guards[0] + 4
-            g1_patched = pack(0xAA1F03E0, 0xAA1F03E1) + encode_b(VM_BASE + g1_body + 8, VM_BASE + g2_body)
-            sites.append(
-                PatchSite(
-                    "cache-keepalive",
-                    "modelapiccpa.(*Client).Generate -> route nil featureProviderResolver through keepAlivePings",
-                    VM_BASE + g1_body,
-                    g1_body,
-                    stock_or_none(g1_body, g1_patched),
-                    g1_patched,
-                )
-            )
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                "modelapiccpa.(*Client).Generate -> route nil FeatureProvider through keepAlivePings",
-                VM_BASE + g2_body,
-                g2_body,
-                stock_or_none(g2_body, g2_patched),
-                g2_patched,
-            )
-        )
+    nil_body_off = nil_guards[0] + 4
+    stop_close_hook_off = kp_call + 0x18
+    stop_close_flag = b"claude-keepalive-stop-on-close"
+    stop_close_va = _adrp_add_at(data, kp_call + 0x24, 1)
+    if (
+        w_post1 != 0xF100001F
+        or branch_target(w_post2, kp_call + 8) != kp_call + 0x14
+        or word(kp_call + 0x0C) != 0xAA1F03E1
+        or (word(kp_call + 0x10) >> 26) != 0x05
+        or (_sp_slot(word(kp_call + 0x14), 0xF90003E0) or (None, None))[0] != 0
+        or word(kp_call + 0x30) != 0xD63F0060
+        or stop_close_va is None
+        or not (0 <= stop_close_va - VM_BASE <= len(data) - len(stop_close_flag))
+        or bytes(data[stop_close_va - VM_BASE : stop_close_va - VM_BASE + len(stop_close_flag)]) != stop_close_flag
+    ):
+        raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected stop-on-close block after keepAlivePings")
+    split_hook_off = kp_call + 0x4C
+    split_done_off = kp_call + 0x70
+    split_flag = b"split-claude-system-prompt"
+    split_str_va = _adrp_add_at(data, kp_call + 0x58, 1)
+    if (
+        word(kp_call + 0x64) != 0xD63F0060
+        or word(kp_call + 0x60) != (0xD2800002 | (len(split_flag) << 5))
+        or split_str_va is None
+        or not (0 <= split_str_va - VM_BASE <= len(data) - len(split_flag))
+        or bytes(data[split_str_va - VM_BASE : split_str_va - VM_BASE + len(split_flag)]) != split_flag
+        or word(split_done_off) != (0x394003E0 | (retry_sp << 10))
+    ):
+        raise RuntimeError("modelapiccpa.(*Client).Generate: unexpected split-claude block after stop-on-close")
+    sg = {
+        "nil_body_off": nil_body_off,
+        "session_check_off": session_check_off,
+        "fp_itab_sp": fp_itab_sp,
+        "fp_data_sp": fp_data_sp,
+        "retry_sp": retry_sp,
+        "stop_close_hook_off": stop_close_hook_off,
+        "stop_close_false_off": kp_call + 0x0C,
+        "split_hook_off": split_hook_off,
+        "split_done_off": split_done_off,
+    }
 
     # 3a. Skip keepalive registration for all subagents (`parent_cascade_id != ""`).
-    br_bounds = funcs["keepAlivesBeforeRequest"]
-    v28_keepalive = "keepAliveTrajectoryID" in funcs
-    sub_bounds = funcs["keepAliveTrajectoryID"] if v28_keepalive else br_bounds
-    sub_label = "modelapiccpa.keepAliveTrajectoryID" if v28_keepalive else "modelapiccpa.(*keepAlives).beforeRequest"
+    start_bounds = funcs["keepAliveSessionStartRequest"]
+    sub_bounds = funcs["keepAliveTrajectoryID"]
     sub_guards = [
-        (o + 4, branch_target(word(t), t), main_flow)
-        for o in range(sub_bounds[0], min(sub_bounds[1], sub_bounds[0] + 0x160), 4)
-        if (word(o) & 0xFF00001F) == 0xB4000004
+        (o + 4, branch_target(word(o + 8), o + 8))
+        for o in range(sub_bounds[0], sub_bounds[1] - 0x18, 4)
+        if (word(o) & 0xFF00001F) == 0xB4000000
         and (main_flow := branch_target(word(o), o)) is not None
-        and 0x100 <= main_flow - o <= 0x280
-        for t in (main_flow - 4,)
-        if (word(t) & 0xFFF8001F) == 0x37000003
+        and 0x20 <= main_flow - o <= 0x40
+        and (word(o + 8) & 0xFF00001F) == 0x54000001
+        and (word(o + 0x10) & 0xFFFFFFE0) == 0xD28DEEE0  # "wo"
+        and (word(o + 0x14) & 0xFFFFFFE0) == 0xF2AD6E40  # "rk"
     ]
     if len(sub_guards) != 1 or sub_guards[0][1] is None:
-        raise RuntimeError(f"{sub_label}: expected 1 parent_cascade_id guard, found {sub_guards}")
-    sub_skip_off, sub_early_ret, sub_dead_end = sub_guards[0]
+        raise RuntimeError(f"modelapiccpa.keepAliveTrajectoryID: expected 1 parent_cascade_id guard, found {sub_guards}")
+    sub_skip_off, sub_early_ret = sub_guards[0]
     sub_skip_patched = encode_b(VM_BASE + sub_skip_off, VM_BASE + sub_early_ret)
     sites.append(
         PatchSite(
             "cache-keepalive",
-            f"{sub_label} -> skip keepalive on all subagents (parent_cascade_id set)",
+            "modelapiccpa.keepAliveTrajectoryID -> skip keepalive on all subagents (parent_cascade_id set)",
             VM_BASE + sub_skip_off,
             sub_skip_off,
             stock_or_none(sub_skip_off, sub_skip_patched),
@@ -253,154 +187,60 @@ def _resolve_keepalive_sites(
     ph_hits: list[tuple[int, int]] = []
     for o in range(admin_list_bounds[0], admin_list_bounds[1] - 8, 4):
         if word(o) == 0x92401063 and (word(o + 4) & 0xFFC003FF) == 0x91000062:
-            ph_base = (word(o + 4) >> 10) & 0xFFF
-            ph_count = 32
-            ph_hits.append((ph_base, ph_count))
+            ph_hits.append(((word(o + 4) >> 10) & 0xFFF, 32))
     if len(ph_hits) != 1 or not (0 < ph_hits[0][0] <= 0xFFF):
         raise RuntimeError(f"buildResponseFromAdminModelList: expected 1 placeholder enum range, found {ph_hits}")
     ph_base, ph_count = ph_hits[0]
 
-    v28_model_guard_spec: dict[str, int] | None = None
-    if v28_keepalive:
-        # v1.5.28+: beforeRequest no longer has a maxPings<=0 early exit (entries stay for manual PingPromptCache),
-        # but it has a lock -> stopLocked(trajID) -> unlock -> return(nil,nil) block for RequestType=="checkpoint".
-        # Hook the `ldr x3, [sp, #req_sp]` right after keepAliveTrajectoryID to jump to a leaf guard in trimLastBlock
-        # that routes maxPings<=0 or placeholder models into that stopLocked exit (preserving x0/x1 = trajID).
-        traj_calls = _calls_to(data, br_bounds, funcs["keepAliveTrajectoryID"][0])
-        if len(traj_calls) != 1:
-            raise RuntimeError(f"keepAlives.beforeRequest: expected 1 keepAliveTrajectoryID call, found {len(traj_calls)}")
-        hook_off = traj_calls[0] + 16
-        if (word(traj_calls[0] + 4) & 0xFFF8001F) != 0x36000002:
-            raise RuntimeError("keepAlives.beforeRequest: expected `tbz w2, #0` after keepAliveTrajectoryID")
-        stp_req = [
-            ((word(o) >> 15) & 0x7F) * 8
-            for o in range(br_bounds[0], min(br_bounds[1], br_bounds[0] + 0x40), 4)
-            if (word(o) & 0xFFC07FFF) == 0xA90013E3
-        ]
-        str_mp = [
-            sl[1]
-            for o in range(br_bounds[0], min(br_bounds[1], br_bounds[0] + 0x40), 4)
-            if (sl := _sp_slot(word(o), 0xF90003E0)) is not None and sl[0] == 5
-        ]
-        if len(stp_req) != 1 or len(str_mp) != 1 or str_mp[0] != stp_req[0] + 16:
-            raise RuntimeError(f"keepAlives.beforeRequest: unexpected prologue spills req={stp_req} maxPings={str_mp}")
-        req_sp, stream_req_sp, max_pings_sp = stp_req[0], stp_req[0] + 8, str_mp[0]
-        chk_movs = [
-            o
-            for o in range(hook_off, min(br_bounds[1] - 0x40, hook_off + 0x40), 4)
-            if word(o) == 0xD28D0C65  # mov x5, #0x6863 ("ch" of "checkpoint")
-        ]
-        if len(chk_movs) != 1:
-            raise RuntimeError(f"keepAlives.beforeRequest: expected 1 checkpoint tag check, found {len(chk_movs)}")
-        chk_bnes = [
-            o
-            for o in range(chk_movs[0], min(br_bounds[1], chk_movs[0] + 0x30), 4)
-            if (word(o) & 0xFF00001F) == 0x54000001  # b.ne
-        ]
-        if len(chk_bnes) != 2:
-            raise RuntimeError(f"keepAlives.beforeRequest: expected 2 checkpoint b.ne branches, found {len(chk_bnes)}")
-        stop_entry_off = chk_bnes[-1] + 4
-        if not _calls_to(data, (stop_entry_off, min(br_bounds[1], stop_entry_off + 0x90)), funcs["keepAlivesStopLocked"][0]):
-            raise RuntimeError("keepAlives.beforeRequest: checkpoint branch no longer calls stopLocked")
-        v28_model_guard_spec = {
-            "hook_off": hook_off,
-            "req_sp": req_sp,
-            "stream_req_sp": stream_req_sp,
-            "max_pings_sp": max_pings_sp,
-            "stop_entry_off": stop_entry_off,
-        }
-    else:
-        guard_cave_off = sub_skip_off + 4
-        max_pings_hits = [
-            o
-            for o in range(br_bounds[0], br_bounds[1] - 12, 4)
-            if o != guard_cave_off
-            and word(o + 4) == 0xF10000BF
-            and (word(o + 8) & 0xFF00001F) == 0x5400000D
-            and (
-                (word(o) & 0xFFC003FF) == 0xF94003E5
-                or branch_target(word(o), o) == guard_cave_off
-            )
-        ]
-        if len(max_pings_hits) != 1:
-            raise RuntimeError(f"keepAlives.beforeRequest: expected 1 maxPings<=0 guard, found {len(max_pings_hits)}")
-        max_pings_off = max_pings_hits[0]
-        stop_locked_off = branch_target(word(max_pings_off + 8), max_pings_off + 8)
-        if stop_locked_off is None:
-            raise RuntimeError("keepAlives.beforeRequest: failed to decode maxPings<=0 stopLocked branch")
-        orig_ldr_max_pings = word(max_pings_off) if (word(max_pings_off) & 0xFFC003FF) == 0xF94003E5 else word(guard_cave_off)
-        if (orig_ldr_max_pings & 0xFFC003FF) != 0xF94003E5:
-            raise RuntimeError(f"keepAlives.beforeRequest: unexpected maxPings load {hex(orig_ldr_max_pings)}")
-        max_pings_sp = ((orig_ldr_max_pings >> 10) & 0xFFF) * 8
-        stream_req_sp = max_pings_sp - 8
-        # Verify streamReq stack slot matches `stp x3, x4, [sp, #...]` in prologue (`[sp, #stream_req_sp - 8]`).
-        stp_x3_x4_imm = ((stream_req_sp - 8) // 8) & 0x7F
-        if not any(
-            word(o) == (0xA90013E3 | (stp_x3_x4_imm << 15))
-            for o in range(br_bounds[0], min(br_bounds[1], br_bounds[0] + 0x80), 4)
-        ):
-            raise RuntimeError(
-                f"keepAlives.beforeRequest: could not verify streamReq slot [sp, #{hex(stream_req_sp)}] from prologue"
-            )
-        resume_off = max_pings_off + 12
-        guard_cave_va = VM_BASE + guard_cave_off
-        guard_cave_code = (
-            pack(
-                orig_ldr_max_pings,
-                0xF10000BF,
-            )
-            + encode_b_cond(guard_cave_va + 8, VM_BASE + stop_locked_off, 0xD)
-            + pack(
-                0xF94003E6 | ((stream_req_sp // 8) << 10),
-                0xB4000006 | ((((resume_off - (guard_cave_off + 16)) // 4) & 0x7FFFF) << 5),
-                0xB94000C6,
-                0x510000C6 | (ph_base << 10),
-                0x710000DF | (ph_count << 10),
-            )
-            + encode_b_cond(guard_cave_va + 32, VM_BASE + stop_locked_off, 0x3)
-            + encode_b(guard_cave_va + 36, VM_BASE + resume_off)
-        )
-        if guard_cave_off + len(guard_cave_code) > sub_dead_end:
-            raise RuntimeError("keepAlives.beforeRequest: dead subagent_type block too small for model guard")
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                "modelapiccpa.(*keepAlives).beforeRequest -> jump to custom-gateway model keepalive guard",
-                VM_BASE + max_pings_off,
-                max_pings_off,
-                pack(orig_ldr_max_pings),
-                encode_b(VM_BASE + max_pings_off, guard_cave_va),
-            )
-        )
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                "modelapiccpa.(*keepAlives).beforeRequest -> skip keepalive on custom gateway placeholder models",
-                guard_cave_va,
-                guard_cave_off,
-                stock_or_none(guard_cave_off, guard_cave_code),
-                guard_cave_code,
-            )
-        )
+    traj_calls = _calls_to(data, start_bounds, sub_bounds[0])
+    if len(traj_calls) != 1:
+        raise RuntimeError(f"KeepAliveSession.startRequest: expected 1 keepAliveTrajectoryID call, found {len(traj_calls)}")
+    tc = traj_calls[0]
+    if (word(tc + 4) & 0xFFF8001F) != 0x36000002:
+        raise RuntimeError("KeepAliveSession.startRequest: expected `tbz w2, #0` after keepAliveTrajectoryID")
+    stp_req = [
+        ((word(o) >> 15) & 0x7F) * 8
+        for o in range(start_bounds[0], min(start_bounds[1], start_bounds[0] + 0x40), 4)
+        if (word(o) & 0xFFC07FFF) == 0xA90013E3
+    ]
+    str_mp = [
+        sl[1]
+        for o in range(start_bounds[0], min(start_bounds[1], start_bounds[0] + 0x40), 4)
+        if (sl := _sp_slot(word(o), 0xF90003E0)) is not None and sl[0] == 5
+    ]
+    if len(stp_req) != 1 or len(str_mp) != 1 or str_mp[0] != stp_req[0] + 16:
+        raise RuntimeError(f"KeepAliveSession.startRequest: unexpected prologue spills req={stp_req} maxPings={str_mp}")
+    req_sp, stream_req_sp, max_pings_sp = stp_req[0], stp_req[0] + 8, str_mp[0]
+    stop_flag_off = tc + 0x1C
+    mg_hook_off = tc + 0x24
+    tbz_off = branch_target(word(stop_flag_off + 4), stop_flag_off + 4)
+    if (
+        word(tc + 0x10) != (0xF94003E2 | ((max_pings_sp // 8) << 10))
+        or word(tc + 0x14) != 0xF100005F
+        or branch_target(word(tc + 0x18), tc + 0x18) != mg_hook_off
+        or word(stop_flag_off) != 0xB24003E3
+        or tbz_off is None
+        or (word(tbz_off) & 0xFFF8001F) != 0x36000003
+        or not _calls_to(data, (tbz_off, min(start_bounds[1], tbz_off + 0x90)), funcs["keepAliveSessionStopLocked"][0])
+    ):
+        raise RuntimeError("KeepAliveSession.startRequest: unexpected maxPings<=0 stopLocked branch")
 
     # 3b. Preserve full prompt prefix by NOPing `bl trimLastBlock`.
     tlb_start, tlb_end = funcs["trimLastBlock"]
-    tlb_caller_bounds = funcs["buildPingRequest"] if "buildPingRequest" in funcs else br_bounds
-    tlb_caller_label = "modelapiccpa.buildPingRequest" if "buildPingRequest" in funcs else "modelapiccpa.(*keepAlives).beforeRequest"
     tlb_sites = [
         o + 4
-        for o in range(tlb_caller_bounds[0], tlb_caller_bounds[1] - 8, 4)
+        for o in range(start_bounds[0], start_bounds[1] - 8, 4)
         if word(o) in (0xAA0103E0, 0xF9001004)
         and (branch_target(word(o + 4), o + 4) == tlb_start or bytes(data[o + 4 : o + 8]) == NOP)
         and (_sp_slot(word(o + 8), 0xF94003E0) or (None, None))[0] == 1
     ]
     if len(tlb_sites) != 1:
-        raise RuntimeError(f"{tlb_caller_label}: expected 1 trimLastBlock call site, found {len(tlb_sites)}")
+        raise RuntimeError(f"modelapiccpa.(*KeepAliveSession).startRequest: expected 1 trimLastBlock call site, found {len(tlb_sites)}")
     tlb_call = tlb_sites[0]
     sites.append(
         PatchSite(
             "cache-keepalive",
-            f"{tlb_caller_label} -> skip trimLastBlock to preserve full prompt prefix",
+            "modelapiccpa.(*KeepAliveSession).startRequest -> skip trimLastBlock to preserve full prompt prefix",
             VM_BASE + tlb_call,
             tlb_call,
             encode_bl(VM_BASE + tlb_call, VM_BASE + tlb_start),
@@ -503,14 +343,14 @@ def _resolve_keepalive_sites(
     entry_live_va = parse_tail_va + len(parse_tail_code)
     entry_exhausted_va = entry_live_va + 8
     entry_failed_va = entry_exhausted_va + 8
-    entry_clear_va = entry_failed_va + 8
-    writer_common_va = entry_clear_va + 8
-
+    from_stack_va = entry_failed_va + 4
+    entry_clear_va = from_stack_va + 8
+    writer_common_va = entry_clear_va + 4
     stubs_code = (
-        pack(movz(8, 1)) + encode_b(entry_live_va + 4, writer_common_va)
-        + pack(movz(8, 2)) + encode_b(entry_exhausted_va + 4, writer_common_va)
-        + pack(movz(8, 3)) + encode_b(entry_failed_va + 4, writer_common_va)
-        + pack(0xAA1F03E8) + encode_b(entry_clear_va + 4, writer_common_va)
+        pack(movz(8, 1)) + encode_b(entry_live_va + 4, from_stack_va)
+        + pack(movz(8, 2)) + encode_b(entry_exhausted_va + 4, from_stack_va)
+        + pack(movz(8, 3), 0xA94087E0) + encode_b(from_stack_va + 4, writer_common_va)
+        + pack(0xAA1F03E8)
     )
 
     wall_to_int = 0xDD7B17F80
@@ -549,21 +389,13 @@ def _resolve_keepalive_sites(
     tbz_bit63 = lambda rt, tgt: lambda pc, L: 0xB6F80000 | ((((L[tgt] - pc) // 4) & 0x3FFF) << 5) | rt
     cbnz_w = lambda rt, tgt: lambda pc, L: 0x35000000 | ((((L[tgt] - pc) // 4) & 0x7FFFF) << 5) | rt
 
+    # Per-conversation `*KeepAliveSession` pointer in x0 keys `g_hash[+0]` (non-zero 32-bit fold),
+    # and `*keepAlive` is in x1 (nil/unused on CLEAR). Only LIVE (x8==1) with pingsSent==0 latches.
     writer_spec: list = [
-        0xA9410BE1,
-        cbz_x(2, "ret"),
-        movz(3, 0x9DC5),
-        movk(3, 0x811C, 16),
-        movz(4, 0x0193),
-        movk(4, 0x0100, 16),
-        "hash_loop",
-        0x38401425,
-        0x4A050063,
-        0x1B047C63,
-        0xF1000442,
-        b_cond(0x1, "hash_loop"),
-        0x7100007F,
-        0x1A9F1463,
+        cbz_x(0, "ret"),
+        0xCA408003,  # eor x3, x0, x0, lsr #32
+        0x7100007F,  # cmp w3, #0
+        0x1A9F1463,  # csinc w3, w3, wzr, ne
         adrp_op(6, g_hash_va),
         adrp_op(9, g_val_va),
         cbnz_x(8, "non_clear"),
@@ -573,12 +405,12 @@ def _resolve_keepalive_sites(
         g_val_str0,
         0xD65F03C0,
         "non_clear",
-        0xF94013E1,
         cbz_x(1, "ret"),
+        0xF100051F,  # cmp x8, #1
+        b_cond(0x1, "verify_traj"),
         0xF9400025 | ((sent_off // 8) << 10),
         cbnz_x(5, "verify_traj"),
         traj_h_str,
-        0x2A0303E7,
         b_cond(0xE, "pack_entry"),
         "verify_traj",
         traj_h_ldr,
@@ -663,81 +495,111 @@ def _resolve_keepalive_sites(
 
     extra_code = b""
     extra_va = sl_read_va + len(sl_code)
-    if nil_fp_tramp_spec is not None:
-        nil_fp_va = extra_va
-        nil_fp_code = (
-            pack(
-                0xF90003FF | ((nil_fp_tramp_spec["fp_itab_sp"] // 8) << 10),
-                0xF90003FF | ((nil_fp_tramp_spec["fp_data_sp"] // 8) << 10),
-                0x390003FF | (nil_fp_tramp_spec["credits_sp"] << 10),
-                0xAA1F03E0,
-                0xAA1F03E1,
-            )
-            + encode_b(nil_fp_va + 20, VM_BASE + nil_fp_tramp_spec["kp_call"])
+    ldr_itab_x3 = 0xF94003E3 | ((sg["fp_itab_sp"] // 8) << 10)
+    nil_fp_va = extra_va
+    nil_fp_code = (
+        pack(
+            0xF90003FF | ((sg["fp_itab_sp"] // 8) << 10),
+            0xF90003FF | ((sg["fp_data_sp"] // 8) << 10),
+            0x390003FF | (sg["retry_sp"] << 10),
         )
-        extra_code += nil_fp_code
-        extra_va += len(nil_fp_code)
-        g2_b = nil_fp_tramp_spec["g2_body"]
-        g2_patched = encode_b(VM_BASE + g2_b, nil_fp_va) + NOP * 2
-        if nil_fp_tramp_spec["g1_body"] != -1:
-            g1_b = nil_fp_tramp_spec["g1_body"]
-            g1_patched = pack(0xAA1F03E0, 0xAA1F03E1) + encode_b(VM_BASE + g1_b + 8, VM_BASE + g2_b)
-            sites.append(
-                PatchSite(
-                    "cache-keepalive",
-                    "modelapiccpa.(*Client).Generate -> route nil featureProviderResolver through keepAlivePings",
-                    VM_BASE + g1_b,
-                    g1_b,
-                    stock_or_none(g1_b, g1_patched),
-                    g1_patched,
-                )
-            )
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                "modelapiccpa.(*Client).Generate -> route nil FeatureProvider through keepAlivePings",
-                VM_BASE + g2_b,
-                g2_b,
-                stock_or_none(g2_b, g2_patched),
-                g2_patched,
-            )
-        )
+        + encode_b(nil_fp_va + 12, VM_BASE + sg["session_check_off"])
+    )
+    extra_code += nil_fp_code
+    extra_va += len(nil_fp_code)
 
-    if v28_model_guard_spec is not None:
-        mg_va = extra_va
-        hk_off = v28_model_guard_spec["hook_off"]
-        stop_entry_va = VM_BASE + v28_model_guard_spec["stop_entry_off"]
-        ldr_req_x3 = 0xF94003E3 | ((v28_model_guard_spec["req_sp"] // 8) << 10)
-        mg_spec: list = [
-            0xF94003E5 | ((v28_model_guard_spec["max_pings_sp"] // 8) << 10),
-            0xF10000BF,
-            lambda pc, L: encode_b_cond(pc, stop_entry_va, 0xD),
-            0xF94003E6 | ((v28_model_guard_spec["stream_req_sp"] // 8) << 10),
-            cbz_x(6, "resume"),
-            0xB94000C6,
-            0x510000C6 | (ph_base << 10),
-            0x710000DF | (ph_count << 10),
-            lambda pc, L: encode_b_cond(pc, stop_entry_va, 0x3),
-            "resume",
-            ldr_req_x3,
-            lambda pc, L: encode_b(pc, VM_BASE + hk_off + 4),
-        ]
-        mg_code = assemble_block(mg_va, mg_spec)
-        extra_code += mg_code
-        extra_va += len(mg_code)
-        mg_hook_patched = encode_b(VM_BASE + hk_off, mg_va)
-        if word(hk_off) != ldr_req_x3 and bytes(data[hk_off : hk_off + 4]) != mg_hook_patched:
-            raise RuntimeError(f"keepAlives.beforeRequest: unexpected instruction {hex(word(hk_off))} at model guard hook")
-        sites.append(
-            PatchSite(
-                "cache-keepalive",
-                "modelapiccpa.(*keepAlives).beforeRequest -> jump to custom-gateway model keepalive guard",
-                VM_BASE + hk_off,
-                hk_off,
-                pack(ldr_req_x3),
-                mg_hook_patched,
-            )
+    stop_close_guard_va = extra_va
+    stop_close_guard_code = (
+        pack(ldr_itab_x3, 0xB5000043)
+        + encode_b(stop_close_guard_va + 8, VM_BASE + sg["stop_close_false_off"])
+        + encode_b(stop_close_guard_va + 12, VM_BASE + sg["stop_close_hook_off"] + 4)
+    )
+    extra_code += stop_close_guard_code
+    extra_va += len(stop_close_guard_code)
+
+    split_guard_va = extra_va
+    split_guard_code = (
+        pack(ldr_itab_x3, 0xB5000043)
+        + encode_b(split_guard_va + 8, VM_BASE + sg["split_done_off"])
+        + encode_b(split_guard_va + 12, VM_BASE + sg["split_hook_off"] + 4)
+    )
+    extra_code += split_guard_code
+    extra_va += len(split_guard_code)
+
+    nil_b = sg["nil_body_off"]
+    nil_patched = encode_b(VM_BASE + nil_b, nil_fp_va)
+    if word(nil_b) != 0xAA1F03E0 and bytes(data[nil_b : nil_b + 4]) != nil_patched:
+        raise RuntimeError(f"modelapiccpa.(*Client).Generate: unexpected word {hex(word(nil_b))} at nil FeatureProvider hook")
+    sites.append(
+        PatchSite(
+            "cache-keepalive",
+            "modelapiccpa.(*Client).Generate -> route nil FeatureProvider through keepAlivePings",
+            VM_BASE + nil_b,
+            nil_b,
+            pack(0xAA1F03E0),
+            nil_patched,
         )
+    )
+    sc_hk = sg["stop_close_hook_off"]
+    sc_patched = encode_b(VM_BASE + sc_hk, stop_close_guard_va)
+    if word(sc_hk) != ldr_itab_x3 and bytes(data[sc_hk : sc_hk + 4]) != sc_patched:
+        raise RuntimeError(f"modelapiccpa.(*Client).Generate: unexpected word {hex(word(sc_hk))} at stop-on-close hook")
+    sites.append(
+        PatchSite(
+            "cache-keepalive",
+            "modelapiccpa.(*Client).Generate -> skip claude-keepalive-stop-on-close when FeatureProvider is nil",
+            VM_BASE + sc_hk,
+            sc_hk,
+            pack(ldr_itab_x3),
+            sc_patched,
+        )
+    )
+    sp_hk = sg["split_hook_off"]
+    sp_patched = encode_b(VM_BASE + sp_hk, split_guard_va)
+    if word(sp_hk) != ldr_itab_x3 and bytes(data[sp_hk : sp_hk + 4]) != sp_patched:
+        raise RuntimeError(f"modelapiccpa.(*Client).Generate: unexpected word {hex(word(sp_hk))} at split-claude hook")
+    sites.append(
+        PatchSite(
+            "cache-keepalive",
+            "modelapiccpa.(*Client).Generate -> skip split-claude-system-prompt when FeatureProvider is nil",
+            VM_BASE + sp_hk,
+            sp_hk,
+            pack(ldr_itab_x3),
+            sp_patched,
+        )
+    )
+
+    mg_va = extra_va
+    stop_flag_va = VM_BASE + stop_flag_off
+    ldr_req_x3 = 0xF94003E3 | ((req_sp // 8) << 10)
+    mg_spec: list = [
+        0xF94003E6 | ((stream_req_sp // 8) << 10),
+        cbz_x(6, "resume"),
+        0xB94000C6,
+        0x510000C6 | (ph_base << 10),
+        0x710000DF | (ph_count << 10),
+        b_cond(0x2, "resume"),
+        lambda pc, L: encode_b(pc, stop_flag_va),
+        "resume",
+        ldr_req_x3,
+        lambda pc, L: encode_b(pc, VM_BASE + mg_hook_off + 4),
+    ]
+    mg_code = assemble_block(mg_va, mg_spec)
+    extra_code += mg_code
+    extra_va += len(mg_code)
+    mg_hook_patched = encode_b(VM_BASE + mg_hook_off, mg_va)
+    if word(mg_hook_off) != ldr_req_x3 and bytes(data[mg_hook_off : mg_hook_off + 4]) != mg_hook_patched:
+        raise RuntimeError(f"KeepAliveSession.startRequest: unexpected instruction {hex(word(mg_hook_off))} at model guard hook")
+    sites.append(
+        PatchSite(
+            "cache-keepalive",
+            "modelapiccpa.(*KeepAliveSession).startRequest -> jump to custom-gateway model keepalive guard",
+            VM_BASE + mg_hook_off,
+            mg_hook_off,
+            pack(ldr_req_x3),
+            mg_hook_patched,
+        )
+    )
 
     env_bytes = b"AGY_CACHE_MAX_TOUCHES"
     env_va = extra_va
@@ -800,7 +662,7 @@ def _resolve_keepalive_sites(
         )
     )
 
-    # 8. Tail-hook scheduleNextPingLocked, ping's 4 mapdelete exits, stopLocked, and BuildStatusLineData.
+    # 8. Tail-hook KeepAliveSession.scheduleNextPingLocked, ping's 4 stopLocked exits, stopLocked, and BuildStatusLineData.
     def find_rets(bounds: tuple[int, int], expected_targets: set[int]) -> list[int]:
         return [
             o
@@ -817,104 +679,113 @@ def _resolve_keepalive_sites(
         sl_read_va - VM_BASE,
     }
 
-    sched_rets = find_rets(funcs["scheduleNextPingLocked"], cave_entry_offs)
-    if len(sched_rets) != 1:
-        raise RuntimeError(f"scheduleNextPingLocked: expected 1 ret, found {len(sched_rets)}")
-    sites.append(
-        PatchSite(
-            "cache-keepalive",
-            "modelapiccpa.(*keepAlives).scheduleNextPingLocked -> publish live keepalive telemetry",
-            VM_BASE + sched_rets[0],
-            sched_rets[0],
-            ret_bytes,
-            encode_b(VM_BASE + sched_rets[0], entry_live_va),
-        )
-    )
+    sched_bounds = funcs["keepAliveSessionScheduleNextPingLocked"]
+    ping_bounds = funcs["keepAliveSessionPing"]
+    stop_bounds = funcs["keepAliveSessionStopLocked"]
 
-    mapdel_off = funcs["mapdeleteFaststr"][0]
-    ping_bounds = funcs["keepAlivesPing"]
-    stop_bounds = funcs["keepAlivesStopLocked"]
-    ping_del_calls = _calls_to(data, ping_bounds, mapdel_off)
-    all_ping_rets = find_rets(ping_bounds, cave_entry_offs)
-    if len(ping_del_calls) == 4:
-        for idx, del_call in enumerate(ping_del_calls):
-            ret_off = next((r for r in all_ping_rets if 0 < r - del_call <= 0x60), None)
-            if ret_off is None:
-                raise RuntimeError(f"keepAlives.ping: no ret within 0x60B after mapdelete at {hex(VM_BASE + del_call)}")
-            exhausted = any(
-                (word(o) & 0xFFC00000) == 0xF9000000 and (((word(o) >> 10) & 0xFFF) * 8) == left_off
-                for o in range(max(ping_bounds[0], del_call - 0x30), del_call, 4)
-            )
-            target_va = entry_exhausted_va if exhausted else entry_failed_va
-            tag = "exhausted" if exhausted else f"failed #{idx + 1}"
-            sites.append(
-                PatchSite(
-                    "cache-keepalive",
-                    f"modelapiccpa.(*keepAlives).ping -> publish {tag} keepalive telemetry",
-                    VM_BASE + ret_off,
-                    ret_off,
-                    ret_bytes,
-                    encode_b(VM_BASE + ret_off, target_va),
-                )
-            )
-    elif not ping_del_calls and "scheduleAfterStartLocked" in funcs:
-        # v1.5.28+: ping delegates the 3 failed/stale exits to stopLocked and the exhausted exit
-        # (pingsLeft <= 0) to scheduleAfterStartLocked (which schedules 15m idle expiry).
-        stop_calls = _calls_to(data, ping_bounds, stop_bounds[0])
-        exhaust_calls = _calls_to(data, ping_bounds, funcs["scheduleAfterStartLocked"][0])
-        if len(stop_calls) != 3 or len(exhaust_calls) != 1:
-            raise RuntimeError(
-                f"keepAlives.ping: expected 3 stopLocked + 1 scheduleAfterStartLocked calls, found {len(stop_calls)} + {len(exhaust_calls)}"
-            )
-        if not any(
-            (word(o) & 0xFFC00000) == 0xF9000000 and (((word(o) >> 10) & 0xFFF) * 8) == left_off
-            for o in range(max(ping_bounds[0], exhaust_calls[0] - 0x30), exhaust_calls[0], 4)
-        ):
-            raise RuntimeError("keepAlives.ping: scheduleAfterStartLocked call is not preceded by pingsLeft update")
-        exit_specs = [(exhaust_calls[0], entry_exhausted_va, "exhausted")] + [
-            (c, entry_failed_va, f"failed #{i + 1}") for i, c in enumerate(stop_calls)
+    def verify_pair_spill(bounds: tuple[int, int], label: str) -> None:
+        frame_hits = [
+            -(((word(o) >> 12) & 0x1FF) - 0x200)
+            for o in range(bounds[0], min(bounds[1], bounds[0] + 0x20), 4)
+            if (word(o) & 0xFFE00FFF) == 0xF8000FFE and ((word(o) >> 20) & 1) == 1
         ]
-        for call_off, target_va, tag in exit_specs:
-            ret_off = next((r for r in all_ping_rets if 0 < r - call_off <= 0x60), None)
-            if ret_off is None:
-                raise RuntimeError(f"keepAlives.ping: no ret within 0x60B after {tag} call at {hex(VM_BASE + call_off)}")
-            sites.append(
-                PatchSite(
-                    "cache-keepalive",
-                    f"modelapiccpa.(*keepAlives).ping -> publish {tag} keepalive telemetry",
-                    VM_BASE + ret_off,
-                    ret_off,
-                    ret_bytes,
-                    encode_b(VM_BASE + ret_off, target_va),
-                )
-            )
-    else:
-        raise RuntimeError(f"keepAlives.ping: expected 4 mapdelete_faststr calls or v1.5.28 stopLocked exits, found {len(ping_del_calls)}")
+        if len(frame_hits) != 1:
+            raise RuntimeError(f"{label}: expected 1 prologue frame push, found {frame_hits}")
+        expected_stp = 0xA90007E0 | (((frame_hits[0] + 8) // 8) << 15)
+        if not any(word(o) == expected_stp for o in range(bounds[0], min(bounds[1], bounds[0] + 0x80), 4)):
+            raise RuntimeError(f"{label}: expected `stp x0, x1, [sp, #{hex(frame_hits[0] + 8)}]` in prologue")
 
-    stop_del_calls = _calls_to(data, stop_bounds, mapdel_off)
-    stop_rets = find_rets(stop_bounds, cave_entry_offs)
-    stop_hit_ret = next((r for r in stop_rets if stop_del_calls and 0 < r - stop_del_calls[0] <= 0x20), None)
-    stop_miss_rets = [r for r in stop_rets if r != stop_hit_ret]
-    if len(stop_del_calls) != 1 or stop_hit_ret is None or len(stop_miss_rets) != 1:
-        raise RuntimeError(f"keepAlives.stopLocked: expected 1 hit ret and 1 miss ret, found {len(stop_rets)}")
+    verify_pair_spill(sched_bounds, "KeepAliveSession.scheduleNextPingLocked")
+    verify_pair_spill(ping_bounds, "KeepAliveSession.ping")
+
+    sched_rets = find_rets(sched_bounds, cave_entry_offs)
+    sched_stops = _calls_to(data, sched_bounds, stop_bounds[0])
+    if len(sched_rets) != 2 or len(sched_stops) != 1:
+        raise RuntimeError(
+            f"KeepAliveSession.scheduleNextPingLocked: expected 2 rets and 1 stopLocked call, "
+            f"found {len(sched_rets)} rets and {len(sched_stops)} stops"
+        )
+    stale_rets = [r for r in sched_rets if 0 < r - sched_stops[0] <= 0x18]
+    live_rets = [r for r in sched_rets if r not in stale_rets]
+    if len(stale_rets) != 1 or len(live_rets) != 1:
+        raise RuntimeError("KeepAliveSession.scheduleNextPingLocked: could not separate live and auth-stale exits")
     sites.append(
         PatchSite(
             "cache-keepalive",
-            "modelapiccpa.(*keepAlives).stopLocked -> clear keepalive telemetry on stop",
-            VM_BASE + stop_hit_ret,
-            stop_hit_ret,
+            "modelapiccpa.(*KeepAliveSession).scheduleNextPingLocked -> publish live keepalive telemetry",
+            VM_BASE + live_rets[0],
+            live_rets[0],
             ret_bytes,
-            encode_b(VM_BASE + stop_hit_ret, entry_clear_va),
+            encode_b(VM_BASE + live_rets[0], entry_live_va),
+        )
+    )
+
+    ping_stops = _calls_to(data, ping_bounds, stop_bounds[0])
+    all_ping_rets = find_rets(ping_bounds, cave_entry_offs)
+    if len(ping_stops) != 4:
+        raise RuntimeError(f"KeepAliveSession.ping: expected 4 stopLocked exits, found {len(ping_stops)}")
+    exhaust_calls = [
+        c
+        for c in ping_stops
+        if any(
+            (word(o) & 0xFFC00000) == 0xF9000000 and (((word(o) >> 10) & 0xFFF) * 8) == left_off
+            for o in range(max(ping_bounds[0], c - 0x20), c, 4)
+        )
+    ]
+    failed_calls = [c for c in ping_stops if c not in exhaust_calls]
+    if len(exhaust_calls) != 1 or len(failed_calls) != 3:
+        raise RuntimeError(
+            f"KeepAliveSession.ping: expected 1 exhausted + 3 failed stopLocked exits, "
+            f"found {len(exhaust_calls)} + {len(failed_calls)}"
+        )
+    exit_specs = [(exhaust_calls[0], entry_exhausted_va, "exhausted")] + [
+        (c, entry_failed_va, f"failed #{i + 1}") for i, c in enumerate(failed_calls)
+    ]
+    for call_off, target_va, tag in exit_specs:
+        ret_off = next((r for r in all_ping_rets if 0 < r - call_off <= 0x60), None)
+        if ret_off is None:
+            raise RuntimeError(f"KeepAliveSession.ping: no ret within 0x60B after {tag} stopLocked at {hex(VM_BASE + call_off)}")
+        sites.append(
+            PatchSite(
+                "cache-keepalive",
+                f"modelapiccpa.(*KeepAliveSession).ping -> publish {tag} keepalive telemetry",
+                VM_BASE + ret_off,
+                ret_off,
+                ret_bytes,
+                encode_b(VM_BASE + ret_off, target_va),
+            )
+        )
+
+    stop_rets = find_rets(stop_bounds, cave_entry_offs)
+    if len(stop_rets) != 2:
+        raise RuntimeError(f"KeepAliveSession.stopLocked: expected 2 rets, found {len(stop_rets)}")
+    hit_rets = [r for r in stop_rets if word(r - 12) == 0xF900081F]
+    miss_rets = [r for r in stop_rets if r not in hit_rets]
+    if len(hit_rets) != 1 or len(miss_rets) != 1 or not any(
+        word(o) == 0xF9400801
+        and (word(o + 4) & 0xFF00001F) == 0xB4000001
+        and branch_target(word(o + 4), o + 4) == miss_rets[0] - 8
+        for o in range(stop_bounds[0], stop_bounds[0] + 0x28, 4)
+    ):
+        raise RuntimeError("KeepAliveSession.stopLocked: unexpected hit/miss epilogue layout")
+    sites.append(
+        PatchSite(
+            "cache-keepalive",
+            "modelapiccpa.(*KeepAliveSession).stopLocked -> clear keepalive telemetry on stop",
+            VM_BASE + hit_rets[0],
+            hit_rets[0],
+            ret_bytes,
+            encode_b(VM_BASE + hit_rets[0], entry_clear_va),
         )
     )
     sites.append(
         PatchSite(
             "cache-keepalive",
-            "modelapiccpa.(*keepAlives).stopLocked -> clear stale keepalive telemetry on miss exit",
-            VM_BASE + stop_miss_rets[0],
-            stop_miss_rets[0],
+            "modelapiccpa.(*KeepAliveSession).stopLocked -> clear stale keepalive telemetry on miss exit",
+            VM_BASE + miss_rets[0],
+            miss_rets[0],
             ret_bytes,
-            encode_b(VM_BASE + stop_miss_rets[0], entry_clear_va),
+            encode_b(VM_BASE + miss_rets[0], entry_clear_va),
         )
     )
 

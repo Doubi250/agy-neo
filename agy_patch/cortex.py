@@ -16,12 +16,15 @@ from .asm import (
     assert_unreachable,
     branch_target,
     encode_adr,
+    encode_adrp_add,
     encode_b,
+    encode_b_cond,
     find_unique_anchor,
 )
-from .caves import AUTO_COMPACT_LEAF_ROOM, _auto_compact_leaf_base
+from .caves import AUTO_COMPACT_LEAF_ROOM, _auto_compact_leaf_base, _ctx_state_vas
 
 DEFAULT_AUTO_COMPACT_SPEC = b"512K"
+CONTEXT_WINDOW_PRESETS: tuple[bytes, ...] = (b"256K", b"375K", b"512K", b"700K")
 
 
 def _checkpoint_override_sites(
@@ -29,24 +32,11 @@ def _checkpoint_override_sites(
 ) -> tuple[PatchSite, ...]:
     """Site #7b. Keep the configured threshold when Cortex merges an experiment into the defaults."""
     caller = funcs["applyFeatureProviderCheckpointOverrideConfig"]
-    helper = funcs.get("applyCheckpointExperimentOverride")
-    if helper is None:
-        off = find_unique_anchor(
-            data, caller, bytes.fromhex("e10b48a9e48f43a9"), "Site 7b (inline checkpoint experiment)"
-        ) + 4
-        return (PatchSite(
-            "context-window", "config.applyFeatureProviderCheckpointOverrideConfig -> zero expCp.MaxTokenLimit",
-            VM_BASE + off, off, None,  # variable bl errorreport.ReportError, checked in site_state
-            bytes.fromhex("c00000b41f0c00b9" + "1f2003d5" * 4),
-        ),)
+    helper = funcs["applyCheckpointExperimentOverride"]
 
-    # v1.5.30 shares the merge with context reporting. The error path now returns the
-    # default config directly. Intercept only the successful handoff to MergeConfigsDedup.
+    # Intercept only the successful handoff to MergeConfigsDedup; the error path returns defaults directly.
     if len(_calls_to(data, caller, helper[0])) != 1:
         raise RuntimeError("Site 7b: expected one call to applyCheckpointExperimentOverride")
-    for symbol in ("getConfigFromFeatureProvider", "mergeConfigsDedup", "checkpointMaxTokenLimit"):
-        if symbol not in funcs:
-            raise RuntimeError(f"Site 7b: missing {symbol}")
     fetch = _calls_to(data, helper, funcs["getConfigFromFeatureProvider"][0])
     merge = _calls_to(data, helper, funcs["mergeConfigsDedup"][0])
     if len(fetch) != 1 or len(merge) != 1:
@@ -163,7 +153,8 @@ def _resolve_context_window_sites(
     s7d_off = s7d_hits[0]
     s7d_va = VM_BASE + s7d_off
 
-    # 7e. store.AutoCompactOverrideSpec -> default to "512K" when AGY_CLI_AUTO_COMPACT_OVERRIDE is unset
+    # 7e. store.AutoCompactOverrideSpec -> honor live TUI preset choice (256K/375K/512K/700K),
+    #     seed initial preset from AGY_CLI_AUTO_COMPACT_OVERRIDE, and default to "512K" when unset.
     ac_bounds = funcs["autoCompactOverrideSpec"]
     trim_calls = _calls_to(data, ac_bounds, funcs["stringsTrimSpace"][0])
     getenv_calls = _calls_to(data, ac_bounds, funcs["osGetenv"][0])
@@ -171,15 +162,80 @@ def _resolve_context_window_sites(
         raise RuntimeError(
             f"AutoCompactOverrideSpec: expected adjacent os.Getenv + strings.TrimSpace calls, found {len(getenv_calls)}/{len(trim_calls)}"
         )
+    env_seed_va, _ = _ctx_state_vas(data, funcs)
     leaf_off = _auto_compact_leaf_base(funcs)
     leaf_va = VM_BASE + leaf_off
-    leaf_bytes = (
-        struct.pack("<I", 0xB5000061)  # cbnz x1, +0x0c (ret)
-        + encode_adr(leaf_va + 4, leaf_va + 16, 0)  # adr x0, +0x0c ("512K")
-        + struct.pack("<I", 0xD2800001 | (len(DEFAULT_AUTO_COMPACT_SPEC) << 5))  # mov x1, #4
-        + struct.pack("<I", 0xD65F03C0)  # ret
-        + DEFAULT_AUTO_COMPACT_SPEC
+    pack = lambda *ws: struct.pack(f"<{len(ws)}I", *ws)
+    cbz_w = lambda rt, pc, dst: 0x34000000 | ((((dst - pc) // 4) & 0x7FFFF) << 5) | rt
+    cbnz_x = lambda rt, pc, dst: 0xB5000000 | ((((dst - pc) // 4) & 0x7FFFF) << 5) | rt
+
+    # 35 instructions (140B) + 16B preset table ("256K375K512K700K") = 156B <= AUTO_COMPACT_LEAF_ROOM (176B).
+    presets_va = leaf_va + 140
+    check_env_va = leaf_va + 44
+    non_empty_va = leaf_va + 68
+    loop_body_va = leaf_va + 96
+    matched_va = leaf_va + 128
+    store_seed_va = leaf_va + 132
+    code = bytearray()
+    code += encode_adrp_add(leaf_va + len(code), env_seed_va, 2)            # +0x00: x2 = &env_seed ([x2,#1] = ctx_choice)
+    code += pack(
+        0x39400443,                                                         # +0x08: ldrb w3, [x2, #1]
+        cbz_w(3, leaf_va + len(code) + 4, check_env_va),                    # +0x0c: cbz w3, check_env
+        0x51000463,                                                         # +0x10: sub w3, w3, #1
+        0x71000C7F,                                                         # +0x14: cmp w3, #3
     )
+    code += encode_b_cond(leaf_va + len(code), check_env_va, 0x8)           # +0x18: b.hi check_env
+    code += encode_adr(leaf_va + len(code), presets_va, 0)                  # +0x1c: adr x0, presets_va
+    code += pack(
+        0x8B030800,                                                         # +0x20: add x0, x0, x3, lsl #2
+        0xD2800081,                                                         # +0x24: mov x1, #4
+        0xD65F03C0,                                                         # +0x28: ret
+    )
+    assert leaf_va + len(code) == check_env_va
+    code += pack(
+        cbnz_x(1, leaf_va + len(code), non_empty_va),                       # +0x2c: cbnz x1, non_empty
+        0x52800063,                                                         # +0x30: mov w3, #3 (512K seed)
+        0x39000043,                                                         # +0x34: strb w3, [x2]
+    )
+    code += encode_adr(leaf_va + len(code), presets_va + 8, 0)              # +0x38: adr x0, "512K"
+    code += pack(
+        0xD2800081,                                                         # +0x3c: mov x1, #4
+        0xD65F03C0,                                                         # +0x40: ret
+    )
+    assert leaf_va + len(code) == non_empty_va
+    code += pack(
+        0x52800003,                                                         # +0x44: mov w3, #0
+        0xF100103F,                                                         # +0x48: cmp x1, #4
+    )
+    code += encode_b_cond(leaf_va + len(code), store_seed_va, 0x1)          # +0x4c: b.ne store_seed
+    code += pack(
+        0xB9400004,                                                         # +0x50: ldr w4, [x0]
+        0x32030084,                                                         # +0x54: orr w4, w4, #0x20000000
+    )
+    code += encode_adr(leaf_va + len(code), presets_va, 5)                  # +0x58: adr x5, presets_va
+    code += pack(0x52800026)                                                # +0x5c: mov w6, #1
+    assert leaf_va + len(code) == loop_body_va
+    code += pack(
+        0xB84044A7,                                                         # +0x60: ldr w7, [x5], #4
+        0x320300E7,                                                         # +0x64: orr w7, w7, #0x20000000
+        0x6B07009F,                                                         # +0x68: cmp w4, w7
+    )
+    code += encode_b_cond(leaf_va + len(code), matched_va, 0x0)             # +0x6c: b.eq matched
+    code += pack(
+        0x110004C6,                                                         # +0x70: add w6, w6, #1
+        0x710010DF,                                                         # +0x74: cmp w6, #4
+    )
+    code += encode_b_cond(leaf_va + len(code), loop_body_va, 0x9)           # +0x78: b.ls loop_body
+    code += encode_b(leaf_va + len(code), store_seed_va)                    # +0x7c: b store_seed
+    assert leaf_va + len(code) == matched_va
+    code += pack(0x2A0603E3)                                                # +0x80: mov w3, w6
+    assert leaf_va + len(code) == store_seed_va
+    code += pack(
+        0x39000043,                                                         # +0x84: strb w3, [x2]
+        0xD65F03C0,                                                         # +0x88: ret
+    )
+    assert leaf_va + len(code) == presets_va
+    leaf_bytes = bytes(code) + b"".join(CONTEXT_WINDOW_PRESETS)
     if len(leaf_bytes) > AUTO_COMPACT_LEAF_ROOM:
         raise RuntimeError(f"AutoCompactOverrideSpec leaf ({len(leaf_bytes)}B) exceeds {AUTO_COMPACT_LEAF_ROOM}B")
     ret_hits = [
@@ -245,20 +301,22 @@ def _resolve_auto_update_sites(
 
     `main.handleUpdateCommand` (`agy update`) calls `updater.runUpdateShared` directly; background
     auto-updates enter `updater.triggerUpdateShared` with `force=false` (w0=0), where upstream checks
-    `os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"` and jumps to its disabled exit. Branching
-    unconditionally to that disabled exit at the `!force` entry prevents background updates from
-    silently overwriting the patched binary without requiring any shell env var.
+    `env.IsOnOrDefault("AGY_CLI_DISABLE_AUTO_UPDATE", false)` and jumps to its disabled exit.
+    Branching unconditionally to that disabled exit at the `!force` entry prevents background updates
+    from silently overwriting the patched binary without requiring any shell env var.
     """
     word = lambda o: struct.unpack_from("<I", data, o)[0]
     tu_start, tu_end = funcs["triggerUpdateShared"]
-    calls = _calls_to(data, (tu_start, tu_end), funcs["osGetenv"][0])
-    if len(calls) != 1:
-        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 os.Getenv call, found {len(calls)}")
-    ge_call = calls[0]
-    patch_off = ge_call - 12
     env_name = b"AGY_CLI_DISABLE_AUTO_UPDATE"
-    if word(ge_call - 4) != (0xD2800001 | (len(env_name) << 5)):  # mov x1, #27
-        raise RuntimeError("updater.triggerUpdateShared: expected `mov x1, #27` before os.Getenv")
+    mov_len = 0xD2800001 | (len(env_name) << 5)  # mov x1, #27
+
+    env_calls = _calls_to(data, (tu_start, tu_end), funcs["envIsOnOrDefault"][0])
+    if len(env_calls) != 1:
+        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 env.IsOnOrDefault call, found {len(env_calls)}")
+    ge_call = env_calls[0]
+    patch_off = ge_call - 16
+    if word(ge_call - 8) != mov_len or word(ge_call - 4) != 0xAA1F03E2:  # mov x1, #27; mov x2, xzr
+        raise RuntimeError("updater.triggerUpdateShared: expected `mov x1, #27; mov x2, xzr` before env.IsOnOrDefault")
     if (word(patch_off - 12) & 0xFFF8001F) != 0x36000000 or branch_target(word(patch_off - 12), patch_off - 12) != patch_off:
         raise RuntimeError("updater.triggerUpdateShared: expected `tbz w0, #0, env_check` before AGY_CLI_DISABLE_AUTO_UPDATE")
     exits = [
@@ -269,13 +327,13 @@ def _resolve_auto_update_sites(
         and ge_call + 0x40 < t < tu_end
     ]
     if len(exits) != 1:
-        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 disabled-exit tbnz after os.Getenv, found {len(exits)}")
+        raise RuntimeError(f"updater.triggerUpdateShared: expected 1 disabled-exit tbnz after env check, found {len(exits)}")
     disabled_exit = exits[0]
     patched = encode_b(VM_BASE + patch_off, VM_BASE + disabled_exit)
     if bytes(data[patch_off : patch_off + 4]) != patched:
         va = _adrp_add_at(data, patch_off, 0)
         if va is None or bytes(data[va - VM_BASE : va - VM_BASE + len(env_name)]) != env_name:
-            raise RuntimeError("updater.triggerUpdateShared: os.Getenv argument is no longer AGY_CLI_DISABLE_AUTO_UPDATE")
+            raise RuntimeError("updater.triggerUpdateShared: env check argument is no longer AGY_CLI_DISABLE_AUTO_UPDATE")
     return (
         PatchSite(
             domain="auto-update",
@@ -348,7 +406,7 @@ def _resolve_monitor_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
     `agent_monitoring.isMonitorEnabled`; returning false at entry (`mov x0, xzr; ret`) disables
     both embedded and remote Mendel monitors cleanly with zero stack usage.
     """
-    fn_start = funcs["isMonitorEnabledCore"][0] if "isMonitorEnabledCore" in funcs else funcs["isMonitorEnabled"][0]
+    fn_start = funcs["isMonitorEnabledCore"][0]
     answer_no = bytes.fromhex("e0031faac0035fd6")  # mov x0, xzr; ret
     head = bytes(data[fn_start : fn_start + 8])
     if head != answer_no and head[:4] != bytes.fromhex("900b40f9"):  # ldr x16, [x28, #0x10]
@@ -368,17 +426,13 @@ def _resolve_monitor_sites(data: bytes | bytearray, funcs: dict[str, tuple[int, 
 def _resolve_work_efficiently_sites(
     data: bytes | bytearray, funcs: dict[str, tuple[int, int]]
 ) -> tuple[PatchSite, ...]:
-    """Suppress `<work_efficiently>` prompt section and single-tool-turn reminder hook in all auth modes.
+    """Suppress `<work_efficiently>` prompt section in all auth modes and verify the deprecated reminder hook stays empty.
 
     1. `mixins.(*WorkEfficientlySection).ShouldInclude` returns `false` (`mov x0, xzr; ret`),
        so the 949-char Go-generated `<work_efficiently>` section is never injected even when OAuth
        Mendel flags or `AGY_CLI_WORK_EFFICIENTLY` enable it.
-    2. `prehooks.newWorkEfficientlyReminderHook.func1` has Go ABI signature
-       `func(context.Context, *core.InvocationContext) (*core.InvocationHookResult, error)`,
-       returning `(x0, x1, x2)`. `core.runInvocationHooks` explicitly checks `cbz x0` (nil result)
-       and `cbnz x1` (non-nil error), matching sibling `newMessageDeliveryHook.func1`. Zeroing all
-       three return registers (`x0`, `x1`, `x2`) and returning at entry (`16B`) is a zero-allocation
-       leaf with no stack frame or call sites (§5.5).
+    2. `work_efficiently_reminder` is wired to `prehooks.deprecatedEmptyHook.func1`; verify both
+       its registration in `prehooks.init` and its empty `(nil, nil)` return so a revival fails loudly.
     """
     word = lambda o: struct.unpack_from("<I", data, o)[0]
 
@@ -393,39 +447,44 @@ def _resolve_work_efficiently_sites(
             f"WorkEfficientlySection.ShouldInclude unexpected entry bytes: {si_head.hex()}"
         )
 
-    hk_start, hk_end = funcs["workEfficientlyReminderHook"]
-    if hk_end - hk_start < 16:
-        raise RuntimeError("newWorkEfficientlyReminderHook.func1 is smaller than 16 bytes")
-    hk_patched = bytes.fromhex("e0031faae1031faae2031faac0035fd6")  # mov x0,xzr; mov x1,xzr; mov x2,xzr; ret
-    hk_head = bytes(data[hk_start : hk_start + 16])
-    if hk_head != hk_patched:
-        if (
-            hk_head[:8] != bytes.fromhex("900b40f9ff6330eb")  # ldr x16, [x28, #0x10]; cmp sp, x16
-            or (word(hk_start + 8) & 0xFF00001F) != 0x54000009  # b.ls morestack
-            or (word(hk_start + 12) & 0xFFE00FFF) != 0xF8000FFE  # str x30, [sp, #-frame]!
-        ):
-            raise RuntimeError(
-                f"newWorkEfficientlyReminderHook.func1 unexpected prologue: {hk_head.hex()}"
-            )
-
-    return (
-        PatchSite(
-            domain="work-efficiently",
-            name="mixins.(*WorkEfficientlySection).ShouldInclude -> false (omit <work_efficiently> in all auth modes)",
-            va=VM_BASE + si_start,
-            offset=si_start,
-            original=si_stock,
-            patched=si_patched,
-        ),
-        PatchSite(
-            domain="work-efficiently",
-            name="prehooks.newWorkEfficientlyReminderHook.func1 -> return (nil, nil) at entry (suppress single-tool reminders)",
-            va=VM_BASE + hk_start,
-            offset=hk_start,
-            original=_recoverable(data, hk_start, hk_patched),
-            patched=hk_patched,
-        ),
+    si_site = PatchSite(
+        domain="work-efficiently",
+        name="mixins.(*WorkEfficientlySection).ShouldInclude -> false (omit <work_efficiently> in all auth modes)",
+        va=VM_BASE + si_start,
+        offset=si_start,
+        original=si_stock,
+        patched=si_patched,
     )
+
+    init_bounds = funcs["prehooksInit"]
+    dep_bounds = funcs["prehooksDeprecatedEmptyHook"]
+    hook_name = b"work_efficiently_reminder"
+    dep_va = VM_BASE + dep_bounds[0]
+    bound = [
+        o
+        for o in range(init_bounds[0], init_bounds[1] - 28, 4)
+        if _adrp_add_at(data, o, 3) == dep_va
+        and (nva := _adrp_add_at(data, o + 8, 4)) is not None
+        and 0 <= nva - VM_BASE <= len(data) - len(hook_name)
+        and bytes(data[nva - VM_BASE : nva - VM_BASE + len(hook_name)]) == hook_name
+        and word(o + 16) == 0xA9001003  # stp x3, x4, [x0]
+        and word(o + 20) == (0xD2800003 | (len(hook_name) << 5))  # mov x3, #25
+        and word(o + 24) == 0xF9000803  # str x3, [x0, #0x10]
+    ]
+    nil_ret = bytes.fromhex("e0031faae1031faae2031faa")  # mov x0,xzr; mov x1,xzr; mov x2,xzr
+    dep_rets = [o for o in range(dep_bounds[0], dep_bounds[1], 4) if word(o) == 0xD65F03C0]
+    dep_ret_ok = bool(dep_rets) and all(
+        o >= dep_bounds[0] + 20
+        and bytes(data[o - 20 : o - 8]) == nil_ret
+        and word(o - 8) == 0xF85F83FD  # ldur x29, [sp, #-8]
+        and (word(o - 4) & 0xFFE00FFF) == 0xF84007FE  # ldr x30, [sp], #frame
+        for o in dep_rets
+    )
+    if len(bound) != 1 or not dep_ret_ok:
+        raise RuntimeError(
+            f"work-efficiently: deprecatedEmptyHook verification failed (bound={len(bound)}, ret_ok={dep_ret_ok})"
+        )
+    return (si_site,)
 
 
 def _resolve_subagent_model_sites(
@@ -444,11 +503,7 @@ def _resolve_subagent_model_sites(
     word = lambda o: struct.unpack_from("<I", data, o)[0]
     pm = funcs["populatePlatformModels"]
     map_fn = funcs["mapaccess2Faststr"][0]
-    sub_fn = (
-        funcs["subagentModelsFromAvailableLower"][0]
-        if "subagentModelsFromAvailableLower" in funcs
-        else funcs["subagentModelsFromAvailable"][0]
-    )
+    sub_fn = funcs["subagentModelsFromAvailableLower"][0]
     flag = b"enable-subagent-dropdown-models"
 
     flag_calls: list[int] = []
@@ -475,20 +530,10 @@ def _resolve_subagent_model_sites(
             f"populatePlatformModels: expected 2 subagentModelsFromAvailableModels calls after flag lookup, found {len(sub_calls)}"
         )
 
-    if _sp_slot(word(sub_calls[0] - 4), 0xF94003E0) is not None and _sp_slot(word(sub_calls[0] - 4), 0xF94003E0)[0] == 0:
-        # <= v1.5.26: `ldr x0, [sp, #resp]; bl SubagentModelsFromAvailableModels; b merge`
-        true_target = sub_calls[0] - 4
-        v28_filter = False
-    elif (
-        _adrp_add_at(data, sub_calls[0] - 8, 1) is not None
-        and (resp_load := _sp_slot(word(sub_calls[0] - 12), 0xF94003E0)) is not None
-        and resp_load[0] == 0
-    ):
-        # v1.5.28+: `ldr x0, [sp, #resp]; adrp+add x1, filterFn; bl subagentModelsFromAvailableModels; b merge`
-        true_target = sub_calls[0] - 12
-        v28_filter = True
-    else:
+    resp_load = _sp_slot(word(sub_calls[0] - 12), 0xF94003E0)
+    if _adrp_add_at(data, sub_calls[0] - 8, 1) is None or resp_load is None or resp_load[0] != 0:
         raise RuntimeError("populatePlatformModels: true branch no longer loads `*FetchAvailableModelsResponse` into x0")
+    true_target = sub_calls[0] - 12
     if word(sub_calls[0] + 4) >> 26 != 0x05:  # b merge
         raise RuntimeError("populatePlatformModels: true branch no longer jumps to merge after call")
     false_target = sub_calls[0] + 8
@@ -496,22 +541,16 @@ def _resolve_subagent_model_sites(
     gate_patched = encode_b(VM_BASE + gate_off, VM_BASE + true_target)
     w_gate = word(gate_off)
     if bytes(data[gate_off : gate_off + 4]) != gate_patched:
-        if v28_filter:
-            # Stock `tbz w1, #0, set_zero` -> `mov x2, xzr; tbz w2, #0, false_target` right before `true_target`.
-            set_zero = true_target - 8
-            if (
-                (w_gate & 0xFFF8001F) != 0x36000001
-                or branch_target(w_gate, gate_off) != set_zero
-                or word(set_zero) != 0xAA1F03E2
-                or (word(set_zero + 4) & 0xFFF8001F) != 0x36000002
-                or branch_target(word(set_zero + 4), set_zero + 4) != false_target
-            ):
-                raise RuntimeError(
-                    f"populatePlatformModels: unexpected v1.5.28 dropdown gate around {hex(VM_BASE + gate_off)} ({hex(w_gate)})"
-                )
-        elif (w_gate & 0xFFF8001F) != 0x36000001 or branch_target(w_gate, gate_off) != false_target:
+        set_zero = true_target - 8
+        if (
+            (w_gate & 0xFFF8001F) != 0x36000001
+            or branch_target(w_gate, gate_off) != set_zero
+            or word(set_zero) != 0xAA1F03E2
+            or (word(set_zero + 4) & 0xFFF8001F) != 0x36000002
+            or branch_target(word(set_zero + 4), set_zero + 4) != false_target
+        ):
             raise RuntimeError(
-                f"populatePlatformModels: expected `tbz w1, #0, {hex(VM_BASE + false_target)}` at {hex(VM_BASE + gate_off)}, got {hex(w_gate)}"
+                f"populatePlatformModels: unexpected dropdown gate around {hex(VM_BASE + gate_off)} ({hex(w_gate)})"
             )
 
     return (

@@ -23,7 +23,7 @@ import hashlib, json, os, pathlib, shlex, sys, urllib.parse
 
 UNCOMPRESSED_EXTS = {".wav", ".flac", ".aiff", ".aif", ".caf", ".pcm"}
 COMPRESSED_EXTS = {".mp3", ".m4a", ".m4b", ".aac", ".ogg", ".oga", ".opus", ".webm"}
-UNCOMPRESSED_LIMIT = 500 * 1024        # 500 KB
+UNCOMPRESSED_LIMIT = 2 * 1024 * 1024   # 2 MB
 COMPRESSED_LIMIT = 10 * 1024 * 1024    # 10 MB
 ALLOW = "{\"decision\":\"allow\"}"
 

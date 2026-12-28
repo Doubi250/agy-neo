@@ -78,6 +78,10 @@ Additional static slots in `geminimodels.Catalog()` (`v1.5.19: 0x101851380`):
 > Flash-Lite slots in `geminimodels.Catalog()`. The offline OAuth fallback still names the preview
 > model. The local gateway wrapper continues to set `AGY_LLM_GATEWAY_TIER_FLASH_LITE` to
 > `gemini-4-hydrogen-high`.
+>
+> **v1.6.1 routing update.** `hub-wrapper.sh` switches its fallback catalog from
+> `gemini-4-hydrogen-*` to `gemini-helium-*` and sets `AGY_LLM_GATEWAY_TIER_FLASH_LITE` to
+> `gemini-helium-high` (`FLASH` remains `gemini-4-neon-xhigh`, `PRO` remains `gemini-4-carbon-high`).
 
 ### 2.2 `v1.5.18+` `ModelOptions` Validation on `invoke_subagent` and `agent.md`
 In `v1.5.18+`, `tools.subagentResolver.resolveModel` (`0x10241d800`) validates the requested model—whether passed via `invoke_subagent`'s `Model` argument **or** declared via `model:` in an `agent.md` frontmatter—through `tools.findNamedModel` (`0x1023fe610`) against `InvokeSubagentToolConfig.ModelOptions.Options` (case-insensitive `strings.EqualFold`) before calling `modelutils.ResolveCatalogModel` (`0x101771820`).

@@ -58,7 +58,10 @@ WIRE_MODELS = [
     *(f"gemini-4-neon-{e}" for e in ("low", "medium", "high", "xhigh")),
     *(f"gemini-4-carbon-{e}" for e in ("low", "medium", "high")),
     *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
+    *(f"gemini-helium-{e}" for e in ("low", "medium", "high", "xhigh")),
 ]
+# Models resolved via `defaultmodels` + `AGY_LLM_GATEWAY_MODELS` rather than `geminimodels.Catalog`.
+GATEWAY_WIRE_MODELS = frozenset(f"gemini-helium-{e}" for e in ("low", "medium", "high", "xhigh"))
 COLS, ROWS = 110, 60  # tall enough that no probed screen scrolls its first rows away
 THOUGHTS = (
     "**Weighing the greeting**\n\nThe user said hello, so a short reply fits.",
@@ -100,7 +103,9 @@ def run_wire(binary: Path, models: list[str], max_workers: int = 6) -> dict[str,
         work.mkdir()
         try:
             path, body = capture_prompt.run_scenario_with_path(
-                binary, work, ["--model", model], "say hi", state_subdir=_state_subdir(state),
+                binary, work, ["--model", model], "say hi",
+                state_subdir=_state_subdir(state),
+                gateway_model=model if model in GATEWAY_WIRE_MODELS else None,
             )
         except RuntimeError as exc:
             reason = next((line for line in str(exc).splitlines() if line.startswith("error:")), str(exc).splitlines()[-1])
@@ -247,8 +252,18 @@ class Screen:
             self.col = min(COLS - 1, self.col + n())
         elif final == "D":
             self.col = max(0, self.col - n())
+        elif final == "E":
+            self.row, self.col = min(ROWS - 1, self.row + n()), 0
+        elif final == "F":
+            self.row, self.col = max(0, self.row - n()), 0
         elif final == "G":
             self.col = min(COLS, n()) - 1
+        elif final == "I":
+            for _ in range(n()):
+                self.col = min(COLS - 1, (self.col // 8 + 1) * 8)
+        elif final == "Z":
+            for _ in range(n()):
+                self.col = max(0, ((self.col - 1) // 8) * 8)
         elif final == "d":
             self.row = min(ROWS, n()) - 1
         elif final == "K":
@@ -623,7 +638,7 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
 
     settings = {
         "modelProvider": "",
-        "model": "gemini-4-hydrogen-high",
+        "model": "gemini-helium-high",
         "verbosity": "high",
         "showThinking": False,
         "showTips": False,
@@ -636,7 +651,7 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         AGY_LLM_GATEWAY_URL=f"http://127.0.0.1:{server.server_port}",
         AGY_LLM_GATEWAY_API_KEY="probe",
         AGY_LLM_GATEWAY_WIRE_PROTOCOL="genai",
-        AGY_LLM_GATEWAY_MODELS="gemini-4-hydrogen-high",
+        AGY_LLM_GATEWAY_MODELS="gemini-helium-high",
         AGY_CACHE_MAX_TOUCHES="12",
     )
     argv = [str(binary), f"--app_data_dir={_state_subdir(state)}", "--settings", json.dumps(settings)]
@@ -702,9 +717,27 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         osc_after = osc_count[0]
 
         # The binary supplies the 512K default with no wrapper or environment override.
+        sl_before_switch = len(sl_log.read_text().splitlines()) if sl_log.exists() else 0
         os.write(fd, b"/context\r")
         pump(2.0)
         context_dump = screen.dump()
+
+        # Cycle 512K -> 700K (Tab) -> 512K -> 375K -> 256K (Left x3), close with Esc,
+        # and send Turn 3 to verify the live 256K threshold reaches statusLine percentages.
+        os.write(fd, b"\t")
+        pump(0.8)
+        context_700_dump = screen.dump()
+        os.write(fd, b"\x1b[D\x1b[D")
+        pump(0.8)
+        context_375_dump = screen.dump()
+        os.write(fd, b"\x1b[D")
+        pump(0.8)
+        context_256_dump = screen.dump()
+        os.write(fd, b"\x1b")
+        pump(0.8)
+        sl_after_switch_start = len(sl_log.read_text().splitlines()) if sl_log.exists() else 0
+        os.write(fd, b"third\r")
+        pump(3.5)
     finally:
         for _ in range(2):
             try:
@@ -722,9 +755,12 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         shutil.rmtree(root, ignore_errors=True)
 
     failures: list[str] = []
-    main_reqs = [b for p, b in reqs if "streamGenerateContent" in p and len(json.dumps(b)) >= 12000]
+    main_pairs = [(p, b) for p, b in reqs if "streamGenerateContent" in p and len(json.dumps(b)) >= 12000]
+    main_reqs = [b for _, b in main_pairs]
     if not main_reqs or not all(b.get("sessionId") for b in main_reqs):
         failures.append(f"SessionId missing on gateway request(s) ({len(main_reqs)} reqs)")
+    if not main_pairs or not all("models/gemini-helium:" in p for p, _ in main_pairs):
+        failures.append(f"Helium wire path mismatch ({[p for p, _ in main_pairs]})")
     ka_vals = [j["cache_keepalive"] for j in sl_lines if j.get("cache_keepalive")]
     if not ka_vals:
         failures.append("StatusLineData.cache_keepalive missing")
@@ -733,20 +769,34 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
         ts, touches, left, st = v & 0x3FFFFFFFF, (v >> 34) & 0xFF, (v >> 42) & 0xFF, (v >> 50) & 0x3
         if not (st == 1 and left == 12 and touches == 0 and ts > 1_700_000_000):
             failures.append(f"unexpected cache_keepalive=(state={st}, left={left}, touches={touches}, ts={ts})")
-    windows = [j["context_window"] for j in sl_lines if j.get("context_window")]
-    if not any(w.get("context_window_size", 0) >= 1_000_000 for w in windows):
+    windows_before = [j["context_window"] for j in sl_lines[:sl_before_switch] if j.get("context_window")]
+    windows_after = [j["context_window"] for j in sl_lines[sl_after_switch_start:] if j.get("context_window")]
+    if not any(w.get("context_window_size", 0) >= 1_000_000 for w in windows_before):
         failures.append("StatusLineData context_window_size < 1M")
     # v1.5.30 keeps the raw capacity but bases both percentages on the active ceiling.
     if tuple(map(int, patch_agy.detect_binary_version(binary).split("."))) >= (1, 5, 30):
-        used = [w for w in windows if w.get("total_input_tokens", 0) > 0]
-        if not used or not all(
+        used_before = [w for w in windows_before if w.get("total_input_tokens", 0) > 0]
+        if not used_before or not all(
             abs(w.get("used_percentage", -1) - w["total_input_tokens"] * 100 / 512_000) < 1e-6
             and abs(w.get("remaining_percentage", -1) + w["used_percentage"] - 100) < 1e-6
-            for w in used
+            for w in used_before
         ):
             failures.append("status line percentages do not use the 512K auto-compact threshold")
+        used_after = [w for w in windows_after if w.get("total_input_tokens", 0) > 0]
+        if not used_after or not any(
+            abs(w.get("used_percentage", -1) - w["total_input_tokens"] * 100 / 256_000) < 1e-6
+            and abs(w.get("remaining_percentage", -1) + w["used_percentage"] - 100) < 1e-6
+            for w in used_after
+        ):
+            failures.append("status line percentages did not update to 256K after live /context switch")
     if "Auto-compact at 512" not in context_dump or "AGY_CLI_AUTO_COMPACT_OVERRIDE=512K" not in context_dump:
         failures.append("/context missing native Auto-compact 512K override row")
+    if "Auto-compact at 700" not in context_700_dump or "AGY_CLI_AUTO_COMPACT_OVERRIDE=700K" not in context_700_dump:
+        failures.append("/context Tab did not switch live to 700K")
+    if "Auto-compact at 375" not in context_375_dump or "AGY_CLI_AUTO_COMPACT_OVERRIDE=375K" not in context_375_dump:
+        failures.append("/context Left did not switch live to 375K")
+    if "Auto-compact at 256" not in context_256_dump or "AGY_CLI_AUTO_COMPACT_OVERRIDE=256K" not in context_256_dump:
+        failures.append("/context Left did not switch live to 256K")
     if "\x1b[?2031h" not in raw_text or osc_after <= osc_before or "bg=237" not in turn1_dump or "bg=254" not in light_dump:
         failures.append(f"DEC 2031 switch failed (2031h={'\x1b[?2031h' in raw_text}, osc={osc_before}->{osc_after}, dark237={'bg=237' in turn1_dump}, light254={'bg=254' in light_dump})")
     if "∴ Thought for" not in turn1_dump or "Checking probe" not in turn1_dump or "Hidden while folded." in turn1_dump or "25 tokens" in turn1_dump:
@@ -767,7 +817,7 @@ def run_live_probe(binary: Path) -> tuple[bool, str]:
 
     if failures:
         return False, "; ".join(failures)
-    return True, "SessionId, keepalive(state=1,left=12), 512K auto-compact, DEC 2031 (237->254 + light code), /thinking off|on orthogonal"
+    return True, "Helium wire, SessionId, keepalive(state=1,left=12), live 512K->700K->375K->256K switch, DEC 2031 (237->254 + light code), /thinking off|on orthogonal"
 
 
 def _rehearsal_result(report: list[tuple[str, str, str]]) -> int:

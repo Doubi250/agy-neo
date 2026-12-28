@@ -1,0 +1,25 @@
+{
+  "$comment": "The templates we change in agy v1.6.4, each with why and the sha256 of Google's original. Every file in system_prompts/ needs an entry; an empty file drops its section; templates not listed keep Google's text. --apply refuses a binary whose original no longer matches its digest. Rationale and measurements: references/system-prompt.md.",
+  "templates": {
+    "artifacts.tmpl": {
+      "reason": "Web-UI artifact formatting; pushes reports into files instead of chat.",
+      "stock_sha256": "930a2147905f3f432099d6f1065504ec2c567ed76c994931eb96a609c97ecbd9"
+    },
+    "communication_style.tmpl": {
+      "reason": "Drops 'Be concise' truncation bias and redundant clarification rule; keeps GitHub-flavored markdown, links, and hub branches.",
+      "stock_sha256": "be5005a51f38e9a0c25ba1ce49eb09ce5f717dbd3ad0d81ae97a7b4337e66383"
+    },
+    "guidelines.tmpl": {
+      "reason": "Drops the section: the sandbox-bypass and CAPTCHA lectures, and with them the whole list, since v1.5.7's generic-system-prompt experiment (on by default) already drops comment preservation.",
+      "stock_sha256": "79877662ba7ba50f5761e7cf0b6f1ed420044d37ca0966621119c55e1a8be6e7"
+    },
+    "skills.tmpl": {
+      "reason": "Drops the two stock guides (agy-customizations, antigravity-guide) and compacts the wording; keeps conversations, run-workflow (paired with run_workflow), and the swarm skills (paired with swarm); omits the section when no other skill exists.",
+      "stock_sha256": "1af287308b28acf33b8acb08580610618989c477fd06487eeb7c69e959dfedd0"
+    },
+    "slash_commands.tmpl": {
+      "reason": "Asks the model to promote slash commands it cannot run.",
+      "stock_sha256": "8b58388d0643bdda093cb60bf6f58873634e58bcd9c2ea11d2629485b546fa5c"
+    }
+  }
+}
