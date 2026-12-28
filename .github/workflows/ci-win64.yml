@@ -55,6 +55,17 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 8
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check ordinary UI metadata fixtures only
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_ui_layout.py" -v
+          if ($LASTEXITCODE -ne 0) { throw 'Visual layout fixture failed' }
       - name: Validate original pinned build and informational commands
         shell: pwsh
         run: |
@@ -83,4 +94,32 @@ jobs:
           $helpText = (& $exe --help 2>&1 | Out-String)
           if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '(?im)\b(usage|commands|options|flags)\b') { throw 'Stock help command failed.' }
           Write-Output 'Official stock 1.6.4 build 4620199824064512: SHA-512 and native --version / --help passed. No fork release validation.'
+          $inspector = Join-Path $env:GITHUB_WORKSPACE 'inspect_windows_ui_layout.py'
+          python -B $inspector $exe
+          if ($LASTEXITCODE -ne 0) { throw 'Ordinary visual layout contract changed' }
+          if ((Get-FileHash $exe -Algorithm SHA512).Hash -ne $digest) { throw 'Original input changed' }
 
+
+  upstream-display:
+    name: Exact upstream display regressions against 1.6.0 baseline
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install zsh for isolated fixture fragments
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends zsh
+          fi
+      - name: Verify syntax and pinned-baseline differential
+        run: |
+          git show 2f5ffa2f897bf9057f3f56b5f26abe0b592eecbe:statusline.sh > "$RUNNER_TEMP/statusline-baseline.sh"
+          zsh -n statusline.sh
+          AGY_STATUSLINE_BASELINE_SOURCE="$RUNNER_TEMP/statusline-baseline.sh" python -B -m unittest discover -s tests -p "test_statusline_upstream_ui.py" -v

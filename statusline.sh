@@ -140,6 +140,7 @@ fi
 if (( IS_ORCH )); then
   local _DEF_PLANNER="orchestrator" _DEF_EXECUTOR="orchestrator"
   case "$MODEL_PROBE" in
+    *helium*)   _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-helium-high" ;;
     *hydrogen*) _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-hydrogen-high" ;;
     *neon*)     _DEF_PLANNER="gemini-4-neon-high";   _DEF_EXECUTOR="gemini-4-neon-high" ;;
     *carbon*)   _DEF_PLANNER="gemini-4-carbon-high"; _DEF_EXECUTOR="gemini-4-carbon-high" ;;
@@ -606,6 +607,7 @@ _agy_format_model_label() {
   case "$m_probe" in
     *neon*)                     m_abbr="Ne" ;;
     *carbon*)                   m_abbr="C" ;;
+    *helium*)                   m_abbr="He" ;;
     *hydrogen*)                 m_abbr="H" ;;
     *6?3*astra*)                m_abbr="6.3-astra" ;;
     *orchestrat*|*coordinator*) m_abbr="Orch" ;;
@@ -772,6 +774,7 @@ integer REAL_IN=$(( CUR_IN + CACHE_READ ))
 float USED_PCT=0
 if (( REAL_IN > 0 && EFF_WIN > 0 )); then
   USED_PCT=$(( REAL_IN * 100.0 / EFF_WIN ))
+  (( RAW_USED_PCT >= 100 && USED_PCT < RAW_USED_PCT )) && USED_PCT=$RAW_USED_PCT
 else
   USED_PCT=$RAW_USED_PCT
 fi
