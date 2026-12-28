@@ -1,0 +1,38 @@
+name: Stock Windows x64 1.6.4 smoke (isolated)
+on:
+  push:
+    branches: ['validation/win64-stock-164-20261228']
+permissions: {}
+jobs:
+  stock:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Verify pinned original and exercise informational CLI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m = Invoke-RestMethod -Uri 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json' -TimeoutSec 30
+          $version = '1.6.4'
+          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe'
+          $digest = '23a63ac81eac53b55b62f41638b684a38c80a961a875999e71a14279e6e338582264a270c1fa09871006522839c3af8dd1e22a980f14e6e6728c90fced14bb2c'
+          if ($m.version -ne $version -or $m.url -cne $url -or $m.sha512 -ne $digest) {
+            throw 'Upstream changed; refusing to run.'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP 'stock-agy-smoke'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $exe = Join-Path $dir 'cli.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe -TimeoutSec 180
+          if ((Get-FileHash $exe -Algorithm SHA512).Hash -ne $digest) { throw 'SHA-512 mismatch.' }
+          if ((Get-Item $exe).Length -ne 335365632) { throw 'Size mismatch.' }
+          Set-Location $dir
+          $env:HOME = Join-Path $dir 'home'
+          $env:USERPROFILE = $env:HOME
+          $env:APPDATA = Join-Path $dir 'roaming'
+          $env:LOCALAPPDATA = Join-Path $dir 'local'
+          New-Item -ItemType Directory -Path $env:HOME,$env:APPDATA,$env:LOCALAPPDATA | Out-Null
+          $out = (& $exe --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '\b1\.6\.4\b') { throw 'Stock version command failed.' }
+          $helpText = (& $exe --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '(?im)\b(usage|commands|options|flags)\b') { throw 'Stock help command failed.' }
+          Write-Output 'Verified official 1.6.4 Windows x64 build 4620199824064512; exact SHA-512; native --version and --help returned successfully.'
