@@ -1,8 +1,7 @@
-name: Verify Windows PE Patches
-
+name: Verify safe upstream review and stock Windows CLI
 on:
   push:
-    branches: [main]
+    branches: [main, 'review/production-safe-upstream-20261228']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -13,76 +12,75 @@ permissions:
   contents: read
 
 jobs:
-  verify-win64:
-    runs-on: windows-latest
+  metadata-review:
+    name: Upstream review gate (Windows, no patch execution)
+    runs-on: windows-2022
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Install optional P3 semantic disassembler (iced-x86)
+      - name: Verify isolated review and production CLI entry point
         shell: pwsh
         run: |
-          python -m pip install --quiet --only-binary=:all: iced-x86
-
-      - name: Compile-check Windows Python modules
+          $ErrorActionPreference = 'Stop'
+          python -B -X utf8 sync_upstream.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Review regression failed' }
+          python -B -X utf8 -m unittest discover -s tests -p "test_sync_production_gate.py" -v
+          if ($LASTEXITCODE -ne 0) { throw 'Production entry-point regression failed' }
+      - name: Exercise actual read-only review without changing tracked data
         shell: pwsh
         run: |
-          python -X utf8 -m compileall -q agy_patch_win consult_gemini hooks patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py consult_gemini_mcp.py auto_heal_claude.py
+          $ErrorActionPreference = 'Stop'
+          $before = (Get-FileHash upstream_state.json -Algorithm SHA256).Hash
+          $report = Join-Path $env:RUNNER_TEMP 'metadata-review-ci.md'
+          $json = Join-Path $env:RUNNER_TEMP 'metadata-review-ci.json'
+          python -B -X utf8 sync_upstream.py --skip-binary --json --report $report > $json
+          $rc = $LASTEXITCODE
+          if ($rc -notin @(0,2)) { throw "Unexpected review result $rc" }
+          $observed = Get-Content $json -Raw | ConvertFrom-Json
+          if ($observed.error) { throw "Read-only review failed: $($observed.error)" }
+          if (($rc -eq 2) -ne [bool]$observed.needs_human) { throw 'Inconsistent review result' }
+          if (@($observed.upstream.applied_files).Count -ne 0) { throw 'Unexpected repository write' }
+          if ($observed.binary.status -ne 'not_supported_in_metadata_review') { throw 'Unexpected binary operation' }
+          if ((Get-FileHash upstream_state.json -Algorithm SHA256).Hash -ne $before) { throw 'Sync state changed' }
+          if (git status --porcelain --untracked-files=no) { throw 'Tracked worktree changed' }
+          Get-Content $report -Raw | Add-Content $env:GITHUB_STEP_SUMMARY
 
-      - name: Run non-binary hook, sync, and consult_gemini IPC checks
+  stock-startup:
+    name: Official stock Windows x64 startup only (not a fork release gate)
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - name: Validate original pinned build and informational commands
         shell: pwsh
         run: |
-          python -X utf8 probe_agy_win.py --guards-only
-          python -X utf8 sync_upstream.py --self-test
-          python -X utf8 auto_heal_claude.py --self-test
-          python -X utf8 -c @'
-          import json, subprocess, sys
-          msgs = [
-              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
-              {"jsonrpc": "2.0", "id": 2, "method": "ping"},
-              {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
-          ]
-          proc = subprocess.run(
-              [sys.executable, "-X", "utf8", "consult_gemini_mcp.py"],
-              input="".join(json.dumps(m) + "\n" for m in msgs),
-              text=True,
-              capture_output=True,
-              timeout=20,
-              check=True,
-          )
-          out = [json.loads(l) for l in proc.stdout.strip().splitlines() if l.strip()]
-          assert len(out) == 3 and out[2]["result"]["tools"][0]["name"] == "consult_gemini"
-          print("[OK] consult_gemini MCP stdio smoke test passed")
-          '@
-
-      - name: Check official Windows x64 manifest vs upstream_first policy
-        id: manifest
-        shell: pwsh
-        run: |
-          $info = python -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
-          $ver = $info.latest_version
-          $state = Get-Content upstream_state.json -Raw | ConvertFrom-Json
-          $syncMode = if ($state.sync_mode) { $state.sync_mode } else { "upstream_first" }
-          $hasTemplates = Test-Path "templates\v$ver"
-          $shouldProbe = ($hasTemplates -or $syncMode -ne "upstream_first")
-          "latest_version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "sync_mode=$syncMode" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          "should_probe=$($shouldProbe.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          if (-not $shouldProbe) {
-            Write-Host "::notice::Official agy v$ver is ahead of upstream-synced templates; waiting for appautomaton/agy-neo update (sync_mode=$syncMode). Skipping ahead-of-upstream binary probe."
+          $ErrorActionPreference = 'Stop'
+          $m = Invoke-RestMethod -Uri 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json' -TimeoutSec 30
+          $version = '1.6.4'
+          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe'
+          $digest = '23a63ac81eac53b55b62f41638b684a38c80a961a875999e71a14279e6e338582264a270c1fa09871006522839c3af8dd1e22a980f14e6e6728c90fced14bb2c'
+          if ($m.version -ne $version -or $m.url -cne $url -or $m.sha512 -ne $digest) {
+            throw 'Official version changed; review the pin before testing.'
           }
+          $dir = Join-Path $env:RUNNER_TEMP 'stock-agy-smoke'
+          New-Item -ItemType Directory -Path $dir | Out-Null
+          $exe = Join-Path $dir 'cli.exe'
+          Invoke-WebRequest -Uri $url -OutFile $exe -TimeoutSec 180
+          if ((Get-FileHash $exe -Algorithm SHA512).Hash -ne $digest) { throw 'SHA-512 mismatch.' }
+          if ((Get-Item $exe).Length -ne 335365632) { throw 'Size mismatch.' }
+          Set-Location $dir
+          $env:HOME = Join-Path $dir 'home'
+          $env:USERPROFILE = $env:HOME
+          $env:APPDATA = Join-Path $dir 'roaming'
+          $env:LOCALAPPDATA = Join-Path $dir 'local'
+          New-Item -ItemType Directory -Path $env:HOME,$env:APPDATA,$env:LOCALAPPDATA | Out-Null
+          $out = (& $exe --version 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $out -notmatch '\b1\.6\.4\b') { throw 'Stock version command failed.' }
+          $helpText = (& $exe --help 2>&1 | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '(?im)\b(usage|commands|options|flags)\b') { throw 'Stock help command failed.' }
+          Write-Output 'Official stock 1.6.4 build 4620199824064512: SHA-512 and native --version / --help passed. No fork release validation.'
 
-      - name: Download & verify latest official Windows x64 antigravity-cli.exe
-        if: steps.manifest.outputs.should_probe == 'true'
-        shell: pwsh
-        run: |
-          python -X utf8 check_agy_update_win.py --download "$env:RUNNER_TEMP\antigravity-cli.exe"
-
-      - name: Probe all PE32+ x86-64 patches & runtime checks
-        if: steps.manifest.outputs.should_probe == 'true'
-        shell: pwsh
-        run: |
-          python -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place --wire
