@@ -1,0 +1,62 @@
+name: Isolated upstream display and stock Windows layout acceptance
+on:
+  push:
+    branches: ['validation/upstream-164-ui-display-20261228']
+
+permissions:
+  contents: read
+
+jobs:
+  display-fragments:
+    name: Exact upstream display-only zsh fragments
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install shell for isolated display fixtures
+        run: |
+          if ! command -v zsh >/dev/null; then
+            sudo apt-get update -q
+            sudo apt-get install -y --no-install-recommends zsh
+          fi
+      - name: Syntax and synthetic fragment checks only
+        run: |
+          zsh -n statusline.sh
+          python -B -m unittest discover -s tests -p "test_statusline_upstream_ui.py" -v
+
+  windows-stock-layout:
+    name: Official Windows x64 visual layout metadata only
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Offline ordinary visual metadata regression
+        shell: pwsh
+        run: |
+          python -B -m unittest discover -s tests -p "test_windows_ui_layout.py" -v
+          if ($LASTEXITCODE -ne 0) { throw 'Visual metadata regression failed' }
+      - name: Read layout of exact original official build (no executable run or patch)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m = Invoke-RestMethod -Uri 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json' -TimeoutSec 30
+          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe'
+          $digest = '23a63ac81eac53b55b62f41638b684a38c80a961a875999e71a14279e6e338582264a270c1fa09871006522839c3af8dd1e22a980f14e6e6728c90fced14bb2c'
+          if ($m.version -ne '1.6.4' -or $m.url -cne $url -or $m.sha512 -ne $digest) { throw 'Official build changed, re-review required.' }
+          $binary = Join-Path $env:RUNNER_TEMP 'stock-164.exe'
+          Invoke-WebRequest -Uri $url -OutFile $binary -TimeoutSec 180
+          if ((Get-FileHash $binary -Algorithm SHA512).Hash -ne $digest) { throw 'Initial hash mismatch' }
+          python -B inspect_windows_ui_layout.py $binary
+          if ($LASTEXITCODE -ne 0) { throw 'Ordinary visual layout contract mismatch' }
+          if ((Get-FileHash $binary -Algorithm SHA512).Hash -ne $digest) { throw 'Original input changed' }
+          Write-Output 'Original input hash unchanged; no native binary execution or patch validation.'
