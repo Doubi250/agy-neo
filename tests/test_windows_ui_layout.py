@@ -11,11 +11,12 @@ import inspect_windows_ui_layout as layout
 class Reader:
     def __init__(self, rows=None):
         self.rows = rows or {
-            "*types.SchemeColors": (400, {f"color{i}": i for i in range(23)}),
+            "*types.SchemeColors": (400, {**{f"color{i}": i for i in range(16)},
+                **{name: 0 for name in ("Accent", "UserFg", "Border", "AgentFg", "Fg", "ToolFg", "MutedFg")}}),
             "*render.Styles": (25000, {
-                **{f"style{i}": i for i in range(106)},
-                "Selection": 0, "VimVisualSelection": 1}),
-            "*lipgloss.Style": (648, {"fixture": 0}),
+                **{f"style{i}": i for i in range(104)},
+                "Selection": 0, "VimVisualSelection": 1, "ToolArgs": 2, "UserMsg": 3}),
+            "*lipgloss.Style": (648, {"props": 0, "attrs": 1, "width": 2}),
         }
 
     def parse_pe(self, raw):
@@ -67,4 +68,3 @@ class LayoutTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

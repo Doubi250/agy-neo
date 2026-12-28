@@ -32,9 +32,9 @@ def describe_layout(reader, raw):
     pe = reader.parse_pe(raw)
     out = {}
     for name, count, required, expected_size in (
-        ("*types.SchemeColors", 23, (), None),
-        ("*render.Styles", 108, ("Selection", "VimVisualSelection"), None),
-        ("*lipgloss.Style", None, (), 648),
+        ("*types.SchemeColors", 23, ("Accent", "UserFg", "Border", "AgentFg", "Fg", "ToolFg", "MutedFg"), None),
+        ("*render.Styles", 108, ("ToolArgs", "Selection", "VimVisualSelection", "UserMsg"), None),
+        ("*lipgloss.Style", None, ("props", "attrs", "width"), 648),
     ):
         size, fields = reader.go_struct_field_offsets(raw, pe, name)
         # Report shape and field availability only. No addresses, offsets,
@@ -84,4 +84,3 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

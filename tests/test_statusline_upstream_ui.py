@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -90,6 +91,42 @@ class DisplayChangeTest(unittest.TestCase):
 
     def test_unknown_window_uses_reported_value(self):
         self.assertEqual(self.percentage(500, 100, 0, 42), 42)
+
+    @unittest.skipUnless(os.environ.get("AGY_STATUSLINE_BASELINE_SOURCE"), "requires pinned old source for differential")
+    def test_existing_model_labels_differential(self):
+        old_model, _, _ = extract(Path(os.environ["AGY_STATUSLINE_BASELINE_SOURCE"]))
+        cases = [
+            ("gemini-4-neon-high", "Gemini Neon", "high"),
+            ("gemini-4-carbon-medium", "Gemini Carbon", "medium"),
+            ("gemini-4-hydrogen-low", "Gemini Hydrogen", "low"),
+            ("orchestrator", "Orchestrator", ""),
+            ("fixture-unknown", "Fixture Unknown", "high"),
+        ]
+        for values in cases:
+            tail = '\n_MODEL_FMT=""\n_agy_format_model_label ' + " ".join(shlex.quote(v) for v in values) + '\nprint -r -- "$_MODEL_FMT"'
+            with self.subTest(values=values):
+                self.assertEqual(self.run_fragment(old_model + tail), self.run_fragment(self.model + tail))
+
+    @unittest.skipUnless(os.environ.get("AGY_STATUSLINE_BASELINE_SOURCE"), "requires pinned old source for differential")
+    def test_existing_orchestrator_labels_differential(self):
+        _, old_orch, _ = extract(Path(os.environ["AGY_STATUSLINE_BASELINE_SOURCE"]))
+        for value in ("gemini-4-neon-high", "gemini-4-carbon-high", "gemini-4-hydrogen-high", "fixture-unknown"):
+            pre = "integer IS_ORCH=1\nMODEL_PROBE=" + shlex.quote(value) + '\nORCH_PLANNER=""\nORCH_EXECUTOR=""\n'
+            tail = '\nprint -r -- "$ORCH_PLANNER|$ORCH_EXECUTOR"'
+            with self.subTest(value=value):
+                self.assertEqual(self.run_fragment(pre + old_orch + tail), self.run_fragment(pre + self.orch + tail))
+
+    @unittest.skipUnless(os.environ.get("AGY_STATUSLINE_BASELINE_SOURCE"), "requires pinned old source for differential")
+    def test_ordinary_context_display_differential(self):
+        _, _, old_percent = extract(Path(os.environ["AGY_STATUSLINE_BASELINE_SOURCE"]))
+        for cur, cache, window, raw in (
+            (0,0,1000,0), (200,0,1000,21), (400,200,1000,61),
+            (900,0,1000,90), (1000,100,1000,100), (500,100,0,42),
+        ):
+            pre = f"integer CUR_IN={cur} CACHE_READ={cache} EFF_WIN={window}\nfloat RAW_USED_PCT={raw}\n"
+            tail = '\nprintf "%.2f\\n" "$USED_PCT"'
+            with self.subTest(values=(cur, cache, window, raw)):
+                self.assertEqual(self.run_fragment(pre + old_percent + tail), self.run_fragment(pre + self.percent + tail))
 
 
 if __name__ == "__main__":
