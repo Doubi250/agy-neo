@@ -1,13 +1,14 @@
 # agy-neo (Windows x86-64)
 
-Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/agy-neo) (forked from [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo)) for Google Antigravity CLI (`antigravity-cli.exe`), covering all 22 upstream functional and TUI patch groups plus 2 optional Windows groups (`keepalive-interval`, `prompt-pins`), paired with `agy-powerline` (`$cache`) and Scoop `local/agy-neo`.
+Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/agy-neo) (forked from [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo)) for Google Antigravity CLI (`antigravity-cli.exe`), covering all 22 upstream functional and TUI patch groups plus 3 Windows groups (`keepalive-interval`, `prompt-pins`, `tui-brand`), paired with `agy-powerline` (`$cache`) and Scoop `local/agy-neo`.
 
-## Scope (177 sites across 24 groups on v1.5.32)
+## Scope (186 sites across 25 groups on v1.6.4)
 
 | Group | What it does |
 | --- | --- |
-| `context-window` | Removes 256K / 64K auto-compact clamps and switches default `"1000K"` -> `"512K"` (still respects `AGY_CLI_AUTO_COMPACT_OVERRIDE`) |
-| `auto-update` | Disables background self-update while keeping explicit `agy update` functional |
+| `context-window` | Removes 256K / 64K auto-compact clamps and switches default `"1000K"` -> `"512K"` with `256K`/`375K`/`512K`/`700K` presets in `halloween.renderLogoWith` (respects `AGY_CLI_AUTO_COMPACT_OVERRIDE`) |
+| `context-window-ui` | Adds interactive `/model` (`Tab`/`Shift+Tab`) and `/context` (`Tab`/`←`/`→`) auto-compact threshold selector (`256K`/`375K`/`512K`/`700K`), synced with `ServerBackend.ContextWindow` |
+| `auto-update` | Disables background self-update via `env.IsOnOrDefault` (`AGY_CLI_DISABLE_AUTO_UPDATE`) while keeping explicit `agy update` functional |
 | `auto-resume` | Prevents auto-resuming sibling sessions (`InterruptedConversationIDs -> nil`) |
 | `tool-monitors` | Disables `agent_monitoring.isMonitorEnabled` (`false`) |
 | `palette-typography` | Removes high-saturation blues in `terminal`, uses reverse-video selection, faint `>` / ToolArgs / CoT headers, colorless bold tool names, warm `code`, full-width adaptive user bar, and 1-line `StickyPrompt` |
@@ -22,16 +23,16 @@ Windows x86-64 support inside [`Doubi250/agy-neo`](https://github.com/Doubi250/a
 | `cot-rendering` | Styles CoT headers with `∴ Thought...`, removes 2-space body indent, applies Faint+Italic, and collapses `\n\n\n` -> `\n\n` |
 | `live-thinking` | Streams live thoughts with `∴ ` prefix and keeps in-flight thoughts visible while running |
 | `thought-block` | Separates `/thinking` from `/verbosity`: single-line collapsed `∴ Thought for Ns (<first line>)` or full expanded CoT block |
-| `work-efficiently` | Disables bloated work-efficiently system prompt section & periodic reminder |
+| `work-efficiently` | Disables bloated work-efficiently system prompt section and verifies upstream's retired empty `work_efficiently_reminder` hook |
 | `subagent-models` | Exposes full planner model catalog in `/models` & subagent picker |
 | `statusline-refresh` | Adds a 15s idle ticker in `userInputLoop` for live countdown telemetry |
-| `cache-keepalive` | Preserves gateway `SessionId`, routes gateway requests through `keepAlives`, guards nil `FeatureProvider` (`split-claude-system-prompt`), skips subagents/placeholder models, NOPs `trimLastBlock` cave, honors `AGY_CACHE_MAX_TOUCHES`, and exports 52-bit telemetry to `StatusLineData.CacheKeepalive` |
-| `keepalive-interval` | *(Windows extra)* Tightens `scheduleNextPingLocked` idle touch interval from 270s (4m30s) to 210s (3m30s) |
+| `cache-keepalive` | Preserves gateway `SessionId`, routes gateway requests through `KeepAliveSession`, guards nil `FeatureProvider` (`claude-keepalive-stop-on-close` + `split-claude-system-prompt`), skips subagents/placeholder models, installs `trimLastBlock` cave, honors `AGY_CACHE_MAX_TOUCHES`, and exports 52-bit pointer-keyed telemetry to `StatusLineData.CacheKeepalive` |
+| `keepalive-interval` | *(Windows extra)* Tightens `KeepAliveSession.scheduleNextPingLocked` idle touch interval from 270s (4m30s) to 210s (3m30s) |
 | `prompt-pins` | *(Windows extra)* Enables `freeze-customization-prompt` in `customizations.(*PromptPins).lookupOrPin` (1h idle / 4h max) |
-| `tui-brand` | Changes the TUI top banner & UI title from `"Antigravity CLI"` to `"Antigravity Neo"` as an immediate visual indicator that patches are loaded |
-| `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.5.32`) |
+| `tui-brand` | *(Windows extra)* Changes the TUI top banner & UI title from `"Antigravity CLI"` to `"Antigravity Neo"` as an immediate visual indicator that patches are loaded |
+| `prompt` | Replaces Google system prompt templates with concise SHA-256-verified overrides (`v1.5.21`–`v1.6.4`) |
 
-> **Note**: All 22 upstream binary patch groups plus 2 Windows extras (`keepalive-interval`, `prompt-pins`) are active by default (`excluded_groups = []`). Pass `--exclude <group>` (repeatable/comma-separated) or set `AGY_NEO_EXCLUDE_GROUPS` to opt out of specific groups and their dependents. Upstream shell helpers (`statusline.sh`, `title.sh`) are omitted because live telemetry (`↻N XmYYs` / `↻N cool` / `✗cache`) is rendered directly by `agy-powerline` via `$cache`.
+> **Note**: All 22 upstream binary patch groups plus 3 Windows extras (`keepalive-interval`, `prompt-pins`, `tui-brand`) are active by default (`excluded_groups = []`). Pass `--exclude <group>` (repeatable/comma-separated) or set `AGY_NEO_EXCLUDE_GROUPS` to opt out of specific groups and their dependents. On Windows, live telemetry (`↻N XmYYs` / `↻N cool` / `✗cache`) is rendered directly by `agy-powerline` via `$cache`, while upstream `statusline.sh` / `hub-wrapper.sh` continue to be regression-tested on Ubuntu CI.
 
 ## Usage
 
@@ -43,38 +44,43 @@ python -X utf8 patch_agy.py --status -v --binary D:\ProgramData\Scoop\apps\agy-n
 python -X utf8 patch_agy.py --apply --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe
 
 # Verify without touching live installation (add --wire for zero-quota 127.0.0.1 GenerateContent behavioral check, or --wire-only on a patched exe)
-python -X utf8 probe_agy_win.py --wire --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe.v1.5.32.orig
+python -X utf8 probe_agy_win.py --wire --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe.v1.6.4.orig
 
 # Check upstream Windows release manifest
 python -X utf8 check_agy_update_win.py
 
-# Check upstream appautomaton/agy-neo & deterministic Windows auto-adaptation (zero-AI)
+# Check upstream appautomaton/agy-neo & deterministic Windows compatibility (zero-AI, read-only without --apply)
 python -X utf8 sync_upstream.py --binary D:\ProgramData\Scoop\apps\agy-neo\current\antigravity-cli.exe
+
+# Standalone strict read-only upstream metadata review
+python -X utf8 upstream_review.py --skip-binary
 ```
 
-## Upstream Tracking & Zero-AI Auto-Adaptation
+## Upstream Tracking & Hardened Merge-Check Pipeline
 
-[`sync_upstream.py`](./sync_upstream.py), [`upstream_state.json`](./upstream_state.json), and [`AGENTS.md`](./AGENTS.md) track [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo) (`main`) using **`sync_mode: "upstream_first"`**:
+[`sync_upstream.py`](./sync_upstream.py), [`upstream_review.py`](./upstream_review.py), [`inspect_windows_ui_layout.py`](./inspect_windows_ui_layout.py), [`upstream_state.json`](./upstream_state.json), and [`AGENTS.md`](./AGENTS.md) track [`appautomaton/agy-neo`](https://github.com/appautomaton/agy-neo) (`main`) using **`sync_mode: "upstream_first"`**:
 
 - **Wait-for-upstream policy (`upstream_first`)**:
-  - When Google ships a newer `antigravity-cli` release before `appautomaton/agy-neo` supports it, both automated workflows and agents **wait for upstream to update first** and merge `upstream/main` rather than rushing ahead. Pass `--allow-ahead-of-upstream` to `sync_upstream.py` only if you intentionally want to adapt ahead of upstream.
-- **Auto-adapted without AI (`--apply`)**:
-  - **Shared cross-platform configs, upstream-synced prompt overrides, shared constants & symbol aliases**: `agy_patch_win/` imports symbols, `any_of` symbol aliases (`inherit_upstream_symbol_aliases`), spinner frames, verbs, palette colors, marks, and format strings directly from `agy_patch/`, and `sync_upstream.py` uses AST diffing (`auto_inherited`) so upstream tweaks to shared constants, comments, or docstrings merge cleanly without AI intervention.
-  - **ARM64-only resolver edits verified by `--wire` trial (`--accept-win64-trial`)**: when upstream edits only existing resolver files (`agy_patch/*.py` excluding `ops.py`) without changing `GroupSpec` sets or normalized `site_shapes.json` keys, `sync-upstream.yml` merges `upstream/main` on a trial branch and auto-merges iff `probe_agy_win.py --wire` passes all active sites on Windows x64.
-  - **Tracked `agy` releases**: separates patch groups into **`core` (9)** and **`cosmetic` (15)** tiers (`patch_agy.py --apply --allow-degraded` skips broken cosmetic TUI groups & dependents without blocking functional fixes), resolves Go struct field offsets directly from RTTI (`pe.go_struct_field_offsets` on `*render.Styles`, `*types.SchemeColors`, `*lipgloss.Style`), falls back `AutoCompactOverrideSpec` from `.text` tail padding to dead `halloween.paint`, and uses [`agy_patch_win/disasm.py`](./agy_patch_win/disasm.py) (`iced-x86` semantic decoding for `statusline_refresh.py`, `cortex.py`, `keepalive.py`, `tui_styles.py`, `x64.py` with automatic pure-stdlib fallback when `iced-x86` is absent).
+  - When Google ships a newer `antigravity-cli` release before `appautomaton/agy-neo` supports it, automated workflows **wait for upstream to update first** while CI falls back to verifying `upstream_state.json`'s pinned `latest_verified_win64` binary so binary patch validation is never silently skipped.
+- **Hardened zero-AI classification & verification (`sync_upstream.py`)**:
+  - Validates `upstream_state.json` schema/SHAs upfront, rejects path traversal / control characters / unknown git statuses, unconditionally escalates deleted `direct_sync` files and sensitive renames to `manual_review`, fails closed on empty or API-capped (300+) GitHub compare responses, and refuses partial writes when any blocking change is present.
+  - **Shared cross-platform configs, upstream-synced prompt overrides, shared constants & symbol aliases**: `agy_patch_win/` imports symbols, `any_of` symbol aliases (`inherit_upstream_symbol_aliases`), context-window presets/bars, spinner frames, verbs, palette colors, marks, and format strings directly from `agy_patch/`, and `sync_upstream.py` uses AST diffing (`auto_inherited`) so upstream tweaks to shared constants, comments, or docstrings merge cleanly without manual porting.
+  - **ARM64-only resolver edits verified by `--wire` trial (`--accept-win64-trial`)**: when upstream edits only existing resolver files (`agy_patch/*.py` excluding `ops.py`) without changing `GroupSpec` sets or normalized `site_shapes.json` keys, `sync-upstream.yml` opens a PR from `auto/sync-upstream` iff `probe_agy_win.py --wire` and all unit gates pass on Windows x64.
+  - **Tiered degradation & shared caves**: separates patch groups into **`core` (9)** and **`cosmetic` (16)** tiers (`patch_agy.py --apply --allow-degraded` skips broken cosmetic TUI groups & dependents without blocking functional fixes), resolves Go struct field offsets directly from RTTI (`pe.go_struct_field_offsets`), allocates `context-window` + `context-window-ui` leaves in dead `halloween.renderLogoWith`, and uses [`agy_patch_win/disasm.py`](./agy_patch_win/disasm.py) (`iced-x86` semantic decoding with automatic pure-stdlib fallback).
 - **Flagged for manual / AI x64 porting (exit code `2`)**:
-  - Structural/logic AST changes inside `agy_patch/{cortex,keepalive,pending,caves,thoughts,tui_styles,registry,symbols,ops}.py`, newly added patch groups, `skills/` / `hooks/` / `consult_gemini` updates, or official binaries whose stock prompt SHA-256 or x64 instruction shapes broke resolver checks (when a group fails to resolve, `sync_upstream.py` automatically attaches bounded `iced-x86` semantic disassembly annotated with Go `CALL` symbols and `.rdata` string previews — falling back to Intel `objdump` or hex previews — into the Markdown report & `upstream-sync` Issue).
-- **Scoop release gate (`latest_verified_win64` in [`upstream_state.json`](./upstream_state.json)) & manual repair helper ([`auto_heal_claude.py`](./auto_heal_claude.py))**:
+  - Structural/logic AST changes inside `agy_patch/{cortex,ctx_ui,keepalive,pending,caves,thoughts,tui_styles,registry,symbols,ops}.py`, newly added or removed patch groups, `skills/` / `hooks/` / `consult_gemini` updates, or official binaries whose stock prompt SHA-256 or x64 instruction shapes broke resolver checks (with bounded `iced-x86` semantic disassembly attached to the report & `upstream-sync` Issue).
+- **Scoop release gate (`latest_verified_win64` in [`upstream_state.json`](./upstream_state.json)) & retired `auto_heal_claude.py`**:
   - `upstream_state.json` records `latest_verified_win64` (`version`, `build`, `url`, `sha512`) only after `upstream_first` and `probe_agy_win.py --wire` succeed; `Doubi250/scoop-local` gates `checkver`/`autoupdate` on this field so unadapted upstream releases are never pushed prematurely.
-  - `auto_heal_claude.py` remains available for manual, opt-in invocation in an isolated Git worktree (it is no longer auto-triggered during Scoop `post_install`).
-- **Automation (zero-AI)** (`.github/workflows/sync-upstream.yml`, `.github/workflows/ci-win64.yml`):
-  - `sync-upstream.yml` runs every 12h on `windows-latest`, auto-merges clean `upstream/main` or `--wire`-verified ARM64-only updates into `main`, and opens/updates an `upstream-sync` Issue with `iced-x86` failure diagnostics whenever manual or external-agent x64 porting is needed.
-  - `ci-win64.yml` runs on `push` to `main`, `pull_request` to `main`, `workflow_dispatch`, and every 12h against Google's official `windows_amd64.json` release (`--wire`).
+  - Legacy `auto_heal_claude.py` is retired and always exits `2` without modifying files.
+- **CI & Automation** (`.github/workflows/ci-win64.yml`, `.github/workflows/sync-upstream.yml`):
+  - `ci-win64.yml` runs on `push`/`pull_request` to `main`, `workflow_dispatch`, and every 12h with two jobs:
+    1. `verify-win64` (`windows-latest`): `iced-x86`, `compileall`, `probe_agy_win.py --guards-only`, `sync_upstream.py --self-test`, `upstream_review.py --self-test`, Windows unit gates (`test_sync_production_gate`, `test_windows_ui_layout`, `test_inspect_styles`), `consult_gemini_mcp.py` stdio smoke test, stock Go UI layout contract (`inspect_windows_ui_layout.py`), full `probe_agy_win.py --in-place --wire` + SHA-512 revert verification, and read-only `sync_upstream.py --skip-binary` check.
+    2. `upstream-regression` (`ubuntu-22.04`): `zsh -n` syntax check on `statusline.sh` & `hub-wrapper.sh`, pinned-baseline `test_statusline_upstream_ui.py`, `test_upgrade.py`, and `test_maintenance.py`.
+  - `sync-upstream.yml` runs every 12h on `windows-latest`, verifies clean/trial upstream merges on `auto/sync-upstream` and opens/updates a PR gated by CI (never bypassing PR checks with direct push to `main`), or opens/updates an `upstream-sync` Issue with deduplicated `@owner` notification when manual x64 porting is required.
 
 ## Harness & Companion Components
 
 - **Skills** (`skills/visual-inspect`, `skills/audio-inspect`): synced as real files under `~/.gemini/config/skills/` (no symlinks required).
-- **Hook** (`hooks/audio_read_guard.py`): registered under `audio-read-guard` in `~/.gemini/config/hooks.json` to block raw >500 KB WAV / >10 MB compressed audio reads and guide `ffmpeg` transcoding.
+- **Hook** (`hooks/audio_read_guard.py`): registered under `audio-read-guard` in `~/.gemini/config/hooks.json` to block raw >2 MB WAV / >10 MB compressed audio reads and guide `ffmpeg` transcoding.
 - **`agy-powerline` Patch #8** (`agy_powerline/cache_keepalive_patch.js`): adds `BigInt`-safe 52-bit `cache_keepalive` decoding (`$cache`) reading `~/.gemini/antigravity-cli/agy-neo.conf`.
 - **`consult_gemini` MCP** (`consult_gemini_mcp.py`, `consult_gemini/`): cross-platform Hub IPC (Windows uses `127.0.0.1:0` loopback + token auth in `hub.json`, `msvcrt.locking`, detached daemon, threaded stdin reader).
-- **CI** (`.github/workflows/ci-win64.yml`): runs on `main` pushes, PRs, and every 12h on `windows-latest` against Google's official `windows_amd64.json` release.

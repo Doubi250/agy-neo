@@ -51,17 +51,18 @@ def describe_layout(reader, raw):
     return out
 
 
-def inspect_stock(path, *, reader=None):
-    if path.stat().st_size != STOCK_BYTES:
+def inspect_stock(path, *, reader=None, expected_sha512=None, build_label=None):
+    expected = STOCK_SHA512 if expected_sha512 is None else expected_sha512.strip().lower()
+    if expected_sha512 is None and path.stat().st_size != STOCK_BYTES:
         raise ValueError("not the exact pinned official build (size mismatch)")
     raw = path.read_bytes()
-    if hashlib.sha512(raw).hexdigest() != STOCK_SHA512:
+    if hashlib.sha512(raw).hexdigest().lower() != expected:
         raise ValueError("not the exact pinned official build (SHA-512 mismatch)")
     if reader is None:
         reader = load_metadata_reader()
     types = describe_layout(reader, raw)
     return {
-        "build": "1.6.4-4620199824064512",
+        "build": build_label or ("1.6.4-4620199824064512" if expected_sha512 is None else "verified-sha512"),
         "stock_sha512_matches": True,
         "types": types,
         "layout_contract_ok": all(v["matches_upstream_layout_contract"] for v in types.values()),
@@ -72,9 +73,11 @@ def inspect_stock(path, *, reader=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("binary", type=pathlib.Path)
+    parser.add_argument("--expected-sha512", help="Override expected SHA-512 digest (128 hex chars) for newer verified builds.")
+    parser.add_argument("--build-label", help="Optional build label reported in JSON output.")
     args = parser.parse_args(argv)
     try:
-        result = inspect_stock(args.binary)
+        result = inspect_stock(args.binary, expected_sha512=args.expected_sha512, build_label=args.build_label)
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
         print(f"UI layout inspection failed: {exc}", file=sys.stderr)
         return 2

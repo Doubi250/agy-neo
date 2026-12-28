@@ -2,16 +2,17 @@
   "upstream_repo": "appautomaton/agy-neo",
   "upstream_branch": "main",
   "sync_mode": "upstream_first",
-  "synced_commit": "5bd8ecf4c90c08839e291129e78e454e11fd91af",
-  "latest_verified_agy_version": "1.6.0",
+  "synced_commit": "b7a19af45b6e4a67db67fdcb50515c67154de5c5",
+  "latest_verified_agy_version": "1.6.4",
   "latest_verified_win64": {
-    "version": "1.6.0",
-    "build": "6289397793030144",
-    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.0-6289397793030144/windows-x64/cli_windows_x64.exe",
-    "sha512": "46ee993d922181586014b1a216a3463fd7fab42e6d13403bd3a6211472284ba4ecf61bb6c7d26aa3fa1c5f885a2fcfb1e5c27e6886800a86a5ca782d3881d130"
+    "version": "1.6.4",
+    "build": "4620199824064512",
+    "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe",
+    "sha512": "23a63ac81eac53b55b62f41638b684a38c80a961a875999e71a14279e6e338582264a270c1fa09871006522839c3af8dd1e22a980f14e6e6728c90fced14bb2c"
   },
   "tracked_groups": [
     "context-window",
+    "context-window-ui",
     "auto-update",
     "auto-resume",
     "tool-monitors",
@@ -19,7 +20,6 @@
     "subagent-models",
     "statusline-refresh",
     "cache-keepalive",
-    "tui-brand",
     "prompt",
     "command-elbow",
     "spinner",
@@ -46,7 +46,6 @@
       "templates/v"
     ],
     "manual_review_prefixes": [
-      "agy_patch/ctx_ui.py",
       "skills/",
       "hooks/",
       "consult_gemini/",
@@ -55,6 +54,7 @@
     ],
     "arch_port_files": [
       "agy_patch/cortex.py",
+      "agy_patch/ctx_ui.py",
       "agy_patch/keepalive.py",
       "agy_patch/pending.py",
       "agy_patch/caves.py",
@@ -89,4 +89,3 @@
     ]
   }
 }
-

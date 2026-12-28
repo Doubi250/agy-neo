@@ -1,7 +1,8 @@
-name: Verify safe upstream review and stock Windows CLI
+name: Verify Windows x64 Patches & Merge Gates
+
 on:
   push:
-    branches: [main, 'review/production-safe-upstream-20261228']
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -12,114 +13,171 @@ permissions:
   contents: read
 
 jobs:
-  metadata-review:
-    name: Upstream review gate (Windows, no patch execution)
-    runs-on: windows-2022
-    timeout-minutes: 8
+  verify-win64:
+    name: Windows x64 full binary patch, wire & gate checks
+    runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify isolated review and production CLI entry point
+
+      - name: Install semantic x86-64 disassembler (iced-x86)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          python -B -X utf8 sync_upstream.py --self-test
-          if ($LASTEXITCODE -ne 0) { throw 'Review regression failed' }
-          python -B -X utf8 -m unittest discover -s tests -p "test_sync_production_gate.py" -v
-          if ($LASTEXITCODE -ne 0) { throw 'Production entry-point regression failed' }
-      - name: Exercise actual read-only review without changing tracked data
+          python -m pip install --quiet --only-binary=:all: iced-x86
+
+      - name: Compile-check all Python modules
         shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -X utf8 -m compileall -q agy_patch_win agy_patch consult_gemini hooks tests patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py upstream_review.py inspect_windows_ui_layout.py consult_gemini_mcp.py auto_heal_claude.py
+
+      - name: Run offline guards, sync self-tests, unit gates, and MCP smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -B -X utf8 probe_agy_win.py --guards-only
+          if ($LASTEXITCODE -ne 0) { throw 'probe_agy_win --guards-only failed' }
+          python -B -X utf8 sync_upstream.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'sync_upstream --self-test failed' }
+          python -B -X utf8 upstream_review.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'upstream_review --self-test failed' }
+          python -B -X utf8 -m unittest tests.test_sync_production_gate tests.test_windows_ui_layout tests.test_inspect_styles -v
+          if ($LASTEXITCODE -ne 0) { throw 'Windows unit tests failed' }
+          python -B -X utf8 -c @'
+          import json, subprocess, sys
+          msgs = [
+              {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+              {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+              {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+          ]
+          proc = subprocess.run(
+              [sys.executable, "-B", "-X", "utf8", "consult_gemini_mcp.py"],
+              input="".join(json.dumps(m) + "\n" for m in msgs),
+              text=True,
+              capture_output=True,
+              timeout=20,
+              check=True,
+          )
+          out = [json.loads(l) for l in proc.stdout.strip().splitlines() if l.strip()]
+          assert len(out) == 3 and out[2]["result"]["tools"][0]["name"] == "consult_gemini"
+          print("[OK] consult_gemini MCP stdio smoke test passed")
+          '@
+          if ($LASTEXITCODE -ne 0) { throw 'consult_gemini MCP smoke test failed' }
+
+      - name: Resolve and download target Windows x64 binary (upstream_first)
+        id: binary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $info = python -B -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'check_agy_update_win.py failed' }
+          $state = Get-Content upstream_state.json -Raw | ConvertFrom-Json
+          $syncMode = if ($state.sync_mode) { $state.sync_mode } else { 'upstream_first' }
+          $latestVer = [string]$info.latest_version
+          $hasTemplates = Test-Path "templates\v$latestVer\prompt_overrides.json"
+
+          if ($hasTemplates -or $syncMode -ne 'upstream_first') {
+            $targetVer = $latestVer
+            $targetBuild = [string]$info.build
+            $targetUrl = [string]$info.url
+            $targetSha512 = ([string]$info.sha512).ToLowerInvariant()
+            $targetSource = 'official_latest'
+          } else {
+            $pinned = $state.latest_verified_win64
+            $targetVer = [string]$pinned.version
+            $targetBuild = [string]$pinned.build
+            $targetUrl = [string]$pinned.url
+            $targetSha512 = ([string]$pinned.sha512).ToLowerInvariant()
+            $targetSource = 'pinned_verified_win64'
+            Write-Host "::notice::Official agy v$latestVer is ahead of upstream-synced templates (sync_mode=$syncMode); verifying pinned latest_verified_win64 v$targetVer instead."
+          }
+
+          $exe = Join-Path $env:RUNNER_TEMP 'antigravity-cli.exe'
+          $ErrorActionPreference = 'Continue'
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $exe $targetUrl
+          $curlRc = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          if ($curlRc -ne 0) {
+            Invoke-WebRequest -Uri $targetUrl -OutFile $exe -TimeoutSec 240
+          }
+          $actualSha512 = (Get-FileHash $exe -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ($actualSha512 -ne $targetSha512) {
+            throw "SHA-512 mismatch for v$targetVer ($targetSource): expected $targetSha512, got $actualSha512"
+          }
+          Write-Host "[OK] Verified stock Windows x64 v$targetVer-$targetBuild ($targetSource), SHA-512 matched."
+
+          "exe=$exe" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$targetVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build=$targetBuild" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha512=$targetSha512" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "source=$targetSource" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify stock Go UI layout contract & full PE32+ x86-64 patch + wire probe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = '${{ steps.binary.outputs.exe }}'
+          $sha512 = '${{ steps.binary.outputs.sha512 }}'
+          $label = '${{ steps.binary.outputs.version }}-${{ steps.binary.outputs.build }}'
+
+          python -B -X utf8 inspect_windows_ui_layout.py $exe --expected-sha512 $sha512 --build-label $label
+          if ($LASTEXITCODE -ne 0) { throw 'Windows UI layout contract check failed' }
+
+          python -B -X utf8 probe_agy_win.py --binary $exe --in-place --wire
+          if ($LASTEXITCODE -ne 0) { throw 'probe_agy_win --in-place --wire failed' }
+
+          $afterSha512 = (Get-FileHash $exe -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ($afterSha512 -ne $sha512) { throw 'Stock binary was not cleanly restored after probe revert' }
+
+      - name: Exercise read-only upstream sync check without mutating worktree
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
           $before = (Get-FileHash upstream_state.json -Algorithm SHA256).Hash
-          $report = Join-Path $env:RUNNER_TEMP 'metadata-review-ci.md'
-          $json = Join-Path $env:RUNNER_TEMP 'metadata-review-ci.json'
+          $report = Join-Path $env:RUNNER_TEMP 'sync-check-ci.md'
+          $json = Join-Path $env:RUNNER_TEMP 'sync-check-ci.json'
           python -B -X utf8 sync_upstream.py --skip-binary --json --report $report > $json
           $rc = $LASTEXITCODE
-          if ($rc -notin @(0,2)) { throw "Unexpected review result $rc" }
+          if ($rc -notin @(0, 2, 3)) { throw "Unexpected sync_upstream.py exit code: $rc" }
           $observed = Get-Content $json -Raw | ConvertFrom-Json
-          if ($observed.error) { throw "Read-only review failed: $($observed.error)" }
-          if (($rc -eq 2) -ne [bool]$observed.needs_human) { throw 'Inconsistent review result' }
-          if (@($observed.upstream.applied_files).Count -ne 0) { throw 'Unexpected repository write' }
-          if ($observed.binary.status -ne 'not_supported_in_metadata_review') { throw 'Unexpected binary operation' }
-          if ((Get-FileHash upstream_state.json -Algorithm SHA256).Hash -ne $before) { throw 'Sync state changed' }
-          if (git status --porcelain --untracked-files=no) { throw 'Tracked worktree changed' }
+          if (@($observed.upstream.applied_files).Count -ne 0) { throw 'Read-only check unexpectedly wrote files' }
+          if ((Get-FileHash upstream_state.json -Algorithm SHA256).Hash -ne $before) { throw 'upstream_state.json mutated during read-only check' }
+          if (git status --porcelain --untracked-files=no) { throw 'Tracked worktree changed during CI' }
           Get-Content $report -Raw | Add-Content $env:GITHUB_STEP_SUMMARY
 
-  stock-startup:
-    name: Official stock Windows x64 startup only (not a fork release gate)
-    runs-on: windows-2022
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Check ordinary UI metadata fixtures only
-        shell: pwsh
-        run: |
-          python -B -m unittest discover -s tests -p "test_windows_ui_layout.py" -v
-          if ($LASTEXITCODE -ne 0) { throw 'Visual layout fixture failed' }
-      - name: Validate original pinned build and informational commands
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $m = Invoke-RestMethod -Uri 'https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/windows_amd64.json' -TimeoutSec 30
-          $version = '1.6.4'
-          $url = 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/windows-x64/cli_windows_x64.exe'
-          $digest = '23a63ac81eac53b55b62f41638b684a38c80a961a875999e71a14279e6e338582264a270c1fa09871006522839c3af8dd1e22a980f14e6e6728c90fced14bb2c'
-          if ($m.version -ne $version -or $m.url -cne $url -or $m.sha512 -ne $digest) {
-            throw 'Official version changed; review the pin before testing.'
-          }
-          $dir = Join-Path $env:RUNNER_TEMP 'stock-agy-smoke'
-          New-Item -ItemType Directory -Path $dir | Out-Null
-          $exe = Join-Path $dir 'cli.exe'
-          Invoke-WebRequest -Uri $url -OutFile $exe -TimeoutSec 180
-          if ((Get-FileHash $exe -Algorithm SHA512).Hash -ne $digest) { throw 'SHA-512 mismatch.' }
-          if ((Get-Item $exe).Length -ne 335365632) { throw 'Size mismatch.' }
-          Set-Location $dir
-          $env:HOME = Join-Path $dir 'home'
-          $env:USERPROFILE = $env:HOME
-          $env:APPDATA = Join-Path $dir 'roaming'
-          $env:LOCALAPPDATA = Join-Path $dir 'local'
-          New-Item -ItemType Directory -Path $env:HOME,$env:APPDATA,$env:LOCALAPPDATA | Out-Null
-          $out = (& $exe --version 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $out -notmatch '\b1\.6\.4\b') { throw 'Stock version command failed.' }
-          $helpText = (& $exe --help 2>&1 | Out-String)
-          if ($LASTEXITCODE -ne 0 -or $helpText -notmatch '(?im)\b(usage|commands|options|flags)\b') { throw 'Stock help command failed.' }
-          Write-Output 'Official stock 1.6.4 build 4620199824064512: SHA-512 and native --version / --help passed. No fork release validation.'
-          $inspector = Join-Path $env:GITHUB_WORKSPACE 'inspect_windows_ui_layout.py'
-          python -B $inspector $exe
-          if ($LASTEXITCODE -ne 0) { throw 'Ordinary visual layout contract changed' }
-          if ((Get-FileHash $exe -Algorithm SHA512).Hash -ne $digest) { throw 'Original input changed' }
-
-
-  upstream-display:
-    name: Exact upstream display regressions against 1.6.0 baseline
+  upstream-regression:
+    name: Upstream shell & cross-platform regressions (Ubuntu)
     runs-on: ubuntu-22.04
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install zsh for isolated fixture fragments
+
+      - name: Install zsh and jq for upstream shell regressions
         run: |
-          if ! command -v zsh >/dev/null; then
-            sudo apt-get update -q
-            sudo apt-get install -y --no-install-recommends zsh
-          fi
-      - name: Verify syntax and pinned-baseline differential
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends zsh jq
+
+      - name: Verify shell syntax and upstream unit test suites
         run: |
-          git show 2f5ffa2f897bf9057f3f56b5f26abe0b592eecbe:statusline.sh > "$RUNNER_TEMP/statusline-baseline.sh"
+          set -euo pipefail
           zsh -n statusline.sh
-          AGY_STATUSLINE_BASELINE_SOURCE="$RUNNER_TEMP/statusline-baseline.sh" python -B -m unittest discover -s tests -p "test_statusline_upstream_ui.py" -v
+          zsh -n hub-wrapper.sh
+          git show 2f5ffa2f897bf9057f3f56b5f26abe0b592eecbe:statusline.sh > "$RUNNER_TEMP/statusline-baseline.sh"
+          AGY_STATUSLINE_BASELINE_SOURCE="$RUNNER_TEMP/statusline-baseline.sh" \
+            python3 -B -m unittest tests.test_statusline_upstream_ui tests.test_upgrade tests.test_maintenance -v

@@ -1,42 +1,297 @@
-name: Observe upstream (read-only)
+name: Sync Upstream & Auto-Adapt
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '37 2,14 * * *'
 
 permissions:
-  contents: read
+  contents: write
+  pull-requests: write
+  issues: write
 
 jobs:
-  observe:
-    name: Report upstream state without synchronization or release
-    runs-on: windows-2022
-    timeout-minutes: 8
+  sync-upstream:
+    name: Classify upstream changes, run verified win64 trial PR, or open porting Issue
+    runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
-          persist-credentials: false
+          fetch-depth: 0
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Generate metadata-only report
+
+      - name: Install semantic x86-64 disassembler (iced-x86)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $before = (Get-FileHash upstream_state.json -Algorithm SHA256).Hash
-          $report = Join-Path $env:RUNNER_TEMP 'upstream-review.md'
-          $json = Join-Path $env:RUNNER_TEMP 'upstream-review.json'
-          python -B -X utf8 sync_upstream.py --skip-binary --json --report $report > $json
+          python -m pip install --quiet --only-binary=:all: iced-x86
+
+      - name: Fetch upstream and classify changes (zero-AI)
+        id: classify
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (git remote | Where-Object { $_ -eq 'upstream' })) {
+            git remote add upstream https://github.com/appautomaton/agy-neo.git
+          }
+          git fetch upstream main
+
+          $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          python -B -X utf8 sync_upstream.py --skip-binary --report $reportPath
           $rc = $LASTEXITCODE
-          if ($rc -notin @(0,2)) { throw "Unexpected review result $rc" }
-          $observed = Get-Content $json -Raw | ConvertFrom-Json
-          if ($observed.error) { throw "Metadata check failed: $($observed.error)" }
-          if (($rc -eq 2) -ne [bool]$observed.needs_human) { throw 'Inconsistent review result' }
-          if (@($observed.upstream.applied_files).Count -ne 0) { throw 'Unexpected repository write' }
-          if ((Get-FileHash upstream_state.json -Algorithm SHA256).Hash -ne $before) { throw 'Sync state changed' }
-          if (git status --porcelain --untracked-files=no) { throw 'Tracked worktree changed' }
-          Get-Content $report -Raw | Add-Content $env:GITHUB_STEP_SUMMARY
-          if ($observed.needs_human) {
-            Write-Output '::notice::Upstream review pending. No synchronization, native adaptation, or release was performed.'
+          if ($rc -notin @(0, 2, 3)) {
+            throw "sync_upstream.py failed unexpectedly with exit code $rc"
           }
 
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          $win64Trial = if ($rc -eq 3) { "true" } else { "false" }
+          $mergeConflict = "false"
+          if ($rc -eq 0 -or $rc -eq 3) {
+            $ahead = [int](git rev-list --count HEAD..upstream/main)
+            if ($ahead -gt 0) {
+              git checkout -B auto/sync-upstream
+              $ErrorActionPreference = 'Continue'
+              git merge --no-edit upstream/main
+              $mergeRc = $LASTEXITCODE
+              $ErrorActionPreference = 'Stop'
+              if ($mergeRc -ne 0) {
+                $conflicts = @(git diff --name-only --diff-filter=U)
+                $autoResolvable = @('README.md', 'AGENTS.md')
+                $unsupported = @($conflicts | Where-Object { $_ -notin $autoResolvable })
+                $resolved = $false
+                if ($conflicts.Count -gt 0 -and $unsupported.Count -eq 0) {
+                  if ($conflicts -contains 'README.md') {
+                    $bannerLine = (git show HEAD:README.md | Where-Object { $_ -match '^> \*\*Windows x86-64 fork\*\*:' } | Select-Object -First 1)
+                    git checkout --theirs -- README.md
+                    if ($bannerLine) {
+                      $readmeText = Get-Content -LiteralPath 'README.md' -Raw -Encoding UTF8
+                      if ($readmeText -notmatch [regex]::Escape($bannerLine)) {
+                        $readmeText = $readmeText -replace '(?m)^(# agy-neo\r?\n\r?\n)', "`$1$bannerLine`n`n"
+                        Set-Content -LiteralPath 'README.md' -Value $readmeText -Encoding UTF8 -NoNewline
+                      }
+                    }
+                    git add README.md
+                  }
+                  if ($conflicts -contains 'AGENTS.md') {
+                    git checkout --ours -- AGENTS.md
+                    git add AGENTS.md
+                  }
+                  $ErrorActionPreference = 'Continue'
+                  git commit --no-edit
+                  $resolved = ($LASTEXITCODE -eq 0)
+                  $ErrorActionPreference = 'Stop'
+                }
+                if (-not $resolved) {
+                  $ErrorActionPreference = 'Continue'
+                  git merge --abort 2>$null
+                  $ErrorActionPreference = 'Stop'
+                  git checkout main
+                  $mergeConflict = "true"
+                  $win64Trial = "false"
+                  $rc = 2
+                  Add-Content -Path $reportPath -Value "`n## Merge Conflict`nAutomatic merge from ``upstream/main`` produced conflicts and needs manual resolution."
+                }
+              }
+            }
+          }
+
+          "sync_exit=$rc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "win64_trial=$win64Trial" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "merge_conflict=$mergeConflict" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check official Windows binary & apply metadata state
+        id: sync
+        if: steps.classify.outputs.sync_exit == '0' || steps.classify.outputs.sync_exit == '3'
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          $win64Trial = '${{ steps.classify.outputs.win64_trial }}'
+          $info = python -B -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
+          $ver = [string]$info.latest_version
+          $hasTemplates = Test-Path "templates\v$ver\prompt_overrides.json"
+          $probedBinary = "false"
+          $binarySha512 = ""
+          $binaryLabel = ""
+
+          if ($hasTemplates) {
+            $manifestJsonPath = "$env:RUNNER_TEMP\win64-manifest.json"
+            $dlJson = python -B -X utf8 check_agy_update_win.py --json --download "$env:RUNNER_TEMP\antigravity-cli.exe"
+            if ($LASTEXITCODE -ne 0) {
+              throw "check_agy_update_win.py --download failed with exit code $LASTEXITCODE"
+            }
+            $dlJson | Set-Content -Path $manifestJsonPath -Encoding utf8
+            $dlMeta = $dlJson | ConvertFrom-Json
+            $binarySha512 = ([string]$dlMeta.sha512).ToLowerInvariant()
+            $binaryLabel = "$ver-$($dlMeta.build)"
+            $syncArgs = @(
+              '-B', '-X', 'utf8', 'sync_upstream.py',
+              '--apply', '--wire',
+              '--binary', "$env:RUNNER_TEMP\antigravity-cli.exe",
+              '--manifest-json', $manifestJsonPath,
+              '--require-win64-metadata',
+              '--report', $reportPath
+            )
+            if ($win64Trial -eq 'true') {
+              $syncArgs += '--accept-win64-trial'
+            }
+            python @syncArgs
+            $rc = $LASTEXITCODE
+            $probedBinary = "true"
+          } else {
+            if ($win64Trial -eq 'true') {
+              $rc = 2
+              Add-Content -Path $reportPath -Value "`n## Windows Trial Deferred`n- Upstream ARM64-only edits are trial-eligible, but official ``v$ver`` has no matching ``templates/v$ver/`` yet; deferring PR until matching templates exist."
+            } else {
+              python -B -X utf8 sync_upstream.py --apply --skip-binary --report $reportPath
+              $rc = $LASTEXITCODE
+              Add-Content -Path $reportPath -Value "`n## Official Windows Binary`n- Latest official ``v$ver`` is ahead of upstream-tracked templates (``upstream_first``); waiting for ``appautomaton/agy-neo``."
+            }
+          }
+
+          if ($rc -ne 0 -and $rc -ne 2) {
+            throw "sync_upstream.py --apply failed with exit code $rc"
+          }
+
+          $dirty = if (git status --porcelain) { "true" } else { "false" }
+          $branchAhead = if ((git branch --show-current) -eq 'auto/sync-upstream' -and [int](git rev-list --count main..auto/sync-upstream) -gt 0) { "true" } else { "false" }
+          $hasChanges = if ($dirty -eq "true" -or $branchAhead -eq "true") { "true" } else { "false" }
+          "sync_exit=$rc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "probed_binary=$probedBinary" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "binary_sha512=$binarySha512" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "binary_label=$binaryLabel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "has_changes=$hasChanges" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Verify gates and open/update PR (no direct push bypass to main)
+        if: (steps.classify.outputs.sync_exit == '0' || steps.classify.outputs.sync_exit == '3') && steps.sync.outputs.sync_exit == '0' && steps.sync.outputs.has_changes == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -X utf8 -m compileall -q agy_patch_win agy_patch consult_gemini hooks tests patch_agy.py probe_agy_win.py check_agy_update_win.py sync_upstream.py upstream_review.py inspect_windows_ui_layout.py consult_gemini_mcp.py auto_heal_claude.py
+          python -B -X utf8 probe_agy_win.py --guards-only
+          if ($LASTEXITCODE -ne 0) { throw 'probe_agy_win --guards-only failed' }
+          python -B -X utf8 sync_upstream.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'sync_upstream --self-test failed' }
+          python -B -X utf8 upstream_review.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'upstream_review --self-test failed' }
+          python -B -X utf8 -m unittest tests.test_sync_production_gate tests.test_windows_ui_layout tests.test_inspect_styles -v
+          if ($LASTEXITCODE -ne 0) { throw 'Unit gate tests failed' }
+          if ('${{ steps.sync.outputs.probed_binary }}' -eq 'true') {
+            python -B -X utf8 inspect_windows_ui_layout.py "$env:RUNNER_TEMP\antigravity-cli.exe" --expected-sha512 '${{ steps.sync.outputs.binary_sha512 }}' --build-label '${{ steps.sync.outputs.binary_label }}'
+            if ($LASTEXITCODE -ne 0) { throw 'UI layout inspection failed' }
+            python -B -X utf8 probe_agy_win.py --binary "$env:RUNNER_TEMP\antigravity-cli.exe" --in-place --wire
+            if ($LASTEXITCODE -ne 0) { throw 'probe_agy_win --in-place --wire failed' }
+          }
+
+          if (Test-Path "$env:RUNNER_TEMP\sync-report.md") {
+            Get-Content "$env:RUNNER_TEMP\sync-report.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          if ((git branch --show-current) -ne 'auto/sync-upstream') {
+            git checkout -B auto/sync-upstream
+          }
+          if (git status --porcelain) {
+            git add -A
+            $commitMsg = if ('${{ steps.classify.outputs.win64_trial }}' -eq 'true') {
+              "chore(sync): auto-sync upstream via verified win64 --wire trial"
+            } else {
+              "chore(sync): auto-sync upstream and Windows binary support"
+            }
+            git commit -m $commitMsg
+          }
+          git push --force-with-lease origin auto/sync-upstream
+          if ($LASTEXITCODE -ne 0) { throw 'git push origin auto/sync-upstream failed' }
+          $repoFlag = '${{ github.repository }}'
+          $prNum = (gh pr list -R $repoFlag --head auto/sync-upstream --state open --json number --jq '.[0].number' | Out-String).Trim()
+          if ($prNum) {
+            gh pr edit $prNum -R $repoFlag --body-file "$env:RUNNER_TEMP\sync-report.md"
+            if ($LASTEXITCODE -ne 0) { throw "gh pr edit #$prNum failed" }
+          } else {
+            gh pr create -R $repoFlag --base main --head auto/sync-upstream --title "chore(sync): auto-sync upstream & agy update" --body-file "$env:RUNNER_TEMP\sync-report.md"
+            if ($LASTEXITCODE -ne 0) { throw 'gh pr create failed' }
+            $prNum = (gh pr list -R $repoFlag --head auto/sync-upstream --state open --json number --jq '.[0].number' | Out-String).Trim()
+          }
+          if ($prNum) {
+            # Request PR auto-merge gated by required CI checks; never push directly to main.
+            $ErrorActionPreference = 'Continue'
+            gh pr merge $prNum -R $repoFlag --auto --merge --delete-branch 2>&1 | Out-String
+            $autoMergeRc = $LASTEXITCODE
+            $ErrorActionPreference = 'Stop'
+            if ($autoMergeRc -ne 0) {
+              Write-Host "::notice::PR #$prNum created/updated on auto/sync-upstream; awaiting CI checks and manual merge (auto-merge not enabled)."
+            }
+          }
+
+      - name: Open or update Issue when manual x64 adaptation is required
+        if: steps.classify.outputs.sync_exit == '2' || steps.sync.outputs.sync_exit == '2'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $reportPath = "$env:RUNNER_TEMP\sync-report.md"
+          if (Test-Path $reportPath) {
+            Get-Content $reportPath | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          $repoFlag = '${{ github.repository }}'
+          $owner = '${{ github.repository_owner }}'
+          $hasIssues = (gh repo view $repoFlag --json hasIssuesEnabled --jq '.hasIssuesEnabled' | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to inspect repository Issues setting for $repoFlag"
+          }
+          if ($hasIssues -ne 'true') {
+            Write-Host "::warning::Manual x64 adaptation required (repository Issues are disabled; see Job Summary for full report)."
+            exit 0
+          }
+          gh label create upstream-sync -R $repoFlag --force --description "Upstream sync needs manual x64 porting" --color d93f0b
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create or update label 'upstream-sync'"
+          }
+
+          $upHead = ''
+          try {
+            $upHead = (git rev-parse --short=12 upstream/main 2>$null | Out-String).Trim()
+          } catch {}
+          $ver = ''
+          try {
+            $info = python -B -X utf8 check_agy_update_win.py --json | ConvertFrom-Json
+            $ver = [string]$info.latest_version
+          } catch {}
+          $hasTemplates = $false
+          if (-not [string]::IsNullOrWhiteSpace($ver)) {
+            if (Test-Path "templates\v$ver\prompt_overrides.json") {
+              $hasTemplates = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($upHead)) {
+              git cat-file -e "upstream/main:templates/v$ver/prompt_overrides.json" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $hasTemplates = $true
+              }
+            }
+          }
+          $tmplStr = $hasTemplates.ToString().ToLowerInvariant()
+          $notifyKey = "${upHead}:v${ver}:templates=$tmplStr"
+          $marker = "<!-- upstream-sync-key:$notifyKey -->"
+          Add-Content -Path $reportPath -Value "`n---`n@$owner Upstream update event: ``$notifyKey``.`n$marker"
+
+          $issueNum = (gh issue list -R $repoFlag --label upstream-sync --state open --json number --jq '.[0].number' | Out-String).Trim()
+          if ($issueNum) {
+            $existingText = (gh issue view $issueNum -R $repoFlag --json body,comments --jq '(.body // "") + "\n" + ([.comments[].body] | join("\n"))' 2>$null | Out-String)
+            gh issue edit $issueNum -R $repoFlag --body-file $reportPath
+            if ($existingText -notmatch [regex]::Escape($marker)) {
+              $commentBody = "@$owner Upstream update event: ``$notifyKey``.`n$marker"
+              gh issue comment $issueNum -R $repoFlag --body $commentBody
+            }
+          } else {
+            gh issue create -R $repoFlag --title "[Upstream Sync] Manual x64 adaptation needed" --label upstream-sync --body-file $reportPath
+          }

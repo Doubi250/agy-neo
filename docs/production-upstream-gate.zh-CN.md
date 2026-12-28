@@ -1,24 +1,46 @@
-# 生产上游审阅入口：当前阶段的行为与验证范围
+# 合并检查与上游同步流程说明（Windows x64 v1.6.4）
 
-此前独立候选的设计见 [审阅说明](upstream-review-candidate.zh-CN.md)。本次经用户明确批准，将其接入生产同步入口及定时工作流，阶段性停用历史自动适配与自动修复执行路径；不会改变普通应用安装、已有用户配置或 Scoop 当前已验证版本。
+在 PR #13 / PR #14 阶段，仓库曾临时将同步入口收敛为只读审阅，等待上游 `v1.6.1`–`v1.6.4` 的 Windows x64 适配完成。现在已完成上游 `v1.6.4`（`b7a19af45b6e4a67db67fdcb50515c67154de5c5`）的完整合并与 Windows x86-64 适配验证（25 个补丁组 / 186 个位点，含新增 `context-window-ui` 与 `KeepAliveSession` 重构），并恢复、加固了完整的合并检查与自动同步流水线。
 
-## 实际入口
+## 当前有效入口与职责边界
 
-- `python -B sync_upstream.py --skip-binary`：观察固定上游 HEAD；返回 0 表明与已记录的同步点相同，返回 2 表明人工复核或检查失败。两者都不授权自动合并。
-- `python -B sync_upstream.py --skip-binary --json --report <新报告路径>`：输出只读报告。已有文件不会被覆盖。
-- `python -B sync_upstream.py --self-test` 与 `python -B -m unittest discover -s tests -p "test_sync_production_gate.py" -v`：离线测试。旧自动修复入口现明确返回非零；历史文档中的自动适配命令不再是当前有效流程。
+1. **`sync_upstream.py`（主同步与确定性验证入口，已安全加固）**
+   - 默认不带 `--apply` 时为纯只读检查（不修改工作区或 `upstream_state.json`）。
+   - 保留了 PR #13 识别并要求的所有 fail-closed 安全防线：
+     - 启动前校验 `upstream_state.json` 的 `upstream_repo` / `upstream_branch` / `sync_mode=upstream_first` / 40 位 SHA / `sync_policy` 列表合法性。
+     - 拒绝路径穿越（`..`）、反斜杠、控制字符与未知 git 文件状态（归入 `unknown` 并阻断）。
+     - `direct_sync` 文件被删除（`removed`）无论是否 `--apply` 均无条件升级为 `manual_review`。
+     - `renamed` 文件同时校验新路径与 `previous_filename`，防止敏感文件通过重命名降级绕过审阅。
+     - `HEAD != synced_commit` 时若 GitHub compare 返回空列表或触发 300 文件上限，强制 fail-closed（`needs_human=true`）。
+     - 存在任意阻断项时，`--apply` 绝不执行部分写入，也不推进 `synced_commit`。
+2. **`upstream_review.py`（独立严格只读元数据审阅脚本）**
+   - 保持原样独立可用（`python -B upstream_review.py --self-test` 及 `tests/test_upstream_review.py` 全部通过），任何写入参数均拒绝执行。
+3. **`auto_heal_claude.py`（已退役）**
+   - 保持退役状态，任何调用均直接返回退出码 `2` 且不写入任何文件。
+4. **`inspect_windows_ui_layout.py`（原厂 Windows Go UI 结构体只读契约校验）**
+   - 校验原厂 `antigravity-cli.exe` 的 SHA-512 以及 `*types.SchemeColors`、`*render.Styles`、`*lipgloss.Style` 的 Go RTTI 字段契约；支持 `--expected-sha512` 以便后续版本验证平滑过渡。
 
-定时观察不下载模板内容，不调用本地原生程序，不发起自动代码修复、合并、安装、发布或改变状态。Windows CI 明确仅验证同步政策、入口及原厂固定版本的 SHA-512/原生信息命令；这些检查通过不是 fork 补丁链、交互式 UI、完整安装或发布验证。
+## 完整合并检查流程（`.github/workflows/ci-win64.yml`）
 
-## 正常配置自动同步的边界
+每次 `push` / `pull_request` 到 `main`、手动触发或定时巡检均执行两阶段门禁：
 
-路径级分类仅供报告。本批上游曾列为直接同步的 23 项实际包含 21 个模板文件和 2 个路由/网关示例，未发现已独立验证、脱离安全及运行行为的可自动写入配置内容。因此本次没有强行声明合格的自动写入白名单，也没有同步这些文件。
+- **`verify-win64`（`windows-latest`）**：
+  1. 安装 `iced-x86`，对仓库全部 Python 包与脚本执行 `compileall`。
+  2. 运行离线守卫与单测：`probe_agy_win.py --guards-only`、`sync_upstream.py --self-test`、`upstream_review.py --self-test`、`unittest`（`test_sync_production_gate`、`test_windows_ui_layout`、`test_inspect_styles`）以及 `consult_gemini_mcp.py` stdio JSON-RPC 冒烟测试。
+  3. 遵循 `upstream_first` 解析待测官方 Windows x64 二进制：若官方最新版已有对应 `templates/v<ver>/` 则下载验证最新版；若官方最新版领先上游模板，则回退下载并验证 `upstream_state.json` 中锁定的 `latest_verified_win64`（绝不静默跳过二进制实测），并核对 SHA-512。
+  4. 对原厂二进制运行 `inspect_windows_ui_layout.py`，随后执行完整 `probe_agy_win.py --in-place --wire`（25 组全量解析、幂等重打补丁、本地回环 GenerateContent 行为校验、逐字节还原验证）并复核还原后的 SHA-512。
+  5. 执行只读 `sync_upstream.py --skip-binary --json --report`，确认零工作区写入并输出 Job Summary。
+- **`upstream-regression`（`ubuntu-22.04`）**：
+  - 安装 `zsh` 与 `jq`，校验 `statusline.sh` / `hub-wrapper.sh` 语法，运行基线差分测试 `test_statusline_upstream_ui.py` 与上游跨平台回归测试 `test_upgrade.py`、`test_maintenance.py`。
 
-未来针对普通、非安全相关配置，应以经内容审阅的具体字段形成白名单；从固定上游提交采集，明确 schema、类型、默认值、关联字段及文件路径，只接受独立的允许变更，拒绝跨边界批次。通过数据与兼容性测试后在隔离工作树生成最小提交，并须基于原 fork SHA 原子集成；不能用旧全量合并或覆盖路径实现。未验证的模板、二进制、架构适配和发行元数据与此独立。
+## 上游定时同步流程（`.github/workflows/sync-upstream.yml`）
 
-## 当前明确不代表版本升级
+- 每 12 小时抓取 `appautomaton/agy-neo` (`main`) 并分类：
+  - 仅在纯可同步变更（退出码 `0`）或符合条件且通过 Windows `--wire` 实测的 ARM64-only 变更（退出码 `3`）时，在 `auto/sync-upstream` 分支跑完上述全部编译、单测、UI 布局与 `--wire` 门禁后，创建或更新 PR（`auto/sync-upstream -> main`）。
+  - **已彻底移除历史脚本中的 `git push origin HEAD:main` 旁路**：任何自动同步都必须经过 PR 与 `ci-win64.yml` 门禁，禁止绕过 PR 直接推送 `main`。
+  - 需要人工或 x64 移植（退出码 `2`）时，附带失败组 `iced-x86` 反汇编诊断并创建/更新带去重标记的 `upstream-sync` Issue。
 
-官方原版 Windows x64 1.6.4 信息命令先前通过独立运行 [52202797682](https://github.com/Doubi250/agy-neo/actions/runs/52202797682)。目前 fork 已验证版本仍为 1.6.0。用户已有安装、应用代码、已验证构建号/哈希不在本次变更范围。若拟发布新的定制包，需另行证明定制功能的安全隔离、原生交互/UI 与真实 Scoop 安装/启动，不能以原厂启动代替这些证据。
+## 当前已验证基线
 
-本流程不伪造版本，不提交新模板，不发布包。
-
+- 上游同步点：`b7a19af45b6e4a67db67fdcb50515c67154de5c5`（`v1.6.4`）
+- 官方 Windows x64 验证版本：`1.6.4`（build `4620199824064512`，SHA-512 已记录于 `upstream_state.json` 的 `latest_verified_win64`）
